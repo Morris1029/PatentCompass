@@ -1,5 +1,7 @@
 """Portable-agent operations over the existing project and durable task services."""
 
+from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
 import math
 
@@ -25,6 +27,13 @@ class Tool:
 
 
 TOOLS = {
+    "start_report_draft": Tool(inputs.ReportDraftStart, "固定分析和图表，开始按动态大纲分节撰写完整报告"),
+    "submit_report_outline": Tool(inputs.ReportOutlineSubmit, "保存自由报告标题及有序章节大纲"),
+    "get_report_section": Tool(inputs.ReportSectionRead, "读取下一节要求、固定事实、图表版本和已完成章节摘要", True),
+    "submit_report_section": Tool(inputs.ReportSectionSubmit, "校验并持久化一节富文本正文、引用及图形，不发布半成品报告"),
+    "finish_report_draft": Tool(inputs.RunRef, "所有章节完成后校验并发布一个完整报告版本"),
+    "search_web_sources": Tool(inputs.WebSearch, "联网检索政策、产业和企业资料；摘要需读取正文后才能作为原文证据", True),
+    "read_web_source": Tool(inputs.WebRead, "读取并保存公开网页或 PDF 的原文、位置和来源快照"),
     "list_projects": Tool(inputs.Page, "分页列出当前身份的项目", True),
     "list_datasets": Tool(inputs.Page, "分页列出授权数据集及数据版本、质量和覆盖说明", True),
     "get_agent_context": Tool(inputs.ProjectRef, "读取项目或明确研究的范围、数据、分析、报告和研究目录", True),
@@ -41,6 +50,7 @@ TOOLS = {
     "start_agent_task": Tool(inputs.ProjectTask, "执行无后端生成模型的统计、报告、修改、恢复、图表或导出任务"),
     "get_agent_chart": Tool(inputs.ChartRead, "读取明确图表版本的统计、原文范围和解读", True),
     "adopt_agent_research": Tool(inputs.ResearchAdopt, "以预期采用报告版本切换当前采用研究"),
+    "save_research_strategy": Tool(inputs.StrategySave, "校验原文证据并保存候选方向、风险、验证条件和阶段路线，创建新分析版本；模拟方案需明确标注"),
 }
 
 
@@ -159,7 +169,9 @@ def check_context(session, ctx):
 
 
 def _execute(session, name, request):
-    from app.main import update_scope, validate_scope
+    if name in {"submit_report_outline", "get_report_section", "submit_report_section", "finish_report_draft"}:
+        from app.report_draft_service import step
+        return step(session, name, request)
     if name in {"list_projects", "list_datasets"}:
         model = Project if name == "list_projects" else Dataset
         rows = session.scalars(select(model).where(model.owner_id == get_settings().dev_owner_id)
@@ -171,6 +183,7 @@ def _execute(session, name, request):
                     .where(DatasetVersion.dataset_id == item["id"]).order_by(DatasetVersion.created_at, DatasetVersion.id))]
         return {"items": items, "next_offset": request.offset + request.limit if len(rows) > request.limit else None}
     if name == "create_agent_project":
+        from app.data_service import validate_scope
         project = Project(owner_id=get_settings().dev_owner_id, name=request.name)
         session.add(project)
         session.flush()
@@ -196,6 +209,15 @@ def _execute(session, name, request):
     project, research, context = _context(session, request.project_id, getattr(request, "research_id", None),
                                           lock=name != "get_agent_context")
     report = session.scalar(select(Report).where(Report.project_id == project.id))
+    if name == "search_web_sources":
+        from app.web_source_service import search_sources
+        return search_sources(project.id, request.query, request.limit)
+    if name == "read_web_source":
+        from app.web_source_service import read_source
+        return read_source(session, request)
+    if name == "start_report_draft":
+        from app.report_draft_service import start
+        return start(session, project, research, context, request)
     if name == "get_agent_context":
         version_id = context.get("current_revision_id") if research else report.current_version_id if report else None
         return {**context_assets(session, project.id, context, version_id),
@@ -206,6 +228,7 @@ def _execute(session, name, request):
             "researches": [record(row) for row in session.scalars(select(ResearchVersion).where(
                 ResearchVersion.report_id == report.id).order_by(ResearchVersion.created_at, ResearchVersion.id))] if report else []}
     if name == "update_agent_scope":
+        from app.main import update_scope
         return record(update_scope(session, project, request.expected_scope_version_id,
                                    request.changes, request.confirmed, research))
     if name == "create_agent_research":
@@ -223,6 +246,15 @@ def _execute(session, name, request):
         return {"research_id": draft.id, "conversation_id": draft.main_conversation_id,
                 "context": research_service.context_for(session, draft)}
     _expected(context, request.expected_revision)
+    if name == "save_research_strategy":
+        _ready(session, context)
+        if str(request.analysis_id) != context.get("analysis_id"):
+            raise AppError(409, "ANALYSIS_VERSION_CONFLICT", "请在当前研究的分析版本上完善方案")
+        run = create_run(session, "agent_strategy", project, {**request.model_dump(mode="json"),
+            "external_agent": True, "expected_analysis_id": context["analysis_id"]},
+            conversation_id=research.main_conversation_id if research else None)
+        run.scope_version_id, run.dataset_version_ids = context["scope_version_id"], list(context["dataset_version_ids"])
+        return {"run_id": run.id, "status": run.status}
     if name == "bind_agent_dataset":
         version = owned(session, DatasetVersion, request.dataset_version_id)
         if version.status != "ready":
@@ -242,18 +274,41 @@ def _execute(session, name, request):
             "dataset_version_ids": context["dataset_version_ids"]})["items"]
         if not rows:
             raise AppError(422, "NO_SELECTED_PATENTS", "当前范围没有申请记录")
+        sources = [{"id": row.id, "sha256": text_hash(row)} for row in rows]
+        previous = _run(session, request.reuse_run_id) if request.reuse_run_id else None
+        if previous:
+            if (previous.status != "succeeded" or previous.project_id != project.id
+                    or previous.scope_version_id != context["scope_version_id"]
+                    or previous.dataset_version_ids != context["dataset_version_ids"]
+                    or previous.payload["sources"] != sources):
+                raise AppError(409, "SEMANTIC_REUSE_MISMATCH", "只能复用本项目相同范围与冻结原文的已完成任务")
+            _extractions(session, previous)
         run = create_run(session, "agent_analysis", project, {"research_id": research.id if research else None,
             "external_agent": True, "agent_model": request.agent_model, "skill_version": request.skill_version,
             "expected_revision": context["revision"], "expected_analysis_id": context["analysis_id"],
-            "sources": [{"id": row.id, "sha256": text_hash(row)} for row in rows]},
+            "sources": sources, **({"extraction_source_run_id": previous.id,
+                "extraction_agent_model": previous.payload["agent_model"]} if previous else {})},
             conversation_id=research.main_conversation_id if research else None)
         run.status, run.dispatch_pending = "waiting_input", False
         run.scope_version_id, run.dataset_version_ids = context["scope_version_id"], list(context["dataset_version_ids"])
+        if previous:
+            for key, value in _steps(session, previous, "agent_batch_").items():
+                _save_step(session, run, key, deepcopy(value))
         run.input_request = {"id": run.id, "kind": "agent_semantics", "prompt": "由外部 Agent 分批提交语义标签和主题"}
         emit_event(session, run.id, "input.required", run.input_request)
-        return {"run_id": run.id, "status": run.status, "total_count": len(rows),
+        return {**_batch_progress(session, run, rows, 0),
                 "batch_size": semantics.BATCH_SIZE, "batch_count": math.ceil(len(rows) / semantics.BATCH_SIZE)}
     return _project_task(session, project, research, context, request)
+
+
+def _batch_progress(session, run, rows, index):
+    count = math.ceil(len(rows) / semantics.BATCH_SIZE)
+    completed = sorted(int(key.rsplit("_", 1)[1]) for key in _steps(session, run, "agent_batch_"))
+    return {"run_id": run.id, "status": run.status, "batch_index": index, "batch_count": count,
+        "total_count": len(rows), "completed_batches": completed,
+        "batch_status": "completed" if index in completed else "pending",
+        "next_batch_index": next((value for value in range(count) if value not in completed), None),
+        "processed_count": sum(min(semantics.BATCH_SIZE, len(rows) - value * semantics.BATCH_SIZE) for value in completed)}
 
 
 def _semantic_step(session, name, request):
@@ -266,9 +321,7 @@ def _semantic_step(session, name, request):
             raise AppError(422, "BATCH_NOT_FOUND", "批次不存在")
         mapping = {f"p{index}": row for index, row in enumerate(batch)}
         if name == "get_semantic_batch":
-            return {"run_id": run.id, "status": run.status, "batch_index": request.batch_index,
-                "batch_count": math.ceil(len(rows) / semantics.BATCH_SIZE), "total_count": len(rows),
-                "completed_batches": sorted(int(key.rsplit("_", 1)[1]) for key in _steps(session, run, "agent_batch_")),
+            return {**_batch_progress(session, run, rows, request.batch_index),
                 "records": [{"id": key, "application_number": row.application_number,
                     "title": row.title, "abstract": row.abstract} for key, row in mapping.items()]}
         submitted = [item.model_dump() for item in request.records]
@@ -276,7 +329,7 @@ def _semantic_step(session, name, request):
             raise AppError(422, "SEMANTIC_COVERAGE_MISMATCH", "必须恰好提交本批全部短ID，不可重复、遗漏或新增")
         result = {mapping[item["id"]].id: semantics.validate_extraction(mapping[item["id"]], item) for item in submitted}
         _save_step(session, run, f"agent_batch_{request.batch_index}", result)
-        return {"run_id": run.id, "batch_index": request.batch_index,
+        return {**_batch_progress(session, run, rows, request.batch_index),
                 "review": {key: value["review_reasons"] for key, value in result.items() if value["review_reasons"]}}
     extractions = _extractions(session, run)
     labels = semantics.taxonomy_labels(extractions)
@@ -287,7 +340,11 @@ def _semantic_step(session, name, request):
             return {"run_id": run.id, "dimension": dimension, "labels": [{"id": k, "label": v} for k, v in ids.items()]}
         members = [member for theme in request.themes for member in theme.members]
         if len(members) != len(ids) or set(members) != set(ids):
-            raise AppError(422, "TAXONOMY_COVERAGE_MISMATCH", "主题必须恰好覆盖本维度全部短ID")
+            counts = Counter(members)
+            raise AppError(422, "TAXONOMY_COVERAGE_MISMATCH", "主题必须恰好覆盖本维度全部短ID，请按 details 修正后重新提交完整主题", {
+                "missing_ids": sorted(set(ids) - set(members)),
+                "duplicate_ids": sorted(key for key, count in counts.items() if count > 1),
+                "unknown_ids": sorted(set(members) - set(ids))})
         value = semantics.validate_taxonomy_dimension(dimension, labels,
             {dimension: [theme.model_dump() for theme in request.themes]})
         _save_step(session, run, "agent_taxonomy_" + dimension, value)
@@ -303,6 +360,9 @@ def _semantic_step(session, name, request):
 
 
 def execute_analysis(ctx):
+    if ctx.payload.get("semantic_execution") == "parallel":
+        from app.agent_semantics import analyze
+        return analyze(ctx)
     from app.db import session_scope
     from app.semantic_service import _persist
     with session_scope() as session:
@@ -312,7 +372,8 @@ def execute_analysis(ctx):
             session.expunge(row)
     taxonomy = ctx.payload["taxonomy"]
     assignments = semantics.assign_themes(ctx.payload["extractions"], taxonomy)
-    return ctx.step("persist_agent_analysis", lambda: _persist(ctx, rows, assignments, taxonomy, 0))
+    return ctx.step("persist_agent_analysis", lambda: _persist(ctx, rows, assignments, taxonomy,
+        len(rows) if ctx.payload.get("extraction_source_run_id") else 0))
 
 
 def _project_task(session, project, research, context, request):

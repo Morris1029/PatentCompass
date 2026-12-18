@@ -2,6 +2,20 @@
 
 独立 FastAPI 后端，提供专利样本导入、增量合并、Word 资料、项目与研究范围、对话编排、持久化任务、统计与全量语义分析、图表历史、报告版本以及 Word 导出。`web/` 已通过同源转发接入；不连接外部专利数据库。
 
+项目列表的“更多操作”支持永久删除项目。`DELETE /api/projects/{id}` 校验所有权并一并清除该项目的对话、研究和报告版本、分析图表、项目资料及导出文件，保留共享数据集。存在未结束任务时返回 `409 PROJECT_HAS_ACTIVE_TASKS`；支持 `Idempotency-Key` 重试。文件清理在数据库事务提交后执行。
+
+明确的内置 Agent 指令在已确认范围内直接执行，仍固定项目、研究、数据和报告版本。首次检索或分析须通过“研究范围与目标”卡片确认领域、目标和数据版本；普通问答可直接回答。检索默认 `auto`，编号和 IPC 走字段检索，自然语言优先混合检索；缺少向量索引时安排补建并说明关键词回退原因。联网政策、市场与企业资料使用 `search_web_sources` / `read_web_source`，保存原文与来源快照，不计入本地专利总量。
+
+候选方向与布局路线图直接由模型结合当前检索原文、研究目标和范围生成，经证据校验保存到两个工作台视图。没有分析时先建立快速统计底稿，已有统计或语义结果均可复用。完整语义分析仅在需要全量技术分类和主题矩阵时按需执行，不是生成研究方案的前置条件；仅完成统计或聊天建议不会被视为方案已保存。
+
+对话分为 `routing / executing / answering / completed` 阶段。轻量路由只读取当前请求和少量历史摘要；普通问候、能力介绍和一般知识问答直接绑定 chat，不要求业务准备。执行阶段只公开工具回执和进度，所需产物校验通过后调用 `finish_execution`，由不带业务工具的独立模型调用流式生成正式回答。消息事件与快照的 `channel=answer/execution` 固定所属区域，正文不因后续工具或校验移入执行链路。执行链路默认折叠，正文失败或取消后仍保留已接收文字。旧阶段和重置事件继续作为历史过程读取，旧业务检查点与已保存成果可恢复。
+
+完整导航报告通过共享的草稿、大纲、分节提交和发布工具生成，标题与章节由 Agent 组织。新报告采用 `schema_version=2` 文档树；`POST /api/reports/{id}/revisions` 可一次提交 `document`，与原 `operations` 或单块修改互斥，继续校验基础版本与当前版本。旧报告仅在读取时转换显示，历史快照保持不变。
+
+报告恢复会显式提供已保存草稿和下一节位置，同一执行上下文重复启动时复用现有草稿。章节事实保留完整总量，申请人和 IPC 等长排名仅发送前 30 组并注明截断；完整依据与图表版本仍冻结在后端。非法 JSON 工具参数不会执行；历史回放将被拒绝的参数标记为文本数据，避免模型服务因同一坏历史持续拒绝重试。引用须使用 `citation` 节点，格式错误会返回具体修正说明。
+
+统计图使用冻结数据与 ECharts；技术树、流程和路线图使用受控 `DiagramSpec` 程序绘制；场景插画使用 `generate_report_image`。`IMAGE_BASE_URL` / `IMAGE_API_KEY` 可留空以复用文本模型账号，`IMAGE_MODEL` 默认 `qwen-image-3.0`；百炼域名使用原生图像接口，其他服务使用 OpenAI Images 协议。图片及时保存到本地并记录提示词、模型和哈希，Word 导出使用报告固定的资产。
+
 ## 开发环境
 
 本机准备 Docker Desktop（Linux containers）、Python 3.11、uv。Node.js 24 只在本地单独验证图表渲染时需要；正常导出由 Docker worker 内置的 Node.js 执行。
@@ -55,10 +69,10 @@ Swagger 为 [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)，完整请
 外部兼容模型分开配置：
 
 ```dotenv
-LLM_BASE_URL=https://provider.example/v1
+LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 LLM_API_KEY=...
-LLM_MODEL=...
-LLM_EXTRA_BODY={}
+LLM_MODEL=deepseek-v4.1-flash-1214
+LLM_EXTRA_BODY={"enable_thinking":false}
 EMBEDDING_BASE_URL=https://provider.example/v1
 EMBEDDING_API_KEY=...
 EMBEDDING_MODEL=...
@@ -66,7 +80,7 @@ EMBEDDING_MODEL=...
 
 这些地址只是格式示例；基础地址需包含提供商要求的 API 前缀，适配器分别附加 `/responses` 和 `/embeddings`。规划、问答、语义抽取与归并、摘要、图表解读和改写均走 Responses，不回退到 Chat Completions。供应商须实际支持 Responses、工具往返和所用流式事件；仅支持 Chat Completions 的地址不能直接使用。
 
-默认配置留空，模型密钥不写入源码或日志。可选 `MODEL_TIMEOUT` 控制模型请求超时秒数。`LLM_EXTRA_BODY` 是可选 JSON 对象，仅传递提供商支持的额外参数，不能覆盖模型、输入、工具、流式和续接等受控字段；默认 `{}`。后端使用 `store=false` 并自行保存必要的输出项及工具结果；模型的拒绝、不完整或失败响应不会当作成功回答保存。配置项名称沿用原接口约定，不新增对外 Responses 聊天入口。
+对话模型默认使用 `deepseek-v4.1-flash-1214`，百炼 API Key 填入 `LLM_API_KEY`；密钥不写入源码或日志。可选 `MODEL_TIMEOUT` 控制模型请求超时秒数。`LLM_EXTRA_BODY` 是可选 JSON 对象，仅传递提供商支持的额外参数，不能覆盖模型、输入、工具、流式和续接等受控字段；默认 `{}`。后端使用 `store=false` 并自行保存必要的输出项及工具结果；模型的拒绝、不完整或失败响应不会当作成功回答保存。配置项名称沿用原接口约定，不新增对外 Responses 聊天入口。
 
 `EMBEDDING_BATCH_SIZE` 控制每次向量请求的文本数量，默认 10。应按模型服务的批次上限设置；模型或批次大小变化时使用不同检查点，已存在的相同模型向量仍复用。修改模型配置后需同时重启本地 API，并重新创建 worker 容器读取 `.env`。
 
@@ -89,7 +103,7 @@ uv run --project api --frozen python examples/capabilities.py
 
 异步 HTTP 调用需要 `Idempotency-Key`，返回 `202` 与 `run_id/status`；MCP 异步工具使用 `request` 加 `idempotency_key` 参数。任务状态、事件、取消和重试复用现有运行记录。独立报告构建和改写只产生内容，不自动发布或采用项目报告版本。完整输入、输出、示例和边界见[组件说明](../docs/capabilities.md)。
 
-独立 `patentcompass_agent/` 提供主 Agent Prompt、五项 Skills 和共享专业指令。新对话的内置运行层完整读取主 Prompt，按需加载 Skills，并与 MCP 共用 `tool_service` 参数契约及后端业务实现；专业判断由宿主模型完成。MCP 总计 39 项工具，包含 16 项项目/外部推理工具和三项技能发现/读取工具。`start_agent_task` 复用原报告发布、修改、图表与导出脚本，可在原前端查看同一成果。原运行恢复和无模型时的显式统计功能保留。配置、打包和验证边界见[迁移说明](../docs/portable-agent.md)。
+独立 `patentcompass_agent/` 提供主 Agent Prompt、六项 Skills 和共享专业指令。新对话的内置运行层完整读取主 Prompt，按需加载 Skills，并与 MCP 共用 `tool_service` 参数契约及后端业务实现；专业判断由宿主模型完成。MCP 总计 40 项工具，包含 17 项项目/外部推理工具和三项技能发现/读取工具。`start_agent_task` 复用原报告发布、修改、图表与导出脚本，可在原前端查看同一成果。原运行恢复和无模型时的显式统计功能保留。配置、打包和验证边界见[迁移说明](../docs/portable-agent.md)。
 
 ## 接口与最小使用流程
 
@@ -141,9 +155,9 @@ uv run --project api --frozen python examples/capabilities.py
 | `POST /api/charts/{id}/revisions` | 样式、局部筛选或模型解读 |
 | `PUT /api/charts/{id}/current-version` | 明确采用历史图表版本 |
 
-消息可使用 `action=auto`、`attachments=[material_id]`、`report_mode` 和 `semantic_mode`。旧客户端仍默认 `chat`，语义模式默认 `off`；前端采用 `auto` 并偏好完整语义模式，明确“只统计”的自然语言要求会进入统计模式。附件解析就绪后才允许发送，空文字仅在有附件时有效。受约束的计划、问题、检查点、消息和成果卡都持久化；等待输入必须使用返回的问题标识，发生并发变化时需明确重新确认。
+消息可使用 `action=auto`、`attachments=[material_id]`、`report_mode` 和 `semantic_mode`。旧客户端仍默认 `chat`；语义偏好支持 `auto/off/full`，聊天入口与默认值采用 `auto`。探索与突破口问答优先检索少量证据，普通分析先使用快速统计，自动选择全量时通过分析深度卡片说明范围和预计模型请求量。附件解析就绪后才允许发送，空文字仅在有附件时有效。受约束的计划、问题、检查点、消息和成果卡都持久化；等待输入必须使用返回的问题标识，发生并发变化时需明确重新确认。
 
-完整分析使用 `{"action":"analyze","semantic_mode":"full"}`。逐条处理所有入选申请，分别展示处理、完整归类和待复核数量；抽取、主题归并及归属缓存含原文、模型参数、提示和结构版本。统计值与主体矩阵由程序计算。材料不计入申请数。
+完整分析使用 `{"action":"analyze","semantic_mode":"full"}`。内置宿主一次启动语义任务，由同一模型按 Skill 在独立短上下文中处理每批最多 10 条、最多 4 路并发，主对话不再逐批读写和重复解释原文；外部 MCP 的手动批次协议保留。相同原文、模型参数和提示版本复用缓存，兼容的已取消/失败任务可复用已完成检查点。全量覆盖所有入选申请，分别展示处理、完整归类和待复核数量；统计值与主体矩阵由程序计算，材料不计入申请数。工具结果的 `execution` 返回实际模型请求数与上游提供的 token 用量。
 
 增量导入增加表单 `base_dataset_version_id`，按原申请号生成新完整快照；非空差异通过运行的 `import_conflicts` 问题逐项选择 `old/new/merge`，没有就绪前不可绑定。质量接口包含全部来源和差异。数据就绪后仍需显式采用新版本，旧报告继续读取旧数据。
 

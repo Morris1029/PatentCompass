@@ -81,6 +81,7 @@ test("modification labels use local time rather than the immutable revision numb
   assert.match(label, /^V1 · /);
   assert.match(label, /2026.*10.*20/);
   assert.match(label, /08:30:45/);
+  assert.match(revisionLabel({ research_number: 1, number: 9 }), /^V1 · 第 9 版 · /);
   assert.equal(revisionLabel({ research_number: 1 }), "V1 · 修改记录");
   assert.equal(revisionLabel({ research_number: 1, created_at: "invalid" }), "V1 · 修改记录");
 });

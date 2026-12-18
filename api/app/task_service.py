@@ -1,6 +1,7 @@
 """Durable task operations, independent of the transport that invokes them."""
 
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.errors import AppError
 from app.jobs import TERMINAL, create_run, emit_event
@@ -22,12 +23,19 @@ def research_record(session, research):
                         "current_analysis_id": context.get("analysis_id"), "revision": research.revision}}
 
 
-def get_run(session, run_id):
+def get_run(session, run_id, view="full"):
     from app.conversation_execution import activities_for_run, scope_editable_for_run
     from app.chat_streaming import stream_for_run
     run = owned(session, ResearchRun, run_id)
-    steps = session.scalars(select(RunStep).where(RunStep.run_id == run.id).order_by(RunStep.created_at)).all()
+    statement = select(RunStep).where(RunStep.run_id == run.id).order_by(RunStep.created_at)
+    if view == "progress":
+        statement = statement.options(defer(RunStep.result))
+    steps = session.scalars(statement).all()
     request = dict(run.input_request) if run.input_request else None
+    if request and request["kind"] == "dataset_selection":
+        from app.models import Project
+        from app.orchestration import ready_dataset_choices
+        request["versions"] = ready_dataset_choices(session, session.get(Project, run.project_id))
     if request and request["kind"] == "import_conflicts":
         request["conflicts"] = [record(row) for row in session.scalars(select(ImportConflict).where(
             ImportConflict.version_id == run.payload["dataset_version_id"], ImportConflict.resolution.is_(None)))]
@@ -36,10 +44,36 @@ def get_run(session, run_id):
         request["scope"] = {**(scope.content if scope else {}), **request.get("scope", {}), **request.get("changes", {})}
         request["scope_editable"] = scope_editable_for_run(run) if request["kind"] == "execution_confirmation" else True
     research_id = run.payload.get("research_id")
-    return public_value({**record(run, exclude=("lease_token", "payload")), "steps": [record(item) for item in steps],
+    progress = {}
+    agent = run.payload.get("agent_runtime", {})
+    if agent.get("findings"):
+        from app.study_evidence import review_window, study_preview
+        data = agent["findings"]
+        window = agent.get("preview_window")
+        intent = agent.get("route", {}).get("intent")
+        if "preview_window" not in agent and intent in {"statistics", "evidence"}:
+            # Earlier turns did not store their provisional comparison interval.
+            question = session.scalar(select(Message.content).where(
+                Message.run_id == run.id, Message.role == "user", Message.id == run.payload.get("message_id")))
+            window = review_window(data, intent, question or "")
+        progress["study_preview"] = study_preview(data, agent.get("citations", []), window)
+    if agent.get("progress", {}).get("writing"):
+        progress["report_progress"] = agent["progress"]["writing"]
+    if run.kind == "agent_report":
+        from app.report_draft_service import progress as report_progress
+        progress["report_progress"] = report_progress(session, run)
+    if view == "progress" and run.kind == "agent_analysis":
+        from app.agent_service import _batch_progress
+        receipt = _batch_progress(session, run, run.payload["sources"], 0)
+        progress["semantic_progress"] = {key: value for key, value in receipt.items() if key not in {"batch_index", "batch_status", "status", "run_id"}}
+        progress["semantic_progress"]["completed_dimensions"] = [item.key.removeprefix("agent_taxonomy_") for item in steps
+            if item.key.startswith("agent_taxonomy_") and item.status == "succeeded"]
+    return public_value({**record(run, exclude=("lease_token", "payload")), **progress,
+        "steps": [record(item, exclude=("result",) if view == "progress" else ()) for item in steps],
         "research_id": research_id,
         "context": research_record(session, session.get(ResearchVersion, research_id))["context"] if research_id else None,
         "input_request": request, "plan": run.payload.get("plan"),
+        "phase": run.payload.get("agent_runtime", {}).get("phase"),
         "origin_message_id": run.payload.get("message_id") or session.scalar(select(Message.id).where(
             Message.run_id == run.id, Message.role == "user")),
         "activities": activities_for_run(session, run), "stream": stream_for_run(session, run)})
@@ -81,8 +115,21 @@ def retry_run(session, run_id):
     old = owned(session, ResearchRun, run_id, lock=True)
     if old.status != "failed":
         raise AppError(409, "RUN_NOT_FAILED", "只能重试失败任务")
+    if old.payload.get("answer_version"):
+        raise AppError(409, "ANSWER_VERSION_RETRY_REQUIRED", "请在对话中重新回答")
     run = create_run(session, old.kind, payload=dict(old.payload), conversation_id=old.conversation_id, retry_of_id=old.id)
     run.project_id, run.scope_version_id, run.dataset_version_ids = old.project_id, old.scope_version_id, list(old.dataset_version_ids)
+    if old.kind == "agent_report":
+        from app.agent_service import _save_step, _steps
+        for key, value in _steps(session, old, "report_").items():
+            if key != "report_candidate":
+                _save_step(session, run, key, value)
+    # Rebind in the retry transaction, before the new worker can start or the
+    # caller can cancel the queued retry. Completed children remain historical.
+    children = session.scalars(select(ResearchRun).where(ResearchRun.owner_id == old.owner_id,
+        ResearchRun.payload["parent_run_id"].astext == old.id, ResearchRun.status.not_in(TERMINAL)).with_for_update()).all()
+    for child in children:
+        child.payload = {**child.payload, "parent_run_id": run.id}
     origin = session.get(Message, old.payload["message_id"]) if old.payload.get("message_id") else session.scalar(
         select(Message).where(Message.run_id == old.id, Message.role == "user"))
     if origin and origin.role == "user" and origin.conversation_id == old.conversation_id:

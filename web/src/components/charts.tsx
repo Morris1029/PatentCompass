@@ -31,11 +31,65 @@ export function EChart({ option, onSelect, large = false }: { option: Json; onSe
   }, [option, onSelect]);
   return <div ref={ref} className={`echart ${large ? "echart-large" : ""}`} role="img" aria-label={typeof option.title?.text === "string" ? option.title.text : "专利统计图，可点击数据查看原文记录"} />;
 }
-export function ChartCard({ id, projectId, frozen, onInsert }: { id: string; projectId: string; frozen?: Json; onInsert?: (chart: Json) => void }) {
-  const { data } = useApi(frozen ? null : `/api/charts/${id}`); const chart = frozen || data;
+export function ChartCard({ id, projectId, frozen, onInsert, interactive }: { id: string; projectId: string; frozen?: Json; onInsert?: (chart: Json) => void; interactive?: boolean }) {
+  const { data, error } = useApi(frozen ? null : `/api/charts/${id}`); const chart = frozen || data;
   const [open, setOpen] = useState(false);
+  if (error && !chart) return <ErrorNotice error={error} />;
   if (!chart) return <div className="chart-loading">正在读取图表…</div>;
+  if (interactive) return <InteractiveChart key={chart.version_id} chart={chart} projectId={projectId} />;
   return <section className="chart-card"><div className="section-head"><h3>{chart.option?.title?.text || chart.kind}</h3><button className="text-button" onClick={() => setOpen(true)}>{frozen ? "放大 / 查看 →" : "放大 / 编辑 →"}</button></div><EChart option={chart.option || {}} onSelect={() => setOpen(true)} /><p className="small muted">图表版本 {chart.version_number || chart.number || chart.version_id?.slice(0, 8)} · {frozen ? "报告快照" : "项目工作台"}{savedFilters(chart).length > 0 ? " · 局部筛选" : ""}</p><ChartScope chart={chart} />{open && <ChartDialog id={id} initial={chart} projectId={projectId} frozen={!!frozen} close={() => setOpen(false)} onInsert={onInsert} />}</section>;
+}
+function InteractiveChart({chart, projectId}: {chart:Json; projectId:string}) {
+  const [search,setSearch]=useState("");
+  const [offset,setOffset]=useState(0);
+  const [selected,setSelected]=useState<string>();
+  const [cursors,setCursors]=useState<string[]>([]);
+  const [table,setTable]=useState(false);
+  const [edit,setEdit]=useState(false);
+  const annual=chart.kind==="yearly";
+  const rows:Json[]=[...(chart.data?.all_rows||[])].sort((a,b)=>annual?Number(a.label)-Number(b.label):b.count-a.count);
+  const matches=rows.filter(r=>r.label.toLowerCase().includes(search.trim().toLowerCase()));
+  const visible=matches.slice(offset,offset+12);
+  const current=visible.find(r=>r.value===selected)||visible[0];
+  const peak=Math.max(1,...rows.map(r=>r.count));
+  const total=chart.provenance?.application_ids?.length;
+  const cursor=cursors.at(-1);
+  const {data:result,error}=useApi<Page>(current?.count?
+    `/api/projects/${projectId}/patents?chart_id=${chart.id}&chart_version_id=${chart.version_id}&dimension_value=${encodeURIComponent(current.value)}&limit=5${cursor?"&cursor="+encodeURIComponent(cursor):""}`:null);
+  function choose(value?:string){setSelected(value);setCursors([]);}
+  function page(start:number){setOffset(start);choose();}
+  const title=chart.option?.title?.text||chart.kind;
+  return <div className="pc-grid wb-chart">
+    <section className="pc-box">
+      <div className="pc-between"><h2>{title}</h2><div className="pc-actions">
+        <button className="pc-link" onClick={()=>setTable(!table)}>{table?"切换图表":"查看表格"}</button>
+        <button className="pc-link" onClick={()=>setEdit(true)}>图表版本与编辑 ↗</button>
+      </div></div>
+      <p>{total!=null?"统计范围 "+total+" 件 · ":""}图表 V{chart.number} · {savedFilters(chart).length?"已应用局部筛选":"沿用分析范围"}</p>
+      {rows.length>12&&<div className="pc-between pc-filter"><input type="search" placeholder="查找分组" aria-label="查找分组" value={search} onChange={e=>{setSearch(e.target.value);page(0)}}/>
+        <small>{matches.length} 组 · 第 {Math.floor(offset/12)+1} 页</small>
+        <button className="pc-link" disabled={!offset} onClick={()=>page(offset-12)}>上一页</button>
+        <button className="pc-link" disabled={offset+12>=matches.length} onClick={()=>page(offset+12)}>下一页</button></div>}
+      {!visible.length?<p className="pc-empty">{search?"未找到匹配分组":"本图没有可核对的数据。"}</p>:
+        table?<DataTable headings={["分组","申请件数"]} rows={visible.map(r=>[<button key={r.value} className="pc-link" onClick={()=>choose(r.value)}>{r.label}</button>,r.count])}/>:
+        annual?<div className="wb-years">{visible.map(r=><button key={r.value} onClick={()=>choose(r.value)} aria-pressed={current===r}>
+          <b>{r.count}</b><i style={{height:Math.round(177*r.count/peak)}}/><span>{r.label}</span></button>)}</div>:
+        <div className="pc-bars">{visible.map(r=><button key={r.value} onClick={()=>choose(r.value)} aria-pressed={current===r}>
+          <span>{r.label}</span><i><i style={{width:100*r.count/peak+"%"}}/></i><b>{r.count} 件</b></button>)}</div>}
+      <div className="pc-summary"><small>{annual?"按申请年去重统计。未显示的年份没有样本，不代表行业没有申请。":"各组按申请去重，多标签或共同申请人可分别计入不同组。"}</small></div>
+    </section>
+    <aside className="pc-box pc-proof"><small>原文核查</small>
+      {current?<><h2>{current.label}</h2><div className="pc-count">{current.count} <span>件申请</span></div>
+        <ErrorNotice error={error}/>
+        {!result&&!error&&current.count>0&&<p>正在读取申请…</p>}
+        {result?.items.map(row=><details key={row.id} className="wb-patent"><summary><small>{row.application_number}</small>{row.title}</summary><p>{row.applicants?.join("、")}</p><p>{row.abstract||"未提供摘要"}</p></details>)}
+        {(cursor||result?.next_cursor)&&<div className="pc-between pc-pager">
+          <button className="pc-link" disabled={!cursor} onClick={()=>setCursors(cursors.slice(0,-1))}>前 5 件</button>
+          第 {cursors.length+1} 页<button className="pc-link" disabled={!result?.next_cursor} onClick={()=>setCursors([...cursors,result!.next_cursor!])}>后 5 件</button></div>}
+      </>:<p>选择有数据的分组查看原始申请。</p>}
+    </aside>
+    {edit&&<ChartDialog projectId={projectId} id={chart.id} initial={chart} close={()=>setEdit(false)}/>}
+  </div>;
 }
 export function ChartOption({ id }: { id: string }) {
   const { data } = useApi(`/api/charts/${id}`);
@@ -48,7 +102,9 @@ export function ChartDialog({ id, initial, projectId, close, frozen, onInsert }:
   const { data: history } = useApi<Page>(`/api/charts/${id}/versions?limit=200`);
   const { data: current } = useApi(`/api/charts/${id}?version_id=${version}`);
   const chart = frozen && version === initial.version_id ? initial : current || initial;
-  const { data: drill, error: drillError } = useApi<Page>(name ? `/api/projects/${projectId}/patents?chart_id=${id}&chart_version_id=${version}&dimension_value=${encodeURIComponent(name)}&limit=100` : null);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const displayName = chart.data?.all_rows?.find((row: Json) => row.value === name)?.label || name;
+  const { data: drill, error: drillError } = useApi<Page>(name ? `/api/projects/${projectId}/patents?chart_id=${id}&chart_version_id=${version}&dimension_value=${encodeURIComponent(name)}&limit=50${cursors.length ? `&cursor=${encodeURIComponent(cursors.at(-1)!)}` : ""}` : null);
   const track = useStore(s => s.track);
   const modify = async () => {
     try {
@@ -59,11 +115,15 @@ export function ChartDialog({ id, initial, projectId, close, frozen, onInsert }:
     } catch (e) { setError(e); }
   };
   return <Modal title="图表与原文证据" wide close={close}>
-    <div className="chart-version-bar"><label>浏览版本 <select value={version} onChange={e => { setVersion(e.target.value); setName(undefined); }}>{(history?.items || [initial]).map(row => <option key={row.version_id || row.id} value={row.version_id || row.id}>V{row.number || row.version_number || 1}{(row.version_id || row.id) === history?.current_version_id ? " · 当前采用" : ""}</option>)}</select></label>{!frozen && history?.current_version_id && history.current_version_id !== version && <button className="text-button" onClick={async () => { try { await put(`/api/charts/${id}/current-version`, { version_id: version, expected_current_version_id: history.current_version_id }); await refresh(); } catch (e) { setError(e); } }}>采用此图表版本</button>}{onInsert && <button className="btn secondary" onClick={() => onInsert(chart)}>插入报告</button>}</div>
+    <div className="chart-version-bar"><label>浏览版本 <select value={version} onChange={e => { setVersion(e.target.value); setName(undefined); setCursors([]); }}>{(history?.items || [initial]).map(row => <option key={row.version_id || row.id} value={row.version_id || row.id}>V{row.number || row.version_number || 1}{(row.version_id || row.id) === history?.current_version_id ? " · 当前采用" : ""}</option>)}</select></label>{!frozen && history?.current_version_id && history.current_version_id !== version && <button className="text-button" onClick={async () => { try { await put(`/api/charts/${id}/current-version`, { version_id: version, expected_current_version_id: history.current_version_id }); await refresh(); } catch (e) { setError(e); } }}>采用此图表版本</button>}{onInsert && <button className="btn secondary" onClick={() => onInsert(chart)}>插入报告</button>}</div>
     <ChartScope chart={chart} />
-    <EChart option={chart.option || {}} large onSelect={label => setName(chart.data?.all_rows?.find((row: Json) => row.label === label)?.value || label)} />
+    <EChart option={chart.option || {}} large onSelect={label => { setCursors([]); setName(chart.data?.all_rows?.find((row: Json) => row.label === label)?.value || label); }} />
     <p className="small muted">点击数据查看对应快照中的申请记录。共同申请人采用全计数；多 IPC 标签分别计数。</p>
-    {name && <section className="section"><div className="section-head"><h3>原文下钻 · {name}</h3><button className="text-button" onClick={() => setName(undefined)}>收起</button></div><ErrorNotice error={drillError} />{drill?.items && <DataTable headings={["申请号", "名称", "申请人"]} rows={drill.items.map(item => [item.application_number, <details key={item.id}><summary>{item.title}</summary><p className="small whitespace">{item.abstract}</p></details>, item.applicants?.join("；")])} />}</section>}
+    {name && <section className="section"><div className="section-head"><h3>原文下钻 · {displayName}</h3><button className="text-button" onClick={() => setName(undefined)}>收起</button></div><ErrorNotice error={drillError} />{drill?.items && <DataTable headings={["申请号", "名称", "申请人"]} rows={drill.items.map(item => [item.application_number, <details key={item.id}><summary>{item.title}</summary><p className="small whitespace">{item.abstract}</p></details>, item.applicants?.join("；")])} />}{drill && <div className="actions">
+      <button className="text-button" disabled={!cursors.length} onClick={() => setCursors(cursors.slice(0, -1))}>上一页</button>
+      <span>第 {cursors.length + 1} 页</span>
+      <button className="text-button" disabled={!drill.next_cursor} onClick={() => setCursors([...cursors, drill.next_cursor!])}>下一页</button>
+    </div>}</section>}
     {!frozen ? <section className="section"><div className="segmented" role="tablist" aria-label="图表编辑方式">{[["style", "呈现样式"], ["data", "数据范围"], ["insight", "图表解读"]].map(([value, label]) => <button key={value} role="tab" aria-selected={mode === value} className={mode === value ? "active" : ""} onClick={() => setMode(value)}>{label}</button>)}</div>
       {mode === "style" && <div className="form-grid"><label className="form-field">图表标题<input value={title} onChange={e => setTitle(e.target.value)} /></label><label className="form-field">主色<input type="color" value={color} onChange={e => setColor(e.target.value)} /></label><p className="small muted">只修改展示配置，统计数据保持原有快照。</p></div>}
       {mode === "data" && <><div className="form-grid"><label className="form-field">关键词<input value={query} onChange={e => setQuery(e.target.value)} /></label><label className="form-field">申请人<input value={applicant} onChange={e => setApplicant(e.target.value)} /></label><label className="form-field">IPC<input value={ipc} onChange={e => setIpc(e.target.value)} /></label></div><p className="small muted">确认后基于此图表的数据版本重新统计；项目共享范围保持原有设置。</p></>}

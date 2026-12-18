@@ -14,6 +14,15 @@ def _value(row, key, default=None):
     return row.get(key, default) if isinstance(row, Mapping) else getattr(row, key, default)
 
 
+def geography_view(summary):
+    unavailable = {"protection": "缺少有效保护地及法律状态", "family": "没有完整同族数据"}
+    regions = summary.get("regions", {})
+    if not regions.get("provinces"):
+        unavailable["province"] = "样本没有省级来源信息"
+    return {"country": summary["country"], **regions, "unavailable": unavailable,
+            "counting_method": "同一申请在每个来源地计一次，申请人来源不等于保护地"}
+
+
 def compute_statistics(records, publications=None, versions=None) -> dict:
     """Count each application once and each distinct applicant/IPC/country once per application.
 
@@ -49,6 +58,17 @@ def compute_statistics(records, publications=None, versions=None) -> dict:
                "country": ranking(countries, "country"), "quality": _value(versions[0], "quality", {}) if versions else {},
                "source_metadata": _value(versions[0], "source_metadata", {}) if versions else {},
                "counting_method": dict(COUNTING_METHOD)}
+    locations = [p.raw_record.get("_geo", {}) for p in patents]
+    if any(locations):
+        regions = {}
+        for field in ("provinces", "cities", "offices"):
+            groups = defaultdict(list)
+            for patent, location in zip(patents, locations):
+                for label in dict.fromkeys(location.get(field, [])):
+                    groups[label].append(patent.id)
+            regions[field] = ranking(groups, "name")
+            regions[field + "_coverage"] = sum(bool(loc.get(field)) for loc in locations)
+        summary["regions"] = regions
     representative = [{"application_id": p.id, "application_number": p.application_number,
                        "publication_numbers": sorted(publication_map[p.id]), "title": p.title, "abstract": p.abstract,
                        "source_sheet": p.source_sheet, "source_row": p.source_row, "dataset_version_id": p.dataset_version_id}

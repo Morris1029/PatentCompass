@@ -36,6 +36,7 @@ class Capability:
 
 
 CAPABILITIES = {
+    "generate_report_image": Capability(inputs.ImageInput, "按需生成封面或场景插画，保存真实图片及模型参数；不生成数据图", True),
     "parse_patent_workbook": Capability(inputs.FileInput, "解析上传的专利工作簿，保留原始行和质量说明", True),
     "parse_document": Capability(inputs.FileInput, "解析 Word 正文和表格，返回原文位置", True),
     "search_patents": Capability(inputs.SearchInput, "在明确的数据和范围中检索专利，返回原文与版本依据"),
@@ -102,6 +103,8 @@ def _source_file(session, file_id):
 
 def _freeze(session, request):
     payload = request.model_dump(mode="json")
+    if isinstance(request, inputs.ImageInput):
+        owned(session, Project, request.project_id)
     if isinstance(request, inputs.PatentInput):
         rows = _patents(session, request)
         if not rows:
@@ -125,6 +128,10 @@ def _version_snapshots(session, version_ids):
 
 
 def _model_fingerprint(name, request):
+    if name == "generate_report_image":
+        settings = get_settings()
+        return hashlib.sha256(json.dumps({"model": settings.image_model,
+            "base_url": settings.image_base_url or settings.llm_base_url}, sort_keys=True).encode()).hexdigest()
     prefix = "embedding" if name == "build_embeddings" else "llm"
     uses_model = name in {"classify_patents", "build_embeddings"} or (
         name == "build_report" and request.report_mode == "ai") or (
@@ -155,7 +162,8 @@ def invoke(session, name, payload, idempotency_key=None):
     def submit():
         frozen = _freeze(session, request)
         source_ids = [str(value) for value in (getattr(request, "dataset_version_ids", None) or [])]
-        run = create_run(session, "capability", payload={"capability": name, "capability_version": 1,
+        project = owned(session, Project, request.project_id) if isinstance(request, inputs.ImageInput) else None
+        run = create_run(session, "capability", project, payload={"capability": name, "capability_version": 1,
                          "input": frozen, "source_dataset_version_ids": source_ids,
                          "source_versions": _version_snapshots(session, source_ids),
                          "model_fingerprint": _model_fingerprint(name, request)})
@@ -188,6 +196,19 @@ def _artifact(session, data, filename, ctx):
 
 def _execute(session, name, request, ctx=None):
     from patentcompass_core import charts, documents, parsing, rendering, reports, retrieval, semantics, statistics
+    if name == "generate_report_image":
+        owned(session, Project, request.project_id)
+        generated = (ctx.step("generate_illustration", lambda: model_provider.generate_image(request.prompt, request.size))
+                     if ctx else model_provider.generate_image(request.prompt, request.size))
+        from app.public_http import download_public
+        data, media_type, _ = download_public(generated["url"], max_bytes=20_000_000)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise AppError(502, "IMAGE_RESPONSE_INVALID", "生图服务没有返回有效的 PNG 图片")
+        value = _artifact(session, data, "illustration.png", ctx)
+        row = session.get(StoredFile, value["file_id"])
+        row.project_id = str(request.project_id)
+        return {**value, "generation": {key: item for key, item in generated.items() if key != "url"},
+                "caption": "AI 生成示意图"}
     if name in {"parse_patent_workbook", "parse_document"}:
         source, path = _source_file(session, request.file_id)
         value = parsing.parse_workbook(path) if name == "parse_patent_workbook" else {"blocks": documents.parse_document(path)}
@@ -215,8 +236,10 @@ def _execute(session, name, request, ctx=None):
         data = rendering.render_chart(request.option, renderer=_renderer())
         return _artifact(session, data, Path(request.filename).stem + ".png", ctx)
     if name == "export_docx":
+        from app.report_service import load_report_image
         data = rendering.build_docx(request.content.model_dump(), request.version_number, renderer=_renderer(),
-                                    check_cancelled=ctx.check_cancelled if ctx else lambda: None)
+                                    check_cancelled=ctx.check_cancelled if ctx else lambda: None,
+                                    load_image_callable=load_report_image)
         return _artifact(session, data, Path(request.filename).stem + ".docx", ctx)
     if name == "revise_report_content":
         content = reports.revise_report_content(request.content.model_dump(),
@@ -228,29 +251,7 @@ def _execute(session, name, request, ctx=None):
 
     patents = _patents(session, request)
     if name == "search_patents":
-        searches = request.queries or [request.q]
-        combined, query_counts = {}, []
-        for query in searches:
-            kwargs = {}
-            if request.mode in {"semantic", "hybrid"}:
-                if not get_settings().embedding_enabled:
-                    raise AppError(503, "MODEL_NOT_CONFIGURED", "尚未配置向量模型")
-                if request.dataset_version_ids:
-                    indexed = {row.application_id: row for row in session.scalars(select(PatentEmbedding).where(
-                        PatentEmbedding.application_id.in_([p.id for p in patents]), PatentEmbedding.model == get_settings().embedding_model))}
-                    if any(p.id not in indexed or indexed[p.id].text_sha256 != retrieval.text_hash(p) for p in patents):
-                        raise AppError(409, "EMBEDDING_INDEX_NOT_READY", "请先建立当前数据和模型的向量索引")
-                    vectors = {key: row.embedding for key, row in indexed.items()}
-                else:
-                    vectors = dict(zip([p.id for p in patents], _embed_records(patents, ctx)))
-                kwargs = {"embeddings": vectors, "query_vector": model_provider.embed([query])[0]}
-            found = retrieval.search_patents(patents, {**request.filters, "q": query, "mode": request.mode}, **kwargs)
-            query_counts.append({"query": query, "matched_count": found["candidate_count"]})
-            combined.update({row["id"]: row for row in found["items"]})
-        items = list(combined.values())
-        return {**found, "items": items[request.offset:request.offset + request.limit], "matched_count": len(items),
-                "candidate_count": len(items), "returned_count": len(items[request.offset:request.offset + request.limit]),
-                "query_counts": query_counts, "next_offset": request.offset + request.limit if len(items) > request.offset + request.limit else None}
+        return _search_patents(session, request, patents, ctx)
     if name == "compute_statistics":
         return statistics.compute_statistics(patents, versions=_version_snapshots(session, request.dataset_version_ids or []))
     if name == "classify_patents":
@@ -292,6 +293,55 @@ def _execute(session, name, request, ctx=None):
                                          "text": synthesis["text"], "origin": "model"})
         return {"content": content}
     raise AppError(404, "CAPABILITY_NOT_FOUND", "能力不存在")
+
+
+
+def _search_patents(session, request, patents, ctx):
+    from patentcompass_core import retrieval
+    results, query_counts, index_id = [], [], None
+    for query in request.queries or [request.q]:
+        requested, mode, active = retrieval.resolve_search({**request.filters, "q": query, "mode": request.mode})
+        kwargs, fallback = {}, None
+        if mode in {"semantic", "hybrid"}:
+            try:
+                if not get_settings().embedding_enabled:
+                    raise AppError(503, "MODEL_NOT_CONFIGURED", "尚未配置向量模型")
+                if request.dataset_version_ids:
+                    hashes = {p.id: retrieval.text_hash(p) for p in patents}
+                    indexed = {row.application_id: row for row in session.scalars(select(PatentEmbedding).where(
+                        PatentEmbedding.application_id.in_(hashes), PatentEmbedding.model == get_settings().embedding_model))
+                        if row.text_sha256 == hashes[row.application_id]}
+                    if any(p.id not in indexed for p in patents):
+                        raise AppError(409, "EMBEDDING_INDEX_NOT_READY", "请先建立当前数据和模型的向量索引")
+                    vectors = {key: row.embedding for key, row in indexed.items()}
+                else:
+                    vectors = dict(zip([p.id for p in patents], _embed_records(patents, ctx)))
+                kwargs = {"embeddings": vectors, "query_vector": model_provider.embed([query])[0]}
+            except AppError as error:
+                if requested != "auto" or error.code not in {"MODEL_NOT_CONFIGURED", "EMBEDDING_INDEX_NOT_READY",
+                                                             "MODEL_REQUEST_FAILED"}:
+                    raise
+                fallback, mode = error.code, "keywords"
+                active["q"] = retrieval.fallback_query(query)
+                if error.code == "EMBEDDING_INDEX_NOT_READY" and request.dataset_version_ids:
+                    from app.data_service import schedule_embedding_index
+                    project = session.get(Project, ctx.project_id) if ctx and ctx.project_id else None
+                    index_id = schedule_embedding_index(session, project, request.dataset_version_ids)
+        found = retrieval.search_patents(patents, {**active, "mode": mode}, **kwargs)
+        found.update(requested_mode=requested, fallback_reason=fallback)
+        results.append(found)
+        query_counts.append({"query": query, "matched_count": found["candidate_count"], "mode": found["mode"],
+                             "fallback_reason": fallback})
+    limit = 500 if any(result["mode"] in {"semantic", "hybrid"} for result in results) else sum(len(r["items"]) for r in results)
+    items, scores = retrieval.combine_search_results(results, max(1, limit))
+    modes = {result["mode"] for result in results}
+    mode = "hybrid" if modes & {"semantic", "hybrid"} else "field" if modes == {"field"} else "keywords"
+    return {**results[-1], "mode": mode, "scores": scores, "items": items[request.offset:request.offset + request.limit],
+        "matched_count": len(items), "candidate_count": len(items), "returned_count": len(items[request.offset:request.offset + request.limit]),
+        "fallback_reason": next((r["fallback_reason"] for r in results if r["fallback_reason"]), None),
+        "index_run_id": index_id, "query_counts": query_counts,
+        "count_kind": "ranked_candidates" if mode == "hybrid" else "matches",
+        "next_offset": request.offset + request.limit if len(items) > request.offset + request.limit else None}
 
 
 def _embed_records(patents, ctx=None):

@@ -27,7 +27,7 @@ EVENT_FIELDS = {
     "input.required": {"kind", "title", "prompt"},
     "input.received": {"kind"},
     "plan.ready": {"action", "reason"},
-    "activity.updated": {"id", "kind", "status"} | ARTIFACT_KEYS,
+    "activity.updated": {"id", "kind", "status", "phase", "processed_count", "total_count"} | ARTIFACT_KEYS,
     "artifact.ready": ARTIFACT_KEYS,
     "run.completed": {"status"},
     "run.failed": {"status"},
@@ -49,7 +49,7 @@ def configuration():
     tools = [{"name": name, "description": spec.description, "group": spec.group,
               "read_only": spec.read_only, "native": name in names,
               "parameters": spec.arguments.model_json_schema()} for name, spec in catalogue().items()]
-    return {"identity": {"owner_id": settings.dev_owner_id, "display_name": "本地用户"},
+    return {"identity": {"owner_id": settings.dev_owner_id, "display_name": "测试账号"},
         "model": {"name": settings.llm_model or None, "configured": settings.llm_enabled,
                   "embedding_name": settings.embedding_model or None, "embedding_configured": settings.embedding_enabled},
         "agent": {"name": "PatentCompass", "runtime_version": 1,
@@ -73,7 +73,7 @@ def error_summary(error):
     if not isinstance(error, dict):
         return None
     message = str(error.get("message", ""))[:1000]
-    for value in (get_settings().llm_api_key, get_settings().embedding_api_key):
+    for value in (get_settings().llm_api_key, get_settings().embedding_api_key, get_settings().image_api_key):
         if value:
             message = message.replace(value, "[redacted]")
     # Provider errors can include URLs or connection details. Their raw messages

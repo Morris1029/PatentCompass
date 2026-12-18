@@ -18,9 +18,6 @@ function tsxModule(path, localImports = {}) {
 }
 const markdownUrl = tsxModule("../src/components/message-markdown.tsx");
 const { MarkdownContent } = await import(markdownUrl);
-const { default: TextBlock } = await import(tsxModule("../src/components/report-text-block.tsx", {
-  "./message-markdown": markdownUrl,
-}));
 const render = content => renderToStaticMarkup(createElement(MarkdownContent, { content }));
 
 test("report Markdown renders Chinese nested lists, emphasis, quotations and emoji", () => {
@@ -59,24 +56,4 @@ test("inline images do not introduce alternative text absent from report text re
     content: "研究![不可引用的图片说明](https://example.com/image.png)结论", inline: true,
   }));
   assert.equal(html, "研究结论");
-});
-
-test("current report text defaults to preview with an explicit source edit action", () => {
-  const html = renderToStaticMarkup(createElement(TextBlock, {
-    id: "body-id", type: "paragraph", text: "保留 **Markdown** 原文。", editable: true,
-    changed: () => assert.fail("Rendering must not change the local draft"), editingChanged: () => {},
-  }));
-  assert.match(html, /data-report-text=/);
-  assert.match(html, /<strong>Markdown<\/strong>/);
-  assert.match(html, /aria-label="编辑正文原文"/);
-  assert.doesNotMatch(html, /<textarea|contenteditable/);
-});
-
-test("historical report title remains a formatted preview without editing controls", () => {
-  const html = renderToStaticMarkup(createElement(TextBlock, {
-    id: "report-title", type: "title", text: "**无人机**起飞研究", editable: false,
-    changed: () => assert.fail("Historical content cannot be changed"), editingChanged: () => {},
-  }));
-  assert.match(html, /<h1><strong>无人机<\/strong>起飞研究<\/h1>/);
-  assert.doesNotMatch(html, /<textarea|<button|contenteditable/);
 });

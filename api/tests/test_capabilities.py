@@ -92,11 +92,12 @@ def dataset(db_session, records):
     return dataset, version, rows
 
 
-def test_directory_exposes_sixteen_typed_capabilities(client):
+def test_directory_exposes_typed_capabilities(client):
     response = client.get("/api/capabilities")
     assert response.status_code == 200, response.text
     items = {item["name"]: item for item in response.json()["items"]}
-    assert set(items) == set(capability_service.CAPABILITIES) and len(items) == 16
+    assert set(items) == set(capability_service.CAPABILITIES)
+    assert "generate_report_image" in items
     assert items["compute_statistics"]["execution"] == "inline"
     assert items["export_docx"]["execution"] == "task"
     assert all(item["input_schema"]["type"] == "object" for item in items.values())
@@ -254,7 +255,8 @@ def test_http_and_mcp_use_one_idempotency_record_and_the_same_statistics(client,
         async with Client(server) as mcp:
             tools = await mcp.list_tools()
             from app.agent_service import TOOLS
-            assert len(tools.tools) == 23 + len(TOOLS)
+            from app.tool_service import catalogue
+            assert {tool.name for tool in tools.tools} == set(catalogue())
             result = await mcp.call_tool("build_report", {"request": {"records": records},
                                                          "idempotency_key": "cross-protocol-key"})
             assert not result.is_error, result

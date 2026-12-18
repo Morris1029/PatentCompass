@@ -568,6 +568,13 @@ input[type="radio"], input[type="checkbox"] { accent-color: var(--accent); width
 .agent-welcome .label { display: block; margin-bottom: 13px; color: var(--accent); font-size: 12px; font-weight: 650; }
 .draft .agent-welcome h1 { font-size: clamp(30px, 3vw, 40px); line-height: 1.35; letter-spacing: -.8px; }
 .agent-welcome p { max-width: 620px; margin: 11px auto 0; color: var(--muted); font-size: 14px; }
+.welcome-questions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 20px; }
+.welcome-questions button { background: transparent; border: 1px solid var(--line); border-radius: 18px; font-size: 12px; color: var(--muted); padding: 6px 12px; }
+.welcome-questions button:is(:hover, :focus-visible) { color: var(--accent); border-color: currentColor; }
+@media (max-width: 640px) {
+  .welcome-questions { margin-top: 12px; }
+  .welcome-questions button { font-size: 12px; padding: 5px 9px; }
+}
 .agent-dialogue { width: 100%; max-width: 880px; }
 .conversation-thread { display: flex; flex-direction: column; gap: 24px; width: 100%; padding: 0 0 30px; }
 .conversation-message { display: flex; align-items: flex-start; gap: 13px; width: 100%; }
@@ -660,6 +667,16 @@ input[type="radio"], input[type="checkbox"] { accent-color: var(--accent); width
 .workspace-shell .agent-composer { border-radius: 18px; }
 .workspace-shell .agent-composer-actions { align-items: center; }
 .composer-tools { display: flex; align-items: center; min-width: 0; gap: 10px; margin-right: auto; color: var(--muted); font-size: 11px; }
+.starter-name { display: flex; gap: 8px; align-items: center; min-width: 0; font-size: 12px; white-space: nowrap; }
+.starter-name input { width: min(32ch, 46vw); min-width: 0; padding: 4px 6px; background: transparent; border: 0; border-bottom: 1px solid var(--line); color: var(--ink); font: inherit; }
+.starter-name input:focus-visible { outline: 2px solid var(--accent); border-radius: 4px; }
+.study-preview, .scope-preview { display: grid; gap: 7px; margin: 12px 0; padding: 11px 15px; border-left: 3px solid var(--accent); background: #f3f9f8; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.study-preview summary { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; cursor: pointer; color: var(--accent); }
+.study-preview details[open] summary { white-space: normal; }
+.study-preview details { min-width: 0; }
+.study-preview p { margin: 8px 0; }
+.draft-progress { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; color: var(--accent); }
+.draft-progress progress { width: 110px; height: 7px; accent-color: var(--accent); }
 .composer-attach { display: grid; place-items: center; flex: 0 0 auto; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 8px; color: #526d7d; background: transparent; cursor: pointer; }
 .composer-attach:hover { color: var(--accent); background: #edf5f4; }
 .composer-attachments { display: flex; flex-wrap: wrap; gap: 8px; }

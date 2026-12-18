@@ -171,7 +171,9 @@ def test_legacy_adoption_requires_restore_for_history_and_old_links_stay_frozen(
     display = client.get(f"/api/reports/{first['report_id']}/versions/{original.id}", params={"view": "display"})
     assert full.status_code == display.status_code == 200
     assert full.json()["content"] == frozen
-    assert display.json()["content"] == {key: frozen[key] for key in ("title", "layout", "blocks")}
+    assert {key: display.json()["content"][key] for key in ("title", "layout", "blocks")} == {
+        key: frozen[key] for key in ("title", "layout", "blocks")}
+    assert display.json()["content"]["document"]["type"] == "doc"
     assert full.json()["research_number"] == display.json()["research_number"] == 1
 
 

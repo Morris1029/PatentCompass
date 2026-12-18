@@ -2,8 +2,9 @@
 import { useEffect, useRef, useState } from "react";
 import useSWR from "swr";
 import { api, Json, Page, statusLabel, useApi } from "@/lib/api";
-import { activeRunInterval, managementTabs } from "@/lib/management";
-import { Empty, ErrorNotice } from "./shared";
+import { activeRunInterval, managementTabs, skillNames, taskName } from "@/lib/management";
+import { Empty, ErrorNotice, Modal } from "./shared";
+import WorkspaceIcon from "./workspace-icon";
 
 type Go = (changes: Record<string, string | null>) => void;
 const configurationPath = "/api/management/configuration";
@@ -16,7 +17,6 @@ export function UserMenu({ openManagement }: { openManagement: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const item = useRef<HTMLButtonElement>(null);
-  const { data } = useSWR<Json>(open ? configurationPath : null, api, configOptions);
   useEffect(() => {
     if (!open) return;
     item.current?.focus();
@@ -24,36 +24,80 @@ export function UserMenu({ openManagement }: { openManagement: () => void }) {
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
   }, [open]);
-  return <div className="sidebar-account" ref={ref} onKeyDown={event => {
+  return <div className="account-control" ref={ref} onKeyDown={event => {
     if (event.key === "Escape") { event.stopPropagation(); setOpen(false); trigger.current?.focus(); }
     if (open && ["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) { event.preventDefault(); item.current?.focus(); }
     if (event.key === "Tab") setOpen(false);
   }}>
-    {open && <div className="account-menu" role="menu" aria-label="用户菜单"><div className="account-identity"><strong>{data?.identity.display_name || "本地用户"}</strong><small>{data?.identity.owner_id || "正在读取用户信息…"}</small></div><button ref={item} role="menuitem" onClick={() => { setOpen(false); openManagement(); }}>运行管理<span aria-hidden="true">↗</span></button></div>}
-    <button ref={trigger} className="account-trigger" aria-label="本地用户菜单" aria-haspopup="menu" aria-expanded={open} title="用户与运行管理" onClick={() => setOpen(value => !value)} onKeyDown={event => { if (["ArrowUp", "ArrowDown"].includes(event.key)) { event.preventDefault(); setOpen(true); } }}><span className="account-avatar" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><circle cx="12" cy="8" r="4" /><path d="M4 22v-3a8 8 0 0 1 16 0v3" /></svg></span><span className="account-label"><strong>{data?.identity.display_name || "本地用户"}</strong><small>用户与运行管理</small></span><span className="account-chevron" aria-hidden="true">⌃</span></button>
+    <button ref={trigger} className="account-trigger" aria-label="测试账号菜单" aria-haspopup="menu" aria-expanded={open}
+      title="测试账号" onClick={() => setOpen(value => !value)} onKeyDown={event => {
+        if (["ArrowUp", "ArrowDown"].includes(event.key)) { event.preventDefault(); setOpen(true); }
+      }}>
+      <span className="account-avatar" aria-hidden="true"><WorkspaceIcon name="user" size={20} /></span>
+      <span className="account-label">测试账号</span>
+      <span className="account-chevron"><WorkspaceIcon name="chevron" size={15} /></span>
+    </button>
+    {open && <div className="account-menu" role="menu" aria-label="用户菜单">
+      <button ref={item} role="menuitem" onClick={() => { setOpen(false); openManagement(); }}>
+        <WorkspaceIcon name="activity" size={18} />查看运行状况<WorkspaceIcon name="chevron" size={15} />
+      </button>
+    </div>}
   </div>;
 }
 
 function DocumentView({ title, value }: { title: string; value?: Json | null }) {
   const [copied, setCopied] = useState("");
-  return <section className="management-card document-card"><div className="management-card-heading"><h3>{title}</h3>{value && <button className="text-button" onClick={async () => { try { await navigator.clipboard.writeText(value.content); setCopied("已复制"); } catch { setCopied("复制失败，请选择原文复制"); } }}>{copied || "复制原文"}</button>}</div>{value ? <><p className="management-source">{value.source}</p><p className="management-hash">SHA-256 {value.sha256}</p><pre className="management-code" tabIndex={0}>{value.content}</pre></> : <p className="muted">未记录</p>}</section>;
+  useEffect(() => {
+    if (!copied) return;
+    const timeout = setTimeout(() => setCopied(""), 2400);
+    return () => clearTimeout(timeout);
+  }, [copied]);
+  return <section className="management-card document-card"><div className="management-card-heading"><h3>{title}</h3>{value && <button className="pc-link" aria-live="polite" onClick={async () => { try { await navigator.clipboard.writeText(value.content); setCopied("已复制"); } catch { setCopied("复制失败，请选择原文复制"); } }}>{copied || "复制原文"}</button>}</div>{value ? <><details className="document-origin"><summary>来源与校验信息</summary><p className="management-source">{value.source}</p><p className="management-hash">SHA-256 {value.sha256}</p></details><pre className="management-code" tabIndex={0}>{value.content}</pre></> : <p className="muted">未记录</p>}</section>;
 }
 
-function Tools({ configuration }: { configuration: Json }) {
+function Tools({ configuration, scope, go }: { configuration: Json; scope: string; go: Go }) {
   const [search, setSearch] = useState("");
   const native = configuration.agent.tools.map((tool: Json) => tool.function);
-  const shared = configuration.mcp.tools;
+  const shared: Json[] = configuration.mcp.tools;
   const hostOnly = native.filter((tool: Json) => !shared.some((item: Json) => item.name === tool.name));
   const tools = [...shared, ...hostOnly.map((tool: Json) => ({ ...tool, group: "runtime", native: true, host_only: true }))];
-  const visible = tools.filter(tool => `${tool.name} ${tool.description}`.toLowerCase().includes(search.toLowerCase()));
-  return <><div className="management-card"><h3>{configuration.mcp.name}</h3><p>{configuration.mcp.transport} · <code>{configuration.mcp.endpoint}</code>（后端端点）</p><p className="muted small">MCP 注册 {shared.length} 项；内置 Agent 可调用 {native.length} 项，其中宿主专用 {hostOnly.length} 项。注册信息不代表客户端连通性已经验证。</p></div><label className="form-field management-search">搜索工具<input value={search} onChange={event => setSearch(event.target.value)} placeholder="工具名称或用途" /></label><div className="management-tool-list">{visible.map(tool => <details className="management-card tool-card" key={tool.name}><summary><span><strong>{tool.name}</strong><small>{tool.description}</small></span><span className="management-badge">{tool.host_only ? "宿主专用" : tool.native ? "MCP · 内置 Agent" : "仅 MCP"}</span></summary><p className="muted small">分组：{tool.group} · {tool.host_only ? "宿主确认适配器" : tool.read_only ? "只读工具" : "业务操作工具"}</p><pre className="management-code" tabIndex={0}>{show(tool.parameters)}</pre></details>)}</div>{!visible.length && <Empty title="没有匹配的工具" />}</>;
+  const term = search.trim().toLowerCase();
+  const scoped = scope === "native" ? tools.filter(tool => tool.native) : scope === "mcp" ? shared : tools;
+  const visible = scoped.filter((tool: Json) => `${tool.name} ${tool.description}`.toLowerCase().includes(term));
+  return <>
+    <section className="management-card">
+      <div className="management-card-heading"><h2>{configuration.mcp.name}</h2><span className="management-badge">{configuration.mcp.transport} · {configuration.mcp.endpoint}</span></div>
+      <p>MCP 注册 {shared.length} 项，内置智能体可调用 {native.length} 项，其中宿主专用 {hostOnly.length} 项。客户端连通性需单独验证。</p>
+    </section>
+    <div className="pc-between management-search">
+      <label><WorkspaceIcon name="search" size={17} />
+        <input type="search" aria-label="搜索工具" value={search} onChange={event => setSearch(event.target.value)} placeholder="搜索工具名称或用途" />
+      </label>
+      <select aria-label="工具范围" value={scope} onChange={event => go({ management_tools: event.target.value || null })}>
+        <option value="">全部工具</option>
+        <option value="mcp">MCP 工具</option>
+        <option value="native">内置工具</option>
+      </select>
+      <small aria-live="polite">显示 {visible.length} / {scoped.length} 项工具</small>
+    </div>
+    <div className="management-tool-list">{visible.map(tool =>
+      <details className="management-card tool-card" key={tool.name}>
+        <summary><span><strong>{tool.name}</strong><small>{tool.description}</small></span>
+          <span className="management-badge">{tool.host_only ? "宿主专用" : tool.native ? "MCP · 内置智能体" : "仅 MCP"}</span>
+          <WorkspaceIcon name="chevron" size={16} />
+        </summary>
+        <p>分组 {tool.group} · {tool.host_only ? "宿主确认适配器" : tool.read_only ? "只读工具" : "业务操作工具"}</p>
+        <pre className="management-code" tabIndex={0}>{show(tool.parameters)}</pre>
+      </details>)}</div>
+    {!visible.length && <Empty title="没有匹配的工具" />}
+  </>;
 }
 
 function Skills({ configuration, search, go }: { configuration: Json; search: URLSearchParams; go: Go }) {
   const name = search.get("management_skill") || configuration.skills[0]?.name;
   const reference = search.get("management_reference");
   const { data, error } = useApi(name ? `/api/management/skills/${encodeURIComponent(name)}${reference ? `?reference=${encodeURIComponent(reference)}` : ""}` : null);
-  return <div className="management-split"><nav className="management-selection" aria-label="技能目录">{configuration.skills.map((skill: Json) => <button key={skill.name} aria-current={name === skill.name ? "true" : undefined} onClick={() => go({ management_skill: skill.name, management_reference: null })}><strong>{skill.name}</strong><small>{skill.description}</small></button>)}</nav><div className="management-detail"><ErrorNotice error={error} />{data ? <><div className="management-reference-nav"><button className={`btn ${!reference ? "primary" : "secondary"}`} onClick={() => go({ management_reference: null })}>SKILL.md</button>{data.references.map((path: string) => <button className={`btn ${reference === path ? "primary" : "secondary"}`} key={path} onClick={() => go({ management_reference: path })}>{path.replace("references/", "")}</button>)}</div><DocumentView key={`${name}:${reference}`} title={`${name} / ${data.resource}`} value={data} /></> : !error && <Empty title="正在读取技能" />}</div></div>;
+  return <div className="management-split"><nav className="management-selection" aria-label="技能目录">{configuration.skills.map((skill: Json) => <button key={skill.name} aria-current={name === skill.name ? "true" : undefined} onClick={() => go({ management_skill: skill.name, management_reference: null })}><strong title={skill.name}>{skillNames[skill.name] || skill.name}</strong><small>{skill.description}</small></button>)}</nav><div className="management-detail"><ErrorNotice error={error} />{data ? <><div className="management-reference-nav"><button aria-pressed={!reference} className={`btn ${!reference ? "primary" : "secondary"}`} onClick={() => go({ management_reference: null })}>SKILL.md</button>{data.references.map((path: string) => <button aria-pressed={reference === path} className={`btn ${reference === path ? "primary" : "secondary"}`} key={path} onClick={() => go({ management_reference: path })}>{path.replace("references/", "")}</button>)}</div><DocumentView key={`${name}:${reference}`} title={`${name} / ${data.resource}`} value={data} /></> : !error && <Empty title="正在读取技能" />}</div></div>;
 }
 
 function ArtifactLinks({ run, go }: { run: Json; go: Go }) {
@@ -72,30 +116,162 @@ function Timeline({ id, active }: { id: string; active: boolean }) {
     setItems(previous => [...new Map([...previous, ...data.items].map(item => [item.seq, item])).values()]);
     if (data.has_more) setAfter(data.after);
   }, [data]);
-  const labels: Record<string, string> = { "agent.started": "Agent 启动", "agent.skill.loaded": "加载技能", "agent.tool.called": "调用工具", "agent.tool.completed": "工具回执", "input.required": "等待用户确认", "input.received": "收到确认", "plan.ready": "执行计划", "activity.updated": "业务任务状态", "artifact.ready": "生成产物", "run.completed": "任务完成", "run.failed": "任务失败", "run.cancelled": "任务取消", "step.updated": "执行步骤" };
-  return <section className="management-card"><h3>调用时间线</h3><p className="small muted">工具返回表示调用已返回；业务是否完成以任务状态和实际产物为准。历史事件未记录的回执不推断为成功。</p><ErrorNotice error={error} /><ol className="management-timeline">{items.map(event => <li key={event.seq}><time>{stamp(event.created_at)}</time><div><strong>{labels[event.event_type] || event.event_type}</strong><span className="management-event-name">{event.payload.name || event.payload.kind || event.payload.action || ""}</span><small>{event.payload.outcome === "returned" ? "已返回" : event.payload.outcome === "error" ? `工具错误：${event.payload.error_code}` : statusLabel[event.payload.status] || event.payload.status || ""}</small><details><summary>事件详情 · #{event.seq}</summary><pre className="management-code" tabIndex={0}>{show(event.payload)}</pre></details></div></li>)}</ol>{!items.length && <p className="muted">{data ? "没有可展示的运行事件" : "正在读取事件…"}</p>}</section>;
+  const labels: Record<string, string> = { "agent.started": "智能体启动", "agent.skill.loaded": "加载技能", "agent.tool.called": "调用工具", "agent.tool.completed": "工具回执", "input.required": "等待用户确认", "input.received": "收到确认", "plan.ready": "执行计划", "activity.updated": "业务任务状态", "artifact.ready": "生成产物", "run.completed": "任务完成", "run.failed": "任务失败", "run.cancelled": "任务取消", "step.updated": "执行步骤" };
+  return <section className="management-card"><h3>调用时间线</h3><p className="small muted">工具回执记录调用结果，任务完成情况请结合最终状态和产物核对。</p><ErrorNotice error={error} /><ol className="management-timeline">{items.map(event => <li key={event.seq}><time>{stamp(event.created_at)}</time><div><strong>{labels[event.event_type] || event.event_type}</strong><span className="management-event-name">{event.payload.name || taskName(event.payload.kind || event.payload.action || "")}</span><small>{event.payload.outcome === "returned" ? "已返回" : event.payload.outcome === "error" ? `工具错误：${event.payload.error_code}` : statusLabel[event.payload.status] || event.payload.status || ""}</small><details><summary>事件详情 · #{event.seq}</summary><pre className="management-code" tabIndex={0}>{show(event.payload)}</pre></details></div></li>)}</ol>{!items.length && <p className="muted">{data ? "没有可展示的运行事件" : "正在读取事件…"}</p>}</section>;
 }
 
 function RunDetail({ id, go }: { id: string; go: Go }) {
   const { data: run, error } = useApi<Json>(`/api/management/runs/${id}`, activeRunInterval);
   if (!run) return <><ErrorNotice error={error} />{!error && <Empty title="正在读取运行详情" />}</>;
   const snapshot = run.snapshot;
-  return <div className="management-run-detail"><ErrorNotice error={error} /><div className="management-card"><div className="management-card-heading"><h3>{run.project_name || "后台任务"}</h3><span className="management-badge">{statusLabel[run.status] || run.status}</span></div><p className="management-source">{run.id}</p><p>执行意图：{run.action || run.kind} · 启动时模型：{snapshot.model_name || "未记录"}</p><p className="small muted">创建于 {stamp(run.created_at)} · 更新于 {stamp(run.updated_at)}</p>{run.waiting_input && <p className="notice">等待用户确认：{run.waiting_input.title || run.waiting_input.kind}。请前往原对话处理。</p>}{run.error && <p className="notice error-notice">{run.error.code}：{run.error.message}</p>}<ArtifactLinks run={run} go={go} /><details><summary>执行计划</summary><pre className="management-code">{show(run.plan)}</pre></details></div><details className="management-card"><summary>任务当时使用的配置快照 · 已加载 {snapshot.skills.length} 项技能</summary><p className="small muted">以下内容来自任务保存的快照；缺失字段显示“未记录”。当前配置请查看 Agent、MCP 和 Skills 标签。</p><DocumentView title="主 Prompt 快照" value={snapshot.system_prompt} /><DocumentView title="宿主适配 Prompt 快照" value={snapshot.adapter_prompt} /><h3>工具清单快照</h3><p className="management-hash">{snapshot.tools_sha256 || "未记录"}</p>{snapshot.tools ? <pre className="management-code" tabIndex={0}>{show(snapshot.tools)}</pre> : <p className="muted">未记录</p>}{snapshot.skills.map((skill: Json) => <div key={skill.name}><DocumentView title={skill.name} value={skill} />{skill.references.map((reference: Json) => <DocumentView key={reference.name} title={reference.name} value={reference} />)}</div>)}</details>{run.children.length > 0 && <section className="management-card"><h3>业务子任务</h3>{run.children.map((child: Json) => <div className="management-child" key={child.id}><button className="text-button" onClick={() => go({ management_run: child.id })}>{child.kind} · {statusLabel[child.status] || child.status}</button><small className="management-source">{child.id}</small>{child.error && <p className="error-notice">{child.error.message}</p>}<ArtifactLinks run={child} go={go} /></div>)}</section>}<Timeline key={id} id={id} active={!!activeRunInterval(run)} /></div>;
+  return <div className="management-run-detail" key={id}><ErrorNotice error={error} /><div className="management-card"><div className="management-card-heading"><h3>{run.project_name || "后台任务"}</h3><RunStatus status={run.status} /></div><p className="management-source">{run.id}</p><p>执行意图：{taskName(run.action || run.kind)} · 启动时模型：{snapshot.model_name || "未记录"}</p><p className="small muted">创建于 {stamp(run.created_at)} · 更新于 {stamp(run.updated_at)}</p>{run.waiting_input && <p className="notice">等待用户确认：{run.waiting_input.title || run.waiting_input.kind}。请前往原对话处理。</p>}{run.error && <p className="notice error-notice">{run.error.code}：{run.error.message}</p>}<ArtifactLinks run={run} go={go} /><details><summary>执行计划</summary><pre className="management-code">{show(run.plan)}</pre></details></div><details className="management-card"><summary>任务当时使用的配置快照 · 已加载 {snapshot.skills.length} 项技能</summary><p className="small muted">快照仅展示任务执行时保存的内容，缺失字段显示“未记录”。</p><DocumentView title="主提示词快照" value={snapshot.system_prompt} /><DocumentView title="宿主适配提示词快照" value={snapshot.adapter_prompt} /><h3>工具清单快照</h3><p className="management-hash">{snapshot.tools_sha256 || "未记录"}</p>{snapshot.tools ? <pre className="management-code" tabIndex={0}>{show(snapshot.tools)}</pre> : <p className="muted">未记录</p>}{snapshot.skills.map((skill: Json) => <div key={skill.name}><DocumentView title={skill.name} value={skill} />{skill.references.map((reference: Json) => <DocumentView key={reference.name} title={reference.name} value={reference} />)}</div>)}</details>{run.children.length > 0 && <section className="management-card"><h3>业务子任务</h3>{run.children.map((child: Json) => <div className="management-child" key={child.id}><button className="text-button" onClick={() => go({ management_run: child.id })}>{taskName(child.action || child.kind)} · {statusLabel[child.status] || child.status}</button><small className="management-source">{child.id}</small>{child.error && <p className="error-notice">{child.error.message}</p>}<ArtifactLinks run={child} go={go} /></div>)}</section>}<Timeline key={id} id={id} active={!!activeRunInterval(run)} /></div>;
 }
 
-function Runs({ projects, search, go, compact = false }: { projects: Page | undefined; search: URLSearchParams; go: Go; compact?: boolean }) {
-  const project = compact ? "" : search.get("management_project") || "";
-  const status = compact ? "" : search.get("management_status") || "";
-  const cursor = compact ? "" : search.get("management_cursor") || "";
-  const id = !compact && search.get("management_run");
-  const params = new URLSearchParams({ limit: compact ? "5" : "20" });
-  if (project) params.set("project_id", project); if (status) params.set("status", status); if (cursor) params.set("cursor", cursor);
-  const { data, error, mutate } = useSWR<Page>(`/api/management/runs?${params}`, api, { revalidateOnFocus: false });
-  return <><div className="management-card-heading"><h3>{compact ? "最近运行" : "运行记录"}</h3><button className="text-button" onClick={() => mutate()}>刷新记录</button></div>{!compact && <div className="management-filters"><label className="form-field">项目<select value={project} onChange={event => go({ management_project: event.target.value || null, management_cursor: null, management_run: null })}><option value="">全部项目</option>{projects?.items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="form-field">状态<select value={status} onChange={event => go({ management_status: event.target.value || null, management_cursor: null, management_run: null })}><option value="">全部状态</option>{["queued", "running", "waiting_input", "cancelling", "succeeded", "failed", "cancelled"].map(value => <option value={value} key={value}>{statusLabel[value]}</option>)}</select></label></div>}<ErrorNotice error={error} /><div className="management-runs">{data?.items.map(run => <button key={run.id} className={id === run.id ? "selected" : ""} onClick={() => go({ management: "runs", management_run: run.id })}><span><strong>{run.project_name || "后台任务"}</strong><small>{run.action || run.kind} · {run.runtime === "agent" ? "内置 Agent" : "业务 / 兼容执行"}</small><small>{run.skills.length ? run.skills.join(" · ") : "未记录已加载技能"}</small></span><span><span className="management-badge">{statusLabel[run.status] || run.status}</span><small>{stamp(run.created_at)}</small></span></button>)}</div>{!data && !error && <Empty title="正在读取运行记录" />}{data && !data.items.length && <Empty title="暂无符合条件的运行记录" />}{!compact && <div className="actions">{cursor && <button className="btn secondary" onClick={() => go({ management_cursor: null })}>返回最新</button>}{data?.next_cursor && <button className="btn secondary" onClick={() => go({ management_cursor: data.next_cursor || null })}>更早记录</button>}</div>}{id && <RunDetail key={id} id={id} go={go} />}</>;
+const states = ["succeeded", "running", "queued", "waiting_input", "failed", "cancelling", "cancelled"];
+
+function RunStatus({ status }: { status: string }) {
+  return <span className="management-status" data-status={status}>{statusLabel[status] || status}</span>;
+}
+
+function RunSummary({ items, go }: { items: Json[]; go: Go }) {
+  const groups = states.map(status => ({ status, count: items.filter(run => run.status === status).length }))
+    .filter(group => group.count);
+  return <section className="management-card run-summary">
+    <div className="management-card-heading"><h2>近期运行分布</h2><small>全部项目 · 最近 {items.length} 条</small></div>
+    {items.length ? <>
+      <div className="run-strip" aria-hidden="true">
+        {groups.map(g => <span key={g.status} data-status={g.status} style={{ flex: g.count }} />)}
+      </div>
+      <div className="run-summary-links">{groups.map(g =>
+        <button key={g.status} title="查看该状态的全部运行记录" onClick={() => go({ management: "runs",
+          management_project: null, management_status: g.status, management_cursor: null, management_run: null })}>
+          <RunStatus status={g.status}/><strong>{g.count}</strong><WorkspaceIcon name="chevron" size={14} />
+        </button>)}</div>
+    </> : <p className="muted">有运行记录后，将在这里显示任务分布。</p>}
+  </section>;
+}
+
+function Configuration({ data, go }: { data: Json; go: Go }) {
+  return <section className="management-card runtime-config">
+    <div className="management-card-heading"><h2>当前运行配置</h2>
+      <button className="pc-link" onClick={() => go({ management: "agent" })}>智能体配置 →</button>
+    </div>
+    <div className="runtime-models">
+      <div><small>生成模型</small><strong>{data.model.name || "未配置"}</strong>
+        {data.model.name && <span>{data.model.configured ? "已配置" : "配置不完整"}</span>}</div>
+      <div><small>向量模型</small><strong>{data.model.embedding_name || "未配置"}</strong>
+        {data.model.embedding_name && <span>{data.model.embedding_configured ? "已配置" : "配置不完整"}</span>}</div>
+    </div>
+    <div className="config-links">
+      <button onClick={() => go({ management: "skills" })}><span>技能</span><strong>{data.skills.length}</strong></button>
+      <button onClick={() => go({ management: "mcp", management_tools: "mcp" })}><span>MCP 工具</span><strong>{data.mcp.tools.length}</strong></button>
+      <button onClick={() => go({ management: "mcp", management_tools: "native" })}><span>内置工具</span><strong>{data.agent.tools.length}</strong></button>
+    </div>
+    <small>已配置表示参数齐全，不代表模型或 MCP 客户端连通性已经验证。</small>
+  </section>;
+}
+
+function Runs({ projects, search, go, overview }: { projects?: Page; search: URLSearchParams; go: Go; overview?: Json }) {
+  const project = overview ? "" : search.get("management_project") || "";
+  const status = overview ? "" : search.get("management_status") || "";
+  const cursor = overview ? "" : search.get("management_cursor") || "";
+  const id = search.get("management_run");
+  const params = new URLSearchParams({ limit: "20" });
+  if (project) params.set("project_id", project);
+  if (status) params.set("status", status);
+  if (cursor) params.set("cursor", cursor);
+  const { data, error, mutate, isValidating } = useSWR<Page>(`/api/management/runs?${params}`, api, {
+    refreshInterval: cursor ? 0 : 15000,
+  });
+  const rows = overview ? data?.items.slice(0, 5) : data?.items;
+  function filter(projectId: string, state: string) {
+    go({ management: "runs", management_project: projectId || null, management_status: state || null,
+      management_cursor: null, management_run: null });
+  }
+  return <>
+    {overview && <div className="management-overview">
+      {data ? <RunSummary items={data.items} go={go}/> : <div className="management-card" role="status">{error ? "无法读取近期运行分布" : "正在读取运行记录…"}</div>}
+      <Configuration data={overview} go={go}/>
+    </div>}
+    <section className="management-card run-list">
+      <div className="management-card-heading">
+        <h2>{overview ? "最近运行" : "运行记录"}</h2>
+        <div className="pc-actions">
+          <button className="pc-link" disabled={isValidating} onClick={() => mutate()}>
+            <WorkspaceIcon name="refresh" size={15}/>{isValidating ? "刷新中…" : "刷新记录"}
+          </button>
+          {overview && <button className="pc-link" onClick={() => filter("", "")}>查看全部 →</button>}
+        </div>
+      </div>
+      {!overview && <div className="management-filters">
+        <label>项目<select value={project} onChange={event => filter(event.target.value,status)}>
+          <option value="">全部项目</option>
+          {projects?.items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        <label>状态<select value={status} onChange={event => filter(project,event.target.value)}>
+          <option value="">全部状态</option>
+          {states.map(value => <option value={value} key={value}>{statusLabel[value]}</option>)}
+        </select></label>
+        {(project || status) && <button className="pc-link" onClick={() => filter("","")}>清空筛选</button>}
+      </div>}
+      <ErrorNotice error={error} />
+      {rows && rows.length > 0 && <div className="management-runs">
+        <div className="run-columns" aria-hidden="true"><span>项目</span><span>任务</span><span>状态</span><span>创建时间</span></div>
+        {rows.map(run => <button key={run.id} aria-haspopup="dialog" className={id === run.id ? "selected" : ""}
+          onClick={() => go({ management_run: run.id })}>
+          <span className="run-project"><strong>{run.project_name || "后台任务"}</strong>
+            <small>{run.runtime === "agent" ? "内置智能体" : "业务任务"} · {run.id.slice(0,8)}</small></span>
+          <span className="run-action" title={run.action || run.kind}>{taskName(run.action || run.kind)}</span>
+          <RunStatus status={run.status} />
+          <time dateTime={run.created_at}>{stamp(run.created_at)}</time>
+          <WorkspaceIcon name="chevron" size={16}/>
+        </button>)}
+      </div>}
+      {!data && !error && <Empty title="正在读取运行记录" />}
+      {data && !rows?.length && <Empty title="暂无符合条件的运行记录" />}
+      {!overview && (cursor || data?.next_cursor) && <div className="pc-actions run-paging">
+        {cursor && <button className="btn secondary" onClick={() => go({ management_cursor: null })}>返回最新</button>}
+        {data?.next_cursor && <button className="btn secondary" onClick={() => go({ management_cursor: data.next_cursor || null })}>更早记录</button>}
+      </div>}
+    </section>
+    {id && <Modal title="运行详情" close={() => go({ management_run: null })}>
+      <RunDetail key={id} id={id} go={go} />
+    </Modal>}
+  </>;
 }
 
 export default function Management({ search, go, projects }: { search: URLSearchParams; go: Go; projects?: Page }) {
-  const tab = managementTabs.some(item => item.id === search.get("management")) ? search.get("management") : "overview";
-  const { data, error, mutate } = useSWR<Json>(configurationPath, api, configOptions);
-  return <section className="management-page" aria-label="运行管理"><header className="management-heading"><div><span className="management-eyebrow">PATENTCOMPASS / RUNTIME</span><h1>运行管理</h1><p>查看当前配置与实际运行记录</p></div><div className="actions"><button className="btn secondary" onClick={() => mutate()}>刷新配置</button><button className="btn secondary" onClick={() => go({ management: null })}>返回工作台</button></div></header><nav className="management-tabs" aria-label="管理分类">{managementTabs.map(item => <button key={item.id} aria-current={tab === item.id ? "page" : undefined} onClick={() => go({ management: item.id })}>{item.label}</button>)}</nav><ErrorNotice error={error} />{!data && !error && <Empty title="正在读取运行配置" />}{data && <div className="management-content">{tab === "overview" && <><div className="management-metrics">{[["主 Agent", 1], ["Skills", data.skills.length], ["MCP 工具", data.mcp.tools.length], ["内置 Agent 工具", data.agent.tools.length]].map(([title, value]) => <div className="management-card" key={title}><span>{title}</span><strong>{value}</strong></div>)}</div><div className="management-card"><h3>当前运行配置</h3><p>生成模型：<strong>{data.model.name || "未配置"}</strong> <span className="management-badge">{data.model.configured ? "已配置" : "未配置"}</span></p><p className="small muted">“已配置”表示必要参数齐全，不代表模型或 MCP 客户端连通性已经验证。</p><p className="small muted">主 Agent 按需加载 Skills，内置运行层与 MCP 共用工具契约和后端业务服务。</p><p className="management-hash">主 Prompt · {data.agent.system_prompt.sha256}</p></div><Runs compact projects={projects} search={search} go={go} /></>}{tab === "agent" && <><div className="management-card"><h3>{data.agent.name} · 内置运行层 V{data.agent.runtime_version}</h3><p className="muted">以下为当前配置；任务使用过的内容请查看运行记录中的快照。</p></div><DocumentView title="主 Agent Prompt" value={data.agent.system_prompt} /><DocumentView title="原系统宿主适配 Prompt" value={data.agent.adapter_prompt} /></>}{tab === "mcp" && <Tools configuration={data} />}{tab === "skills" && <Skills configuration={data} search={search} go={go} />}{tab === "runs" && <Runs projects={projects} search={search} go={go} />}</div>}</section>;
+  const tab = managementTabs.find(item => item.id === search.get("management"))?.id || "overview";
+  const { data, error, mutate, isValidating } = useSWR<Json>(configurationPath, api, configOptions);
+  return <section className="management-page pc" aria-label="智能体监控中台">
+    <header className="pc-head management-heading">
+      <div><h1>智能体监控中台</h1><p>查看各项目的运行状态、调用记录与智能体配置。</p></div>
+      <div className="pc-actions">
+        <button className="btn secondary" disabled={isValidating} onClick={() => mutate()}>
+          <WorkspaceIcon name="refresh" size={16}/>{isValidating ? "读取中…" : "刷新配置"}
+        </button>
+        <button className="btn primary" onClick={() => go({ management: null })}>
+          <WorkspaceIcon name="back" size={16}/>返回工作台
+        </button>
+      </div>
+    </header>
+    <nav className="management-tabs" aria-label="管理分类">{managementTabs.map(item =>
+      <button key={item.id} aria-current={tab === item.id ? "page" : undefined} onClick={() => go({ management: item.id, management_run: null, management_tools: null })}>
+        <WorkspaceIcon name={item.icon} size={17}/>{item.label}
+      </button>)}</nav>
+    <ErrorNotice error={error} />
+    {!data && !error && tab !== "runs" && <Empty title="正在读取运行配置" />}
+    {tab === "runs" && <Runs projects={projects} search={search} go={go} />}
+    {data && tab === "overview" && <Runs overview={data} projects={projects} search={search} go={go} />}
+    {data && tab === "agent" && <>
+      <div className="management-card"><div className="management-card-heading"><h2>{data.agent.name}</h2>
+        <span className="management-badge">运行层 V{data.agent.runtime_version}</span></div>
+        <p>内置智能体可调用 {data.agent.tools.length} 项工具，按需加载 {data.skills.length} 项技能。历史配置可在运行详情中查看。</p>
+      </div>
+      <DocumentView title="主智能体提示词" value={data.agent.system_prompt} />
+      <DocumentView title="宿主适配提示词" value={data.agent.adapter_prompt} />
+    </>}
+    {data && tab === "mcp" && <Tools configuration={data} scope={search.get("management_tools") || ""} go={go} />}
+    {data && tab === "skills" && <Skills configuration={data} search={search} go={go} />}
+  </section>;
 }

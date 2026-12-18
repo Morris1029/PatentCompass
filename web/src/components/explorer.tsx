@@ -1,0 +1,543 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Json, post, put, refresh, terminal, useApi, useReportVersion } from "@/lib/api";
+import { useStore } from "@/lib/store";
+import { Applicant, Dimension, dimensions, distribution, labelsFor, percent, reviewQueues, subset, Theme } from "@/lib/exploration";
+import { ErrorNotice, Modal } from "./shared";
+import type { Navigate } from "./workspace";
+import WorkspaceIcon from "./workspace-icon";
+
+const clear = { pg: null, within: null, group: null, year: null, focusId: null, sourceTab: null };
+const reset = { ...clear, dim: null, classId: null, set: null, job: null };
+const names: Record<string, string> = {search: "专利检索", topic: "主题分析", evolution: "技术演化", subjects: "竞争与地域"};
+const modes: Record<string, string> = { auto: "自动", field: "字段", keywords: "关键词", semantic: "语义", hybrid: "混合" };
+const semantics: Dimension[] = ["methods", "elements", "scenarios"];
+const empty: Applicant[] = [];
+const format = (n: number) => n.toLocaleString("zh-CN");
+type Correction = {application_id:string; dimension:Dimension; theme_ids:string[]};
+type Action = { kind: "classify" | "correct" | "report"; rows: Applicant[]; label: string; corrections?: Correction[]; version?:string };
+type Props = {project: Json; tab: string; navigate: Navigate};
+type Library = {id: string; name: string; total: number; indexed: number; start: string; end: string; source?:string; license?:string};
+const pageSize = 25;
+const fieldLabels = {applicant:"申请人", ipc:"IPC 分类号", application_number:"申请号", publication_number:"公开号", start:"起始申请年", end:"截止申请年"};
+
+function Libraries({items, choose}: {items: Library[]; choose: (item:Library)=>void}) {
+  return <section className="pc-box"><h2>选择研究数据</h2><p>每项研究使用一个数据版本。选择后可在本项目内检索、分类和查看原文。</p>
+    {items.map(item => <div className="pc-library" key={item.id}>
+      <div><b>{item.name}</b><p>{item.id.slice(0,8)} · 申请年 {item.start.slice(0,4)}–{item.end.slice(0,4)}</p>
+        {item.source&&<small>{item.source}</small>}{item.license&&<small>{item.license}</small>}</div>
+      <div><strong>{format(item.total)} 件</strong><p>向量 {format(item.indexed)} / {format(item.total)} · {percent(item.indexed,item.total)}</p></div>
+      <button className="btn secondary" onClick={()=>choose(item)}>选用此版本</button>
+    </div>)}</section>;
+}
+
+export default function Explorer({project, tab, navigate}: Props) {
+  const params = useSearchParams();
+  const [pending, setPending] = useState<URLSearchParams>();
+  const query = pending || params, selection = query.get("set"), analysis = query.get("classId"), job = query.get("job");
+  const base = "/api/projects/" + project.id;
+  const context = new URLSearchParams();
+  if (project.research_id) context.set("research_id", project.research_id);
+  if (selection) context.set("selection_id", selection);
+  if (analysis) context.set("analysis_id", analysis);
+  const {data: libraries, error: libraryError} = useApi<{items: Library[]}>("/api/exploration/versions");
+  const {data, error, mutate} = useApi(base + "/explore?" + context);
+  const {data: task, error: taskError} = useApi(job ? "/api/runs/" + job + "?view=progress" : null, d => terminal(d?.status) ? 0 : 2500);
+  const items: Applicant[] = data?.items || empty;
+  const [busy, setBusy] = useState(false), [problem, setProblem] = useState<unknown>();
+  const [library, setLibrary] = useState<Library>(), [menu, showMenu] = useState(false);
+  const [checked, setChecked] = useState<string[]>([]);
+  const [drawer, setDrawer] = useState<string[]>([]);
+  const [action, setAction] = useState<Action>(), [section, setSection] = useState("专题证据");
+  const [share, setShare] = useState(false), [filter, setFilter] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [advanced, setAdvanced] = useState(false);
+  const heat = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLElement | null>(null);
+  const lock = useRef(0);
+  const focus = query.get("focusId");
+  const current = drawer.at(-1) || focus;
+  const patent = items.find(d => d.id === current);
+  const detailContext = new URLSearchParams(context);
+  if (data?.analysis_id) detailContext.set("analysis_id",data.analysis_id);
+  const {data: detail, error: detailError} = useApi(patent ? base + "/explore/" + patent.id + "?" + detailContext : null);
+  const latestSameSet = data?.choices?.find((c:Json)=>c.same_set);
+  const version = libraries?.items.find(v=>v.id === data?.version);
+  const requestedDim = query.get("dim") as Dimension;
+  const options: Dimension[] = tab === "subjects" ? ["applicants","countries"] : ["topic","ipc",...semantics];
+  const enriched = tab === "subjects" && items.some(row => row.offices?.length);
+  const panel = enriched && data?.matched_panel;
+  const matched = panel ? items.filter(row=>row.offices?.some(code=>panel.offices.includes(code))) : [];
+  if (enriched) options.push("provinces","cities","offices");
+  const dim: Dimension = (tab === "search" && Object.hasOwn(dimensions, requestedDim)) || options.includes(requestedDim) ? requestedDim : options[0];
+  const graph = useMemo(()=> distribution(items, dim, data?.taxonomy?.[dim] || []), [items,dim,data]);
+  const {groups, list, totals, years} = graph;
+  const offices = useMemo(()=>tab==="evolution" ? distribution(items,"offices",[]).list.filter(g=>g.rows[0]?.offices?.length) : [],[items,tab]);
+  const methods:Theme[] = data?.taxonomy?.methods || [];
+  const year = query.get("year") || "";
+  const chosen = query.get("group");
+  const selected = chosen === "*" ? undefined : chosen ? groups.get(chosen) : list[0];
+  const within = query.get("within") === "1";
+  const segment = subset(chosen && chosen!=="*" && !groups.has(chosen) ? empty : selected?.rows || items, year);
+  const label = [selected?.label || "全部分组", year && year + " 年"].filter(Boolean).join(" · ");
+  const rows = within ? segment : items;
+  const page = Math.min(Math.max(Number(query.get("pg")) || 1, 1), Math.max(1, Math.ceil(rows.length/pageSize)));
+  const marked = rows.filter(d=>checked.includes(d.id));
+  const target = marked.length ? marked : rows;
+  const scopeLabel = marked.length ? "手动选择" : within ? label : data?.label || "研究范围";
+  const classified = items.filter(x=>x.status==="classified").length;
+  const {gaps,candidates:toCheck} = reviewQueues(items);
+  const reviews = gaps.length + toCheck.length;
+  const semantic = semantics.includes(dim);
+  const matches = filter ? list.filter(x=>x.label.toLowerCase().includes(filter.toLowerCase())) : list;
+  const shown = matches.slice(offset, offset+12);
+  const barMax = Math.max(list[0]?.rows.length || 1, groups.get("未提供")?.rows.length || 0);
+  if (selected && !shown.includes(selected) && !filter && !offset) shown.unshift(selected);
+  const peak = Math.max(1,...shown.flatMap(g=>Array.from(g.years.entries()).map(([y,n])=>share ? n/totals.get(y)!*100 : n)));
+  const yearPeak = Math.max(1,...totals.values());
+  const position = years.indexOf(year), previous = years[position-1];
+  const completed = task?.status === "succeeded" && task.result;
+  const title = data?.label || "研究范围";
+  const filters = data?.filters || {};
+  const latest = action?.version;
+  const [after, setAfter] = useState("");
+  const {data: report} = useReportVersion(project.report_id, action?.kind==="report" ? latest : null);
+  const invalidGroup = data && chosen && chosen!=="*" && !groups.has(chosen);
+  const candidates = ["hybrid","semantic"].includes(data?.mode);
+
+  useEffect(()=>{setPending(undefined);},[params]);
+  const inProgress = !!job && !!task && !terminal(task.status);
+  const batches = task?.steps?.filter((s:Json)=>s.key.startsWith("semantic_extract_")&&s.status==="succeeded").length;
+
+  useEffect(()=>{setChecked([]); setOffset(0);setFilter("");setDrawer([]);setProblem(undefined);setAfter("");},[selection,dim,tab,within,chosen,year,analysis]);
+  useEffect(()=>{ if (completed) { void mutate(); void refresh(); } },[completed?.analysis_id,completed?.report_version_id,mutate]);
+  useEffect(()=>{ ++lock.current; setBusy(false); },[query]);
+  useEffect(()=>{
+    const wrap=heat.current, cell=wrap?.querySelector<HTMLElement>(".pc-cell[aria-pressed=true]");
+    if(!wrap || !cell) return;
+    const reveal=()=>{
+      const left=cell.getBoundingClientRect().left-wrap.getBoundingClientRect().left;
+      if(left<128 || left+cell.offsetWidth>wrap.clientWidth) wrap.scrollLeft+=left-wrap.clientWidth*.6;
+    };
+    reveal();
+    const observer=new ResizeObserver(reveal);
+    observer.observe(wrap);
+    return ()=>observer.disconnect();
+  },[year,dim,data,tab,chosen,share]);
+  function update(values: Record<string,string|null>) {
+    const url = new URL(location.href);
+    Object.entries(values).forEach(([key,v])=>v===null?url.searchParams.delete(key):url.searchParams.set(key,v));
+    setPending(url.searchParams);
+    window.history.replaceState(null,"",url);
+  }
+  function go(values: Record<string,string|null>) {
+    setDrawer([]);setAction(undefined);navigate({pg:null,focusId:null,within:null,...values});
+  }
+  async function run(fn: (valid:()=>boolean)=>Promise<void>) {
+    const step=++lock.current;
+    const valid=()=>step===lock.current;
+    setBusy(true);setProblem(undefined);
+    try { await fn(valid); } catch(e) { if(valid())setProblem(e); }
+    finally { if(valid())setBusy(false); }
+  }
+  const source = {version:data?.version,scope:data?.scope,research_id:project.research_id,analysis_id:data?.analysis_id};
+  const freeze = (members:Applicant[],name:string) => post(base+"/explore",{
+    ...source,parent:selection,ids:members.map(d=>d.id),label:name.slice(0,300),
+    chart: selection && name===label && (within||tab!=="search") ? {
+      tab:within?query.get("sourceTab")||"evolution":tab,dimension:dim,group:selected?.key||"*",year,
+    } : undefined,
+  });
+  function analyze(members:Applicant[],name:string,next:string) {
+    void run(async valid=>{
+      const fixed=await freeze(members,name);
+      if(valid())go({...clear,tab:next,set:fixed.id,dim:next==="subjects"?"countries":null,classId:data?.analysis_id||null,job:null});
+    });
+  }
+  function submit(event:React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form=new FormData(event.currentTarget);
+    const values: Json = Object.fromEntries(form);
+    for (const key of ["start","end"]) values[key]=values[key]?Number(values[key]):null;
+    values.ipc_exact=values.ipc_exact!=="contains";
+    void run(async valid=>{
+      let parent=null;
+      if(values.region==="current") parent=within?(await freeze(rows,label)).id:selection;
+      delete values.region;
+      const fixed=await post(base+"/explore",{...source,...values,parent});
+      if(valid())go({...clear,tab:"search",set:fixed.id,dim:null,classId:data?.analysis_id||null,job:null});
+    });
+  }
+  function ask(members:Applicant[],name:string) {
+    void run(async valid=>{
+      const fixed=await freeze(members,name);
+      if(!valid())return;
+      const conversation = project.main_conversation_id || (project.research_id
+        ? (await post("/api/research-versions/"+project.research_id+"/conversation",{})).conversation_id : null);
+      if(!valid())return;
+      const key=project.id+":"+(conversation||"draft"), store=useStore.getState();
+      const draft=store.drafts[key];
+      if(draft?.reference || draft?.patents?.length || draft?.selection) throw Error("当前对话草稿已有引用，请先处理原草稿后再加入这组证据。");
+      store.draft(key,{content:[draft?.content,"请核查「"+name+"」的 "+members.length+" 件申请，比较技术方法与应用场景，列出实际核查的申请号和原文依据。"].filter(Boolean).join("\n\n"),selection:{id:fixed.id,label:name,count:members.length},submissionKey:undefined});
+      navigate({view:"chat",conversation,research:project.research_id||null,version:null,anchor:null,message:null});
+    });
+  }
+  function execute(step:Action) {
+    void run(async valid=>{
+      const fixed = await freeze(step.rows,step.label);
+      if(!valid())return;
+      const reply=await post(base+"/explore/actions",{selection_id:fixed.id,action:step.kind,research_id:project.research_id,corrections:step.corrections,section,after_id:after||null,expected_version:latest||null});
+      useStore.getState().track(project.id,reply.run_id);
+      if(valid())go({job:reply.run_id,tab:step.kind==="report"?tab:"topic",set:step.kind==="classify"?fixed.id:selection,group:null,year:null,dim:step.kind==="report"?dim:"methods"});
+    });
+  }
+  function showPatent(row:Applicant){
+    trigger.current=document.activeElement as HTMLElement;
+    setDrawer([row.id]);update({focusId:row.id});
+  }
+  function closePatent(){
+    setDrawer([]);
+    update({focusId:null});
+    requestAnimationFrame(()=>trigger.current?.focus({preventScroll:true}));
+  }
+  function drill(key=selected?.key||"*", y=year, kind=dim){
+    go({tab:"search",group:key,year:y||null,dim:kind,within:"1",sourceTab:tab});
+  }
+  function pick(key:string,y=""){update({dim,group:key,year:y||null});}
+  const evidenceButtons=(members:Applicant[],name:string)=><div className="pc-actions">
+    <button className="btn primary" disabled={!members.length||busy||data?.historical} onClick={()=>ask(members,name)}>带入对话</button>
+    <button className="btn secondary" disabled={!members.length||busy||data?.historical} onClick={()=>setAction({kind:"report",rows:members,label:name,version:project.current_report_version_id||undefined})}>加入报告</button>
+  </div>;
+  const preview=(row:Applicant)=><button key={row.id} className="pc-patent" onClick={()=>showPatent(row)}>
+    <small>{row.number}　{row.date.slice(0,4)}</small><b>{row.title}</b><p>{row.applicants.join("、")}</p></button>;
+  function switchVersion(choice:Library){
+    void run(async valid=>{
+      await put(base+"/datasets",{research_id:project.research_id,expected_revision:project.revision,dataset_version_ids:[choice.id]});
+      if(!valid())return;
+      setLibrary(undefined);showMenu(false);
+      await refresh();await mutate();
+      go({...reset,tab:"search"});
+    });
+  }
+  return <section className="pc" aria-label={names[tab]}>
+    <div className="pc-head"><div><h1>{names[tab]}</h1><p>{
+      tab==="search"?"从一件申请核查原文、技术归属和相似专利。":tab==="topic"?"对比来源主题、IPC 与逐件语义分类，检查每条申请的归类依据。":
+      tab==="evolution"?"沿申请年观察技术分布，点击任一分组回到对应申请。":"按申请人和来源地核查技术布局。"
+    }</p></div>
+    {data?.version&&<div className="pc-actions"><button className="pc-link" onClick={()=>go({tab:"search",within:null,group:null,year:null})}>当前集合 {format(items.length)} 件</button>
+      <button className="btn secondary" disabled={busy||!target.length||data.historical||inProgress} onClick={()=>setAction({kind:"classify",rows:target,label:scopeLabel})}>语义分类 · {format(target.length)} 件</button></div>}</div>
+    <ErrorNotice error={error||taskError||libraryError||problem}/>
+    {error&&<button className="pc-link" onClick={()=>go({...reset,tab:"search"})}>返回当前研究重新检索</button>}
+    {!data&&!error&&<p className="pc-note" role="status">正在核对数据版本与范围…</p>}
+    {data?.version&&<div className="pc-context">
+      <strong title={version?.name}>{version?.name.split(/[（(]/)[0]||"数据版本"} · {data.version.slice(0,8)}</strong>
+      <span>范围 {format(data.scope_application_count)} 件</span>
+      {version&&<span>向量 {version.indexed===version.total?"100%":version.indexed+" / "+version.total}</span>}
+      <span>完整归类 {classified}　{reviews&&!data.historical?<button className="pc-link" disabled={busy} onClick={()=>analyze(items.filter(x=>x.status==="review"),"待复核","search")}>待复核 {reviews} →</button>:"待复核 "+reviews}　未处理 {items.length-classified-reviews}</span>
+      {selection&&<button className="pc-link" onClick={()=>go({...reset,tab:"search"})}>恢复研究范围</button>}
+      <button className="pc-link" onClick={()=>showMenu(!menu)}>{menu?"收起":"切换版本"}</button>
+    </div>}
+    {data&&(!data.version||menu)&&<Libraries items={libraries?.items||[]} choose={setLibrary}/>}
+    {data?.historical&&<p className="pc-note">正在回看历史集合。切换版本不会更新这里的原始记录。<button className="pc-link" onClick={()=>go({...reset,tab:"search"})}>回到当前版本 →</button></p>}
+    {job&&task&&<aside className="pc-note" role="status">
+      {completed?"任务已完成":task.error?.message|| (inProgress?"任务执行中 · "+(batches?"已抽取 "+batches+" 批":"进度自动更新"):"任务已停止")}
+      {completed?.report_version_id?<button className="pc-link" onClick={()=>navigate({view:"report",version:completed.report_version_id,research:completed.research_id||null,job:null})}>查看报告及引用 →</button>:completed?.analysis_id?<button className="pc-link" onClick={()=>go({...clear,tab:"topic",dim:"methods",job:null,classId:completed.analysis_id})}>打开本次分类 · {completed.application_count} 件 →</button>:null}
+      <button className="pc-link" onClick={()=>update({job:null})}>收起</button></aside>}
+    {busy&&<div className="pc-progress" role="status">处理中…</div>}
+    {invalidGroup&&<p className="pc-note">当前版本中找不到原分组，请核对分类版本。<button className="pc-link" onClick={()=>update({...clear})}>重选分组</button></p>}
+    {focus&&data&&!patent&&<p className="pc-note">原申请不在当前集合内。<button className="pc-link" onClick={()=>update({focusId:null})}>返回集合</button></p>}
+    {data?.version&&tab==="search"&&<>
+      <form className="pc-box pc-form" key={selection||"main"} onSubmit={submit} onChange={()=>{
+        if(busy){++lock.current;setBusy(false);}
+      }}>
+        <div className="pc-find">
+          <select name="mode" defaultValue={filters.mode||"auto"} aria-label="检索模式">{Object.entries(modes).map(([k,v])=><option value={k} key={k}>{v}检索</option>)}</select>
+          <input type="search" name="q" defaultValue={filters.q||""} placeholder="输入技术描述、申请号、公开号或完整 IPC" aria-label="检索内容"/>
+          <button className="btn primary" disabled={busy||data.historical}><WorkspaceIcon name="search" size={16}/>检索</button>
+          <button type="button" className="pc-link" onClick={()=>setAdvanced(!advanced)}>{advanced?"收起条件":"高级筛选"}</button>
+        </div>
+        <div className="pc-fields" hidden={!advanced}>{Object.entries(fieldLabels).map(([k,v])=>
+          <label key={k}>{v}<input type={k==="start"||k==="end"?"number":"text"} name={k} defaultValue={filters[k]||""}/></label>)}</div>
+        <div className="pc-line">
+          <label>IPC 匹配 <select name="ipc_exact" defaultValue={filters.ipc_exact===false?"contains":"exact"}><option value="exact">完整分类号</option><option value="contains">文本包含</option></select></label>
+          {(selection||within)&&<label>检索范围 <select name="region" defaultValue={within?"current":"all"}><option value="all">全部研究范围</option><option value="current">在这 {rows.length} 件内</option></select></label>}
+          {selection&&<span>实际使用{modes[data.mode]}检索 · {title}</span>}
+          {Object.entries({...fieldLabels,q:"检索词"}).map(([k,v])=>filters[k]&&<button className="pc-chip" type="button" key={k} disabled={busy||data.historical} onClick={e=>{
+            const form=e.currentTarget.form!;
+            (form.elements.namedItem(k) as HTMLInputElement).value="";
+            if(k==="q")(form.elements.namedItem("mode") as HTMLSelectElement).value="auto";
+            form.requestSubmit();
+          }}>{v} {filters[k]}　×</button>)}
+          {data.chart&&data.parent&&<button type="button" className="pc-link" onClick={()=>go({...clear,tab:data.chart.tab,dim:data.chart.dimension,
+            set:data.parent,group:data.chart.group,year:data.chart.year||null,classId:data.analysis_id||null})}>回到原图 →</button>}
+          {within&&<button className="pc-chip" type="button" onClick={()=>go({...clear})}>{label}　×</button>}
+          {within&&<button type="button" className="pc-link" onClick={()=>go({tab:query.get("sourceTab")||"evolution"})}>返回分析图 →</button>}
+        </div>
+        {data.fallback_reason&&<p className="pc-alert">自动检索已回退到关键词 · {data.fallback_reason}。可保留原条件重试。</p>}
+        {candidates&&items.length>=500&&<p className="pc-alert">仅展示相关度排序前 500 件候选，统计以候选集合为限。</p>}
+        {!!problem&&<button type="button" className="pc-link" onClick={e=>{
+          const form=e.currentTarget.form!;
+          (form.elements.namedItem("mode") as HTMLSelectElement).value="keywords";
+          form.requestSubmit();
+        }}>保留条件，改用关键词检索</button>}
+      </form>
+      <div className="pc-box"><div className="pc-between">
+        <div><h2>{within?"当前分组":selection?"检索结果":"全部申请"} · {format(rows.length)} 件</h2>
+          <p>{marked.length?"已勾选 "+marked.length+" 件，可跨页选择":rows.length?(candidates?"候选 "+items.length+" 件 · ":"")+"本页 "+Math.min(pageSize,rows.length-(page-1)*pageSize)+" 件 · 点击标题查看单件":"可移除条件，或返回研究范围"}</p></div>
+        {!!rows.length&&<div className="pc-actions"><button className="btn primary" disabled={busy||data.historical} onClick={()=>analyze(target,scopeLabel,"topic")}>分析{marked.length?"已选":"这"} {format(target.length)} 件{candidates&&!marked.length?"候选":""}</button>
+          {marked.length>1&&marked.every(r=>r.status)&&<button className="btn secondary" disabled={busy||data.historical||inProgress}
+            onClick={()=>setAction({kind:"correct",rows:marked,label:"批量复核",corrections:[]})}>复核已选 {marked.length} 件</button>}
+          <button className="btn secondary" disabled={busy||data.historical} onClick={()=>analyze(target,scopeLabel,"evolution")}>看年度分布</button>
+          {evidenceButtons(target,scopeLabel)}</div>}</div>
+        {!!rows.length&&<><div className="pc-table"><div className="pc-row pc-thead"><span/><span>申请标题 / 申请号</span><span>申请人</span><span>来源主题</span><span>申请日</span></div>
+          {rows.slice((page-1)*pageSize,page*pageSize).map(row=><div className="pc-row" key={row.id}>
+            <input type="checkbox" checked={checked.includes(row.id)} aria-label={"选择 "+row.number} onChange={e=>setChecked(e.target.checked?[...checked,row.id]:checked.filter(v=>v!==row.id))}/>
+            <button className="pc-row-title" onClick={()=>showPatent(row)}><b>{row.title}</b><small>{row.number}　{row.ipc[0]} {row.ipc.length>1?" +"+(row.ipc.length-1):""}</small></button>
+            <span>{row.applicants.join("、")||"未提供"}</span><span>{row.topic||"未提供"}</span><time>{row.date}</time>
+          </div>)}</div>
+          <div className="pc-between pc-pager"><span>第 {(page-1)*pageSize+1}–{Math.min(page*pageSize,rows.length)} 件，共 {format(rows.length)} 件</span>
+          <div className="pc-actions">{!!marked.length&&<button className="pc-link" onClick={()=>setChecked([])}>取消勾选</button>}
+            <button className="btn secondary" disabled={page===1} onClick={()=>{update({pg:String(page-1)});window.scrollTo(0,0)}}>上一页</button>
+            <button className="btn secondary" disabled={page*pageSize>=rows.length} onClick={()=>{update({pg:String(page+1)});window.scrollTo(0,0)}}>下一页</button></div></div></>}
+      </div>
+    </>}
+    {data?.version&&tab!=="search"&&<>
+      <div className="pc-between pc-options"><div role="group" className="pc-tabs" aria-label="分析维度">{options.map(v=>
+        <button aria-pressed={v===dim} key={v} onClick={()=>update({...clear,dim:v})}>{dimensions[v]}</button>)}</div>
+        {!!data.choices.length&&<label>语义版本 <select aria-label="选择语义版本" value={data.analysis_id||""} onChange={e=>update({...clear,classId:e.target.value})}>
+          {!data.analysis_id&&<option value="">尚未选择</option>}{data.choices.map((c:Json,i:number)=><option key={c.id} value={c.id}>{c.id.slice(0,8)} · 覆盖 {c.count} 件{c.review_count!=null?" · 待复核 "+c.review_count:""}{i===0?"（最近）":""}</option>)}</select></label>}</div>
+      {latestSameSet&&latestSameSet.id!==data.analysis_id&&<div className="pc-note">
+        <button className="pc-link" onClick={()=>update({...clear,classId:latestSameSet.id})}>查看同一批 {items.length} 件的最新分类 →</button>
+      </div>}
+      {tab==="topic"&&data.analysis_id&&items.length>0&&<div className="pc-quality">
+        <div><span>三维完整归类</span><b>{classified} / {items.length}</b><small>{percent(classified,items.length)}</small></div>
+        {semantics.map(k=>{
+          const covered=items.filter(row=>labelsFor(row,k).length>0).length;
+          return <button key={k} aria-pressed={dim===k} onClick={()=>update({...clear,dim:k})}>
+            <span>{dimensions[k]}有标签</span><b>{covered} / {items.length}</b><small>{percent(covered,items.length)}</small></button>;
+        })}
+      </div>}
+      {tab==="topic"&&reviews>0&&<div className="pc-between pc-review-queues">
+        <span>待复核 {reviews} 件</span>
+        <button className="pc-link" disabled={!gaps.length||busy||data.historical} onClick={()=>analyze(gaps,"缺少维度归属","search")}>缺少维度归属 {gaps.length} 件 →</button>
+        <button className="pc-link" disabled={!toCheck.length||busy||data.historical} onClick={()=>analyze(toCheck,"三维已有归属，仍需核对候选","search")}>三维已有归属，仍需核对候选 {toCheck.length} 件 →</button>
+      </div>}
+      {semantic&&classified+reviews<items.length&&<div className="pc-note">当前版本已处理 {classified+reviews} / {items.length} 件。待分类与待复核分开统计，部分覆盖时请勿据此推断技术趋势。{!data.analysis_id&&data.choices.length>0?" 请选择上方已完成的分类版本。":""}</div>}
+      {offices.length>1&&<p className="pc-note">
+        {offices.map(g=>{const dates=[...g.years.keys()].sort();return g.label+" · "+dates[0]+"–"+dates.at(-1)+" 年 · "+g.rows.length+" 件"}).join("　")}
+        {!years.some(y=>offices.every(g=>g.years.has(y)))&&"　各公开局没有共同覆盖的申请年，年度变化可能来自样本来源变化。"}
+      </p>}
+      {panel&&matched.length===panel.count&&items.length>matched.length&&<div className="pc-between pc-note">
+        <span>{panel.description}</span>
+        <button className="pc-link" disabled={busy||data.historical}
+          onClick={()=>analyze(matched,"四组可比样本","subjects")}>仅看四组可比样本 · {format(matched.length)} 件 →</button>
+      </div>}
+      {enriched&&dim!=="applicants"&&<p className="pc-note">
+        {dimensions[dim]}有记录 {format(items.filter(row=>labelsFor(row,dim).length).length)} / {format(items.length)} 件。
+        {data.geography_note||"中国样本按申请记录地址，美国样本按机构申请人地址。城市栏可能包含地区。公开局与申请人来源分别统计，样本占比不能推算全球份额。"}
+      </p>}
+      {dim==="countries"&&items.every(d=>!d.countries.length)?<div className="pc-box pc-empty">本组 {items.length} 件均缺少申请人来源地，无法绘制地域排名。<button className="pc-link" onClick={()=>update({...clear,dim:"applicants"})}>改看申请人</button></div>:
+      !items.length?<div className="pc-box pc-empty">当前集合没有申请，请调整筛选。</div>:
+      <div className="pc-grid">
+        <div className="pc-stack"><section className="pc-box">
+          <div className="pc-between"><h2>{dimensions[dim]}{tab==="evolution"?" × 申请年":"分布"}</h2>
+            {tab==="evolution"?<div className="pc-tabs"><button aria-pressed={!share} onClick={()=>setShare(false)}>件数</button><button aria-pressed={share} onClick={()=>setShare(true)}>年内占比</button></div>:<span className="pc-chip">按申请去重</span>}</div>
+          {list.length>12&&<div className="pc-between pc-filter"><input type="search" placeholder={"查找"+dimensions[dim]} aria-label="查找分组" value={filter} onChange={e=>{setFilter(e.target.value);setOffset(0)}}/>
+            <small>共 {matches.length} 组 · 第 {Math.floor(offset/12)+1} 页</small><button className="pc-link" disabled={!offset} onClick={()=>setOffset(offset-12)}>上一页</button><button className="pc-link" disabled={offset+12>=matches.length} onClick={()=>setOffset(offset+12)}>下一页</button></div>}
+          {tab==="evolution"?<>
+            <div className="pc-heat-wrap" ref={heat}><div className="pc-heat" style={{gridTemplateColumns:"minmax(126px,1.8fr) repeat("+years.length+", minmax("+(share?60:39)+"px, 1fr))"}}>
+              <small>年度总量</small>
+              {years.map(y=><button key={y} className="pc-column" disabled={!totals.has(y)} aria-label={y+"年全部申请"} onClick={()=>pick("*",y)}>{totals.get(y)||"—"}<i style={{height:40*(totals.get(y)||0)/yearPeak}}/></button>)}
+              <small>分组 / 合计</small>{years.map(y=><strong className={year===y?"hot":""} key={y}>{y}</strong>)}
+              {shown.map(g=><div className="pc-band" key={g.key}>
+                <button className={"pc-group "+(g===selected?"hot":"")} onClick={()=>pick(g.key)}><span>{g.label}</span><small>{g.rows.length}</small></button>
+                {years.map(y=>{
+                  const n=g.years.get(y)||0, total=totals.get(y)||0;
+                  const value=share?percent(n,total):!total?"—":n;
+                  const intensity=total?Math.ceil((share?n/total*100:n)*5/peak):0;
+                  return <button key={y} className={"pc-cell tone"+intensity} aria-pressed={g===selected&&y===year} disabled={!n} title={g.label+" · "+y+" 年 · "+n+" 件"} aria-label={g.label+" "+y+" 年 "+n+" 件"} onClick={()=>pick(g.key,y)}>{value}</button>;
+                })}</div>)}
+            </div></div>
+            <div className="pc-between pc-summary"><small>浅 → 深　{share?"年内占比":"申请件数"}　·　— 无样本</small><button className="pc-link" onClick={()=>go({tab:"topic",year:null})}>查看全部年份 · {selected?.rows.length??items.length} 件 →</button></div>
+            <details><summary>查看等价表格</summary><div className="pc-overflow"><table><thead><tr><th>分组</th>{years.map(y=><th key={y}>{y}</th>)}</tr></thead><tbody>{shown.map(g=><tr key={g.key}><th>{g.label}</th>{years.map(y=><td key={y}><button disabled={!g.years.has(y)} onClick={()=>drill(g.key,y)}>{totals.has(y)?g.years.get(y)||0:"—"}</button></td>)}</tr>)}</tbody></table></div></details>
+          </>:<div className="pc-bars">{shown.map(g=><button key={g.key} aria-pressed={selected===g} onClick={()=>pick(g.key)}><span>{g.label}</span><i><i style={{width:100*g.rows.length/barMax+"%"}}/></i><b>{format(g.rows.length)} 件</b></button>)}</div>}
+          {!shown.length&&<p>未找到匹配的分组。</p>}
+          {tab!=="evolution"&&<div className="pc-between pc-summary"><strong>{selected?.label}</strong>
+            {tab==="topic"?<button className="btn primary" onClick={()=>go({tab:"evolution",dim,group:selected?.key||null,year:year||null})}>看年度演化 →</button>:<button className="btn secondary" disabled={busy||data.historical||!segment.length} onClick={()=>analyze(segment,label,"topic")}>分析主体技术 →</button>}</div>}
+        </section>
+        {tab==="evolution"&&selected&&previous&&<section className="pc-box">
+          <div className="pc-between"><h2>{selected.label} · 两年对照</h2><small>按申请年统计</small></div>
+          <div className="pc-pair">{[previous,year].map(y=><button disabled={!selected.years.has(y)} key={y} onClick={()=>drill(selected.key,y)}>
+            <span>{y} 年</span><b>{selected.years.get(y)||0} 件</b><p>当年 {totals.get(y)||0} 件 · 占 {percent(selected.years.get(y)||0,totals.get(y)||0)}</p>
+            <small>{subset(selected.rows,y)[0]?.number}</small></button>)}</div>
+        </section>}
+        {dim==="applicants"&&methods.length>0&&<details className="pc-box">
+          <summary>申请人 × 技术方法</summary>
+          <p>按当前列表展示 {shown.length} 位申请人。可在上方搜索或翻页，点击件数核对原始申请。仅统计已有方法标签的申请。</p>
+          <div className="pc-overflow"><table className="pc-matrix"><thead><tr><th>申请人</th>{methods.map(m=><th key={m.id}>{m.label}</th>)}</tr></thead>
+            <tbody>{shown.map(g=><tr key={g.key}><th>{g.label}</th>{methods.map(m=>{
+              const members=g.rows.filter(row=>labelsFor(row,"methods").includes(m.id));
+              const name=g.label+" · "+m.label;
+              return <td key={m.id}><button className="pc-cell" aria-label={name+" "+members.length+" 件"} disabled={!members.length||busy||data.historical}
+                onClick={()=>analyze(members,name,"search")}>{members.length}</button></td>;
+            })}</tr>)}</tbody></table></div>
+        </details>}
+        <p className="pc-note">{dim==="topic"?"来源主题取自导入表的“演示主题”，与模型语义分类分开展示。":semantic?"同一申请可归入多个标签。仅计算每个维度已归类的申请，缺失情况单列。":"多值按组分别计数，组间不可直接相加。"}年度总量按申请去重。{years.length>0&&"当前集合申请年 "+years[0]+"–"+years.at(-1)+"，各年收录可能不完整。"}年度先后不代表技术继承。</p>
+        {tab==="evolution"&&<details className="pc-box"><summary>引证关系</summary><p>当前数据没有可核查的引用方向、两端标识及出处，仅提供年度分布和单件向量相似项。</p></details>}</div>
+        <aside className="pc-box pc-proof">
+          <small>当前选择</small><h2>{label}</h2><div className="pc-count">{format(segment.length)} <span>件申请</span></div>
+          <p>{year?"占 "+year+" 年 "+(totals.get(year)||0)+" 件申请的 "+percent(segment.length,totals.get(year)||0):"占当前集合 "+percent(segment.length,items.length)}</p>
+          {dim==="offices"&&selected&&<button className="pc-link" disabled={busy||data.historical}
+            onClick={()=>analyze(segment,label,"subjects")}>查看这组申请人的来源地 →</button>}
+          {segment.slice(0,3).map(preview)}
+          <button className="pc-link pc-all" disabled={!segment.length} onClick={()=>drill()}>查看全部 {format(segment.length)} 件 →</button>
+          {evidenceButtons(segment,label)}
+          {semantic&&<button className="pc-link pc-all" onClick={()=>go({tab:"search",dim,within:"1",group:selected?.key||"*",year:year||null,sourceTab:tab})}>逐件核验标签</button>}
+        </aside>
+      </div>}
+    </>}
+    {library&&<Modal title="采用数据版本" close={()=>setLibrary(undefined)}>
+      <p>{library.name} · {library.id.slice(0,8)} · {library.total} 件</p>
+      <p>将更新当前研究的数据范围，需要重新选择分析结果。历史对话、报告及原始证据保持原版本。</p>
+      <ErrorNotice error={problem}/><button className="btn primary" disabled={busy} onClick={()=>switchVersion(library)}>确认采用</button>
+    </Modal>}
+    {patent&&!action&&<Single key={patent.id} row={patent} detail={detail} error={detailError||problem} data={data!}
+      close={closePatent}
+      expand={selection&&!data?.historical?()=>go({...reset,tab:"search",focusId:patent.id,classId:data?.analysis_id||null}):undefined}
+      previous={drawer.length>1?()=>setDrawer(drawer.slice(0,-1)):undefined}
+      open={id=>setDrawer([...drawer,id])}
+      group={(kind,key,evolution)=>go({tab:evolution?"evolution":"topic",dim:kind,group:key,year:evolution?patent.date.slice(0,4):null})}
+      revise={(dimension,theme_ids)=>setAction({kind:"correct",rows:[patent],label:patent.number,corrections:[{application_id:patent.id,dimension,theme_ids}]})}
+      actions={evidenceButtons([patent],patent.number)}/>}
+    {action&&<Modal title={action.kind==="report"?"加入导航报告":action.kind==="correct"?"保存分类修订":"运行语义分类"} wide={action.kind==="correct"&&action.rows.length>1} close={()=>setAction(undefined)}>
+      <div className="pc-confirm"><h3>{action.label} · {format(action.rows.length)} 件申请</h3>
+        <p>数据 {data?.version.slice(0,8)}　{action.rows.slice(0,3).map(d=>d.number).join("、")}{action.rows.length>3?" 等":""}</p>
+        {action.kind==="report"?<><label>证据段落标题<input value={section} maxLength={160} onChange={e=>setSection(e.target.value)}/></label>
+          <details><summary>核对全部 {action.rows.length} 件引用</summary><div className="pc-editbox">{action.rows.map(d=><p key={d.id}>{d.number}　{d.title}</p>)}</div></details>
+          {latest&&<label>插入位置<select value={after} onChange={e=>setAfter(e.target.value)}><option value="">报告末尾</option>
+            {(report?.content?.blocks||[]).filter((b:Json)=>b.type==="heading").map((b:Json)=><option key={b.id} value={b.id}>{b.text} · 标题下方</option>)}</select></label>}
+          <p>{latest?"将专题证据附加至所选位置，生成新修订，旧版可回查。":"将按所选集合生成首份统计报告，保留全部申请作为该版依据。"}</p>
+          {latest!==(project.current_report_version_id||undefined)&&<p role="alert">报告已更新。请关闭并重新选择新版本中的位置，输入的段落标题已保留。</p>}</>:
+          <p>{action.kind==="correct"?"更改将产生独立的分类版本，原版本可继续查阅。":"仅处理以上集合，按每批最多 "+data?.batch_size+" 件抽取技术方法、基础要素和应用场景。会调用已配置模型，已缓存内容可复用。"}</p>}
+        {action.kind==="correct"&&action.rows.length>1&&<BatchReview rows={action.rows} changes={action.corrections||[]}
+          onChange={corrections=>setAction({...action,corrections})} data={data!} url={id=>base+"/explore/"+id+"?"+context}/>}
+        <ErrorNotice error={problem}/>
+        {!data?.confirmed?<button className="btn primary" onClick={()=>go({tab:"scope"})}>先确认研究范围 →</button>:
+        <button className="btn primary" disabled={busy||(action.kind==="correct"&&!action.corrections?.length)||(action.kind==="report"&&latest!==(project.current_report_version_id||undefined))} onClick={()=>execute(action)}>{busy?"正在提交…":action.kind==="report"?"确认写入新版本":action.kind==="correct"?"确认保存":"开始分类"}</button>}
+      </div></Modal>}
+  </section>;
+}
+
+function BatchReview({rows, changes, onChange, data, url}: {
+  rows: Applicant[]; changes: Correction[]; onChange:(changes:Correction[])=>void; data:Json; url:(id:string)=>string;
+}) {
+  const [index,setIndex]=useState(0);
+  const [dim,setDim]=useState<Dimension>("methods");
+  const row=rows[index], {data:detail,error}=useApi(url(row.id));
+  const matches=(c:Correction)=>c.application_id===row.id&&c.dimension===dim;
+  const original=labelsFor(row,dim), labels=changes.find(matches)?.theme_ids||original;
+  function change(ids:string[]) {
+    const rest=changes.filter(c=>!matches(c));
+    if(ids.length!==original.length||ids.some(id=>!original.includes(id)))rest.push({application_id:row.id,dimension:dim,theme_ids:ids});
+    onChange(rest);
+  }
+  return <div className="pc-review">
+    <div className="pc-between"><button className="pc-link" disabled={!index} onClick={()=>setIndex(index-1)}>上一件</button>
+      <strong>{index+1} / {rows.length}　{row.number}</strong>
+      <button className="pc-link" disabled={index===rows.length-1} onClick={()=>setIndex(index+1)}>下一件</button></div>
+    <h3>{row.title}</h3><ErrorNotice error={error}/>
+    <p key={row.id} className="pc-review-text">{detail?.abstract||(!detail?"正在加载摘要…":"缺少摘要")}</p>
+    {detail?.reasons?.map((reason:string,i:number)=><p key={i}>{reason}</p>)}
+    <div className="pc-line">{semantics.map(k=><button key={k} aria-pressed={dim===k} onClick={()=>setDim(k)}>{dimensions[k]}</button>)}</div>
+    <div className="pc-editbox">{(data.taxonomy[dim]||[]).map((t:Theme)=><label key={t.id}><input type="checkbox"
+      checked={labels.includes(t.id)} disabled={!detail} onChange={e=>change(e.target.checked?[...labels,t.id]:labels.filter(id=>id!==t.id))}/>{t.label}</label>)}</div>
+    <details><summary>待保存 {changes.length} 项改动 · 未改动的标签保持原样</summary>
+      {changes.map(c=><p key={c.application_id+c.dimension}>{rows.find(r=>r.id===c.application_id)?.number} · {dimensions[c.dimension]} → {
+        c.theme_ids.map(id=>data.taxonomy[c.dimension].find((t:Theme)=>t.id===id)?.label).join("、")||"未归类"}</p>)}</details>
+  </div>;
+}
+
+type SingleProps = {row: Applicant; detail?: Json; data: Json; error: unknown; close: ()=>void; expand?:()=>void; previous?:()=>void;
+  open:(id:string)=>void; group:(kind:Dimension,key:string,evolution?:boolean)=>void;
+  revise:(dimension:Dimension,keys:string[])=>void;actions:React.ReactNode};
+function Single({row,detail,data,error,close,expand,previous,open,group,revise,actions}:SingleProps) {
+  const dialog=useRef<HTMLDialogElement>(null);
+  useEffect(()=>{const element=dialog.current!;element.showModal();return ()=>element.close();},[]);
+  const items:Applicant[]=data.items;
+  const [editing, setEditing]=useState<Dimension>();
+  const [tags, setTags]=useState<string[]>([]);
+  const quotes:Json[]=detail?.assignment?.evidence||[];
+  const geo=detail?.geography;
+  const intervals=quotes.map(q=>({start:detail?.abstract.indexOf(q.quote),length:q.quote?.length||0}))
+    .filter(p=>p.start>=0&&p.length>0).sort((a,b)=>a.start-b.start);
+  let end=0;
+  const text=intervals.map((p,i)=>{
+    if(p.start<end)return null;
+    const before=detail?.abstract.slice(end,p.start);end=p.start+p.length;
+    return <span key={i}>{before}<mark>{detail?.abstract.slice(p.start,end)}</mark></span>;
+  });
+  return <dialog className="pc-drawer" aria-label="单件探索" ref={dialog} onCancel={close} onClick={e=>{if(e.target===e.currentTarget)close();}}>
+    <div><header className="pc-between">{previous?<button className="pc-link" onClick={previous}>← 上一件</button>:<b>单件探索</b>}<button className="pc-link" aria-label="关闭单件" onClick={close}>关闭 ×</button></header>
+    <div className="pc-body">
+      <small>{row.number} · {row.date}</small><h2>{row.title}</h2><p>{row.applicants.join("、")}</p>
+      <p>公开号　{detail?.publications.join("、")}</p>
+      {geo&&<section>
+        <h3>{geo.location_scope}</h3>
+        {geo.locations.map((loc:Json,i:number)=><p key={i}>{loc.applicant&&loc.applicant+" · "}
+          {Array.from(new Set([loc.country,loc.province,loc.city].filter(Boolean))).join(" · ")}
+          {loc.review&&<small>（{loc.review}）</small>}</p>)}
+        {!geo.locations.length&&<p>未核实申请人来源地</p>}
+        {geo.other_publication_clues?.map((hint:Json)=><p key={hint.name}>
+          同名线索　{hint.name} 在其他 {hint.families} 个同族的记录中列为{hint.country}，未计入地域统计。
+        </p>)}
+        {!!geo.pct_numbers?.length&&<p>PCT 申请号　{geo.pct_numbers.join("、")}</p>}
+        {geo.grant_number&&<p>授权公告　{geo.grant_number} · {geo.grant_date}</p>}
+        {geo.offices?.includes("WO")&&<p>PCT 国际公布，各国家或地区阶段的授权情况需分别核查。</p>}
+        {!!geo.national_grants?.length&&<details><summary>已匹配国家或地区阶段授权公告 {geo.national_grants.length} 条</summary>
+          {geo.national_grants.map((p:Json)=><p key={p.publication}>{p.publication}　{p.date}</p>)}
+        </details>}
+        {geo.family_id&&<details><summary>同族编号　{geo.family_id} · 已关联 {geo.family_publications.length} 条公开文献</summary>
+          {geo.family_review&&<p>{geo.family_review}。另一编号为 {geo.alternate_family_id}。</p>}
+          {geo.family_publications.map((p:Json)=><p key={p.publication}>{p.publication}　{p.date}</p>)}
+        </details>}
+        {geo.lapse_date&&<p>维持费失效事件　{geo.lapse_date}</p>}
+        <small>同族与历史事件仅部分收录，当前法律状态需另行核验。</small>
+      </section>}
+      <div className="pc-line">{row.ipc.map(code=><button key={code} className="pc-chip" onClick={()=>group("ipc",code)}>{code} ↗</button>)}</div>
+      <div className="pc-line">{row.topic&&<button className="pc-link" onClick={()=>group("topic",row.topic!)}>同主题 · {row.topic} {items.filter(r=>r.topic===row.topic).length} 件 →</button>}
+      {(row.topic||row.ipc[0])&&<button className="btn secondary" onClick={()=>group(row.topic?"topic":"ipc",row.topic||row.ipc[0],true)}>看本年演化</button>}</div>
+      <div className="pc-line"><small>在当前 {items.length} 件内探索</small>{expand&&<button className="pc-link" onClick={expand}>扩大至研究范围 ↗</button>}</div>
+      <ErrorNotice error={error}/>
+      <section><div className="pc-between"><h3>语义分类依据</h3><span className="pc-chip">{row.status==="classified"?"完整归类":row.status==="review"?"待复核":"待分类"}</span></div>
+        {semantics.map(key=>{
+          const themes:Theme[]=data.taxonomy[key]||[], labels=labelsFor(row,key);
+          return <div className="pc-line" key={key}><strong>{dimensions[key]}</strong>
+            {labels.map(v=><button className="pc-link" key={v} onClick={()=>group(key,v)}>{themes.find(t=>t.id===v)?.label||v} ↗</button>)}
+            {!labels.length&&<span>{row.status?"未归类":"尚无结果"}</span>}
+            {row.status&&!data.historical&&<button className="pc-edit" onClick={()=>{setEditing(key);setTags(labels)}}>校正</button>}
+          </div>;
+        })}
+        {editing&&<div className="pc-editbox"><b>校正{dimensions[editing]}</b>
+          {data.taxonomy[editing]?.map((t:Theme)=><label key={t.id}><input type="checkbox" checked={tags.includes(t.id)} onChange={e=>setTags(e.target.checked?[...tags,t.id]:tags.filter(v=>v!==t.id))}/>{t.label}</label>)}
+          <button className="btn secondary" onClick={()=>revise(editing,tags)}>保存为新版本</button></div>}
+        {detail?.assignment?.unmapped_evidence?.map((item:Json,i:number)=><blockquote key={i}>
+          <strong>待核对标签 · {item.label}</strong><p>{item.quote}</p><small>尚未计入主题统计</small>
+        </blockquote>)}
+        {detail?.reasons?.map((reason:string,i:number)=><p className="pc-reason" key={i}>{reason}</p>)}
+        {quotes.length>0&&<details><summary>查看 {quotes.length} 条分类依据</summary>{quotes.map((q,i)=><p key={i}><b>{q.label}</b>　{q.quote}</p>)}</details>}
+      </section>
+      <section><h3>摘要原文</h3><small>{detail?data.version.slice(0,8)+" · "+detail.sheet+" 第 "+detail.row+" 行":"加载中…"}</small>
+        <p className="pc-abstract">{text}{detail?.abstract.slice(end)||(!detail?.abstract&&detail?"缺少摘要":"")}</p>{actions}
+      </section>
+      <section><h3>集合内相似申请</h3><p>从 {items.length} 件中排除本件，按向量余弦相似度展示前 5 件。相似度不表示引证关系。</p>
+        {detail?.indexed===false&&<p>当前申请的向量暂不可用。</p>}
+        {detail?.indexed&&!detail.similar.length&&<p>当前集合没有其他可比申请。</p>}
+        {detail?.similar.map((neighbor:Json)=>{
+          const other=items.find(d=>d.id===neighbor.id);
+          return other&&<button className="pc-patent" key={other.id} onClick={()=>open(other.id)}><small>{other.number}　相似度 {neighbor.score.toFixed(3)}</small><b>{other.title}</b></button>;
+        })}
+      </section>
+    </div></div>
+  </dialog>;
+}

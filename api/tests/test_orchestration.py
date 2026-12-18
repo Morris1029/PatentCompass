@@ -80,17 +80,13 @@ def test_auto_plan_survives_dataset_and_scope_clarification(client, db_session, 
     execute_run(sent["run_id"])
     waiting = client.get(f"/api/runs/{sent['run_id']}").json()
     assert waiting["status"] == "waiting_input"
-    assert waiting["input_request"]["kind"] == "dataset_selection"
+    assert waiting["input_request"]["kind"] == "scope_confirmation"
+    assert waiting["input_request"]["require_dataset"] is True
     db_session.expire_all()
     assert db_session.get(ResearchRun, sent["run_id"]).payload["plan"]["action"] == "analyze"
     response = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": waiting["input_request"]["id"],
-                           "values": {"dataset_version_id": version.id}})
-    assert response.status_code == 202, response.text
-    execute_run(sent["run_id"])
-    waiting = client.get(f"/api/runs/{sent['run_id']}").json()
-    assert waiting["input_request"]["kind"] == "scope_confirmation"
-    response = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": waiting["input_request"]["id"],
-                          "expected_scope_version_id": waiting["input_request"]["scope_version_id"], "values": {"confirmed": True}})
+                          "expected_scope_version_id": waiting["input_request"]["scope_version_id"],
+                          "values": {"confirmed": True, "scope": {"goal": "核对无人机技术证据"}, "dataset_version_id": version.id}})
     assert response.status_code == 202, response.text
     execute_run(sent["run_id"])
     _confirm_execution(client, sent)

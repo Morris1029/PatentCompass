@@ -67,7 +67,7 @@ def read_materials(session, material_ids: list[str], project_id: str | None = No
         blocks = session.scalars(select(MaterialBlock).where(MaterialBlock.material_id == material_id)
                                  .order_by(MaterialBlock.ordinal)).all()
         materials.append({"material_id": material.id, "version": material.version, "file_id": source.id,
-                          "name": source.original_name,
+                          "name": source.original_name, "source_metadata": material.source_metadata,
                           "blocks": [{"id": block.id, "ordinal": block.ordinal, "kind": block.kind,
                                       "text": block.text, "location": block.location} for block in blocks]})
     return materials

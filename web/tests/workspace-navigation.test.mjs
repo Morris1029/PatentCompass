@@ -7,6 +7,35 @@ import ts from "typescript";
 
 const require = createRequire(import.meta.url);
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+const reactUrl = moduleUrl(`
+  let hooks = [], cursor = 0;
+  export function resetHooks() { hooks = []; cursor = 0; }
+  export function beginRender() { cursor = 0; }
+  export function useEffect() {}
+  export function useRef(value) { const index = cursor++; if (!(index in hooks)) hooks[index] = { current: value }; return hooks[index]; }
+  export function useState(value) { const index = cursor++; if (!(index in hooks)) hooks[index] = value; return [hooks[index], next => { hooks[index] = typeof next === "function" ? next(hooks[index]) : next; }]; }
+`);
+const apiUrl = moduleUrl(`
+  let failure = false;
+  export const deleteCalls = [];
+  export function configureFailure(value) { failure = value; deleteCalls.length = 0; }
+  export function useApi(path) {
+    const data = path?.includes("research-versions/") ? { id: "research", number: 1, context: {} }
+      : path?.includes("conversations/") ? { research_id: "research" }
+      : path === "/api/projects/project" ? { id: "project", current_research_id: "research" }
+      : { items: [{ id: "project", name: "待删除项目" }] };
+    return { data };
+  }
+  export function useReportVersion() { return {}; }
+  export async function api(path, options) { deleteCalls.push({ path, options }); if (failure) throw new Error("项目仍有进行中任务"); return { deleted: true }; }
+  export function post() { throw new Error("Navigation must not start a task"); }
+  export function refresh() {}
+`);
+const storeUrl = moduleUrl(`
+  export const forgotten = [];
+  export function useStore(select) { return select({ collapsed: false, collapse() {}, readNotices: [] }); }
+  useStore.getState = () => ({ forgetProject(id) { forgotten.push(id); } });
+`);
 const navigationUrl = moduleUrl(`
   let query = "";
   export const destinations = [];
@@ -17,24 +46,14 @@ const navigationUrl = moduleUrl(`
 `);
 const emptyComponent = moduleUrl("export default function Component() { return null; }");
 const imports = {
-  react: moduleUrl("export function useEffect() {} export function useRef(value) { return { current: value }; } export function useState(value) { return [value, () => {}]; }"),
+  react: reactUrl,
   "next/navigation": navigationUrl,
-  "@/lib/api": moduleUrl(`
-    export function useApi(path) {
-      const data = path?.includes("research-versions/") ? { id: "research", number: 1, context: {} }
-        : path?.includes("conversations/") ? { research_id: "research" }
-        : path === "/api/projects/project" ? { id: "project", current_research_id: "research" }
-        : { items: [] };
-      return { data };
-    }
-    export function useReportVersion() { return {}; }
-    export function post() { throw new Error("Navigation must not start a task"); }
-    export function refresh() {}
-  `),
-  "@/lib/store": moduleUrl("export function useStore(select) { return select({ collapsed: false, collapse() {} }); }"),
+  "@/lib/api": apiUrl,
+  "@/lib/store": storeUrl,
   "@/lib/research": pathToFileURL(require.resolve("../src/lib/research.ts")).href,
   "./shared": moduleUrl("export function Empty() {} export function ErrorNotice() {} export function Modal() {}"),
   "./chat": emptyComponent, "./workbench": emptyComponent, "./report": emptyComponent, "./workspace-icon": emptyComponent,
+  "./conversation-notifications": emptyComponent,
   "./management": moduleUrl("export default function Management() {} export function UserMenu() {}"),
   "@/lib/management": pathToFileURL(require.resolve("../src/lib/management.ts")).href,
 };
@@ -43,20 +62,44 @@ const { outputText } = ts.transpileModule(readFileSync(new URL("../src/component
 });
 const { default: Workspace } = await import(moduleUrl(outputText.replace(/from ["']([^"']+)["']/g, (_, name) => `from "${imports[name] || pathToFileURL(require.resolve(name)).href}"`)));
 const { configure, destinations } = await import(navigationUrl);
+const { beginRender, resetHooks } = await import(reactUrl);
+const { deleteCalls, configureFailure } = await import(apiUrl);
+const { forgotten } = await import(storeUrl);
 const text = node => Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : typeof node === "string" ? node : "";
+const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
+const renderWorkspace = () => { beginRender(); return Workspace(); };
 function clickSection(query, label) {
   configure(query);
+  resetHooks();
   const visit = node => {
     if (Array.isArray(node)) return node.flatMap(visit);
     if (!node?.props) return [];
     return [...(node.type === "button" && text(node) === label ? [node] : []), ...visit(node.props.children)];
   };
-  const buttons = visit(Workspace());
+  const buttons = visit(renderWorkspace());
   assert.equal(buttons.length, 1);
   buttons[0].props.onClick();
   assert.equal(destinations.length, 1);
   return new URL(destinations[0], "http://localhost").searchParams;
 }
+
+test("the notification trigger follows the account menu and opens without leaving the workspace", () => {
+  configure("project=project&view=workbench&tab=topic");
+  resetHooks();
+  const tree = nodes(renderWorkspace());
+  const account = tree.find(node => node.props.className === "sidebar-account");
+  const bells = tree.filter(node => node.props.className === "workspace-notice-button");
+  assert.equal(bells.length, 1);
+  assert.equal(account.props.children[0].type.name, "UserMenu");
+  assert.equal(account.props.children[1], bells[0]);
+  assert.equal(bells[0].props["aria-haspopup"], "dialog");
+  bells[0].props.onClick();
+  const notices = nodes(renderWorkspace()).find(node => node.props.unread instanceof Set);
+  assert.ok(notices);
+  notices.props.close();
+  assert.ok(!nodes(renderWorkspace()).some(node => node.props.unread instanceof Set));
+  assert.equal(destinations.length, 0);
+});
 
 test("top navigation preserves an explicitly linked historical analysis within the workbench", () => {
   const query = clickSection("project=project&view=workbench&tab=overview&analysis_id=historical-analysis&patent=historical-patent", "态势分析");
@@ -84,4 +127,41 @@ test("opening a business section exits management and preserves the historical a
   assert.equal(query.get("management"), null);
   assert.equal(query.get("management_run"), null);
   assert.equal(query.get("analysis_id"), "historical-analysis");
+});
+
+test("deleting the selected project clears selection and local drafts only after API success", async () => {
+  configure("project=project&view=report&conversation=history&research=research&version=revision&analysis_id=analysis");
+  resetHooks(); configureFailure(false); forgotten.length = 0;
+  const menu = nodes(renderWorkspace()).find(node => node.props.project?.id === "project" && node.props.onDelete);
+  menu.props.onDelete({ id: "project", name: "待删除项目" });
+  const button = nodes(renderWorkspace()).find(node => node.type === "button" && text(node) === "删除项目及全部成果");
+  await button.props.onClick();
+  assert.equal(deleteCalls[0].path, "/api/projects/project");
+  assert.equal(deleteCalls[0].options.method, "DELETE");
+  assert.ok(deleteCalls[0].options.headers["Idempotency-Key"]);
+  assert.deepEqual(forgotten, ["project"]);
+  const result = new URL(destinations[0], "http://localhost").searchParams;
+  assert.equal(result.get("view"), "chat");
+  for (const key of ["project", "conversation", "research", "version", "analysis_id"]) assert.equal(result.get(key), null);
+  assert.ok(!nodes(renderWorkspace()).some(node => node.props.title === "删除项目？"));
+});
+
+test("a rejected deletion preserves the project, draft state and confirmation dialog", async () => {
+  configure("project=project&view=chat&conversation=history");
+  resetHooks(); configureFailure(true); forgotten.length = 0;
+  nodes(renderWorkspace()).find(node => node.props.project?.id === "project" && node.props.onDelete).props.onDelete({ id: "project", name: "待删除项目" });
+  await nodes(renderWorkspace()).find(node => node.type === "button" && text(node) === "删除项目及全部成果").props.onClick();
+  assert.deepEqual(forgotten, []);
+  assert.deepEqual(destinations, []);
+  assert.ok(nodes(renderWorkspace()).some(node => node.props.title === "删除项目？"));
+  assert.ok(nodes(renderWorkspace()).some(node => node.props.error?.message === "项目仍有进行中任务"));
+});
+
+test("deleting another project preserves the current workspace selection", async () => {
+  configure("project=other&view=workbench&analysis_id=keep-analysis");
+  resetHooks(); configureFailure(false); forgotten.length = 0;
+  nodes(renderWorkspace()).find(node => node.props.project?.id === "project" && node.props.onDelete).props.onDelete({ id: "project", name: "待删除项目" });
+  await nodes(renderWorkspace()).find(node => node.type === "button" && text(node) === "删除项目及全部成果").props.onClick();
+  assert.deepEqual(forgotten, ["project"]);
+  assert.deepEqual(destinations, []);
 });

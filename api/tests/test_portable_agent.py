@@ -63,6 +63,24 @@ def context(session, project, research=None):
         **({"research_id": research} if research else {})})["context"]
 
 
+def test_semantic_receipts_identify_saved_batches_and_next_missing_index(db_session, source):
+    task = start(db_session, source)
+    request = {"run_id": task["run_id"], "batch_index": 0}
+    batch = call(db_session, "get_semantic_batch", request)
+    assert batch["batch_status"] == "pending" and batch["next_batch_index"] == 0
+    receipt = call(db_session, "submit_semantic_batch", {**request, "records": extraction(batch)})
+    assert receipt["batch_status"] == "completed" and receipt["completed_batches"] == [0]
+    assert receipt["next_batch_index"] is None and receipt["processed_count"] == receipt["total_count"] == 2
+    restored = call(db_session, "get_semantic_batch", request)
+    assert restored["batch_status"] == "completed" and restored["next_batch_index"] is None
+    from app import tool_service
+    brief = tool_service.invoke(db_session, "get_run", {"run_id": task["run_id"], "view": "progress"})
+    full = tool_service.invoke(db_session, "get_run", {"run_id": task["run_id"]})
+    assert brief["semantic_progress"]["processed_count"] == 2
+    assert all("result" not in item for item in brief["steps"])
+    assert any("result" in item for item in full["steps"])
+
+
 def start(session, project, research=None):
     ctx = context(session, project, research)
     return call(session, "start_semantic_analysis", {"project_id": project.id,
@@ -267,14 +285,59 @@ def test_taxonomy_rejects_unmapped_or_duplicate_short_ids(db_session, source):
     task = start(db_session, source)
     batch = call(db_session, "get_semantic_batch", {"run_id": task["run_id"]})
     call(db_session, "submit_semantic_batch", {"run_id": task["run_id"], "records": extraction(batch)})
-    for members in ([], ["e0", "e0"], ["unknown"]):
+    for members, missing, duplicates, unknown in (([], ["e0"], [], []), (["e0", "e0"], [], ["e0"], []),
+                                                  (["unknown"], ["e0"], [], ["unknown"])):
         with pytest.raises(AppError) as error:
             call(db_session, "submit_semantic_taxonomy", {"run_id": task["run_id"], "dimension": "elements",
                 "themes": [{"label": "Theme", "members": members}] if members else []})
         assert error.value.code == "TAXONOMY_COVERAGE_MISMATCH"
+        assert error.value.details == {"missing_ids": missing, "duplicate_ids": duplicates, "unknown_ids": unknown}
     with pytest.raises(AppError) as error:
         call(db_session, "finish_semantic_analysis", {"run_id": task["run_id"]})
     assert error.value.code == "TAXONOMY_INCOMPLETE"
+
+
+def test_regrouping_reuses_frozen_extractions_and_review_reasons_without_generation(db_session, source):
+    from app.models import ResearchRun, RunStep
+    task = start(db_session, source)
+    batch = call(db_session, "get_semantic_batch", {"run_id": task["run_id"]})
+    records = extraction(batch)
+    records[0]["methods"].append({"label": "invalid extra", "quote": "not in original", "field": "abstract", "confidence": .9})
+    call(db_session, "submit_semantic_batch", {"run_id": task["run_id"], "records": records})
+
+    def finish(identifier):
+        for dimension in ("elements", "methods", "scenarios"):
+            labels = call(db_session, "get_semantic_taxonomy", {"run_id": identifier, "dimension": dimension})["labels"]
+            call(db_session, "submit_semantic_taxonomy", {"run_id": identifier, "dimension": dimension,
+                "themes": [{"label": dimension, "members": [item["id"] for item in labels]}]})
+        return complete(db_session, call(db_session, "finish_semantic_analysis", {"run_id": identifier}))
+
+    original = finish(task["run_id"])
+    request = {"project_id": source.id, "expected_revision": context(db_session, source)["revision"],
+        "agent_model": "review-host", "skill_version": "1", "reuse_run_id": task["run_id"]}
+    revised = call(db_session, "start_semantic_analysis", request)
+    assert revised["processed_count"] == 2 and revised["next_batch_index"] is None
+    old = db_session.scalar(select(RunStep).where(RunStep.run_id == task["run_id"], RunStep.key == "agent_batch_0"))
+    new = db_session.scalar(select(RunStep).where(RunStep.run_id == revised["run_id"], RunStep.key == "agent_batch_0"))
+    assert old.result == new.result and any(row["review_reasons"] for row in new.result.values())
+    saved = finish(revised["run_id"])
+    coverage = db_session.get(AnalysisResult, saved["analysis_id"]).summary["semantic"]
+    assert coverage["review_count"] == 1 and coverage["cached_count"] == 2
+    assert coverage["agent"]["extraction_source_run_id"] == task["run_id"]
+    assert db_session.get(AnalysisResult, original["analysis_id"]).summary["semantic"]["review_count"] == 1
+    request["expected_revision"] = context(db_session, source)["revision"]
+    db_session.get(ResearchRun, task["run_id"]).owner_id = "other-owner"
+    db_session.flush()
+    with pytest.raises(AppError) as error:
+        call(db_session, "start_semantic_analysis", request)
+    assert error.value.status_code == 404
+    db_session.get(ResearchRun, task["run_id"]).owner_id = get_settings().dev_owner_id
+    patent = db_session.scalar(select(PatentApplication).where(PatentApplication.dataset_version_id == source.dataset_version_id))
+    patent.abstract += " changed"
+    db_session.flush()
+    with pytest.raises(AppError) as error:
+        call(db_session, "start_semantic_analysis", request)
+    assert error.value.code == "SEMANTIC_REUSE_MISMATCH"
 
 
 def test_ownership_and_stale_context_checks_precede_task_creation(db_session, source):
@@ -297,7 +360,8 @@ def test_prompt_edits_invalidate_semantic_cache_without_changing_python_versions
     row = PatentRecord(id="example", title="Camera", abstract="Camera landing")
     original = agent.read_prompt
     before = _cache_key(row, "host")
-    assert agent.prompt_version("semantic-extraction", "v1") == "v1"
+    version = agent.prompt_version("semantic-extraction", "v1")
+    assert version.startswith("v1-")
     monkeypatch.setattr(agent, "read_prompt", lambda name: original(name) + "\nChanged method.")
     assert _cache_key(row, "host") != before
-    assert agent.prompt_version("semantic-extraction", "v1").startswith("v1-")
+    assert agent.prompt_version("semantic-extraction", "v1") != version

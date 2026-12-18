@@ -1,4 +1,4 @@
-export type ResearchRevision = { research_id?: string | null; research_number?: number | null; created_at?: string | null };
+export type ResearchRevision = { number?: number | null; research_id?: string | null; research_number?: number | null; created_at?: string | null };
 
 export function withResearchContext(project: Record<string, any>, research?: Record<string, any>, context = research?.context): Record<string, any> {
   if (!research) return project;
@@ -34,7 +34,8 @@ export function researchLabel(revision: ResearchRevision): string {
 export function revisionLabel(revision: ResearchRevision): string {
   const date = revision.created_at ? new Date(revision.created_at) : undefined;
   const time = date && !Number.isNaN(date.getTime()) ? date.toLocaleString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }) : "修改记录";
-  return `${researchLabel(revision)} · ${time}`;
+  const number = revision.number ? ` · 第 ${revision.number} 版` : "";
+  return `${researchLabel(revision)}${number} · ${time}`;
 }
 
 export function reportComparisonLabel(current: ResearchRevision, previous: ResearchRevision) {

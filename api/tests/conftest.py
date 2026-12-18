@@ -20,7 +20,7 @@ def disable_live_models(monkeypatch):
     # Local .env may contain real credentials. Unit tests opt in only to controlled doubles.
     settings = get_settings()
     monkeypatch.setattr(settings, "llm_extra_body", {})
-    for prefix in ("llm", "embedding"):
+    for prefix in ("llm", "embedding", "image"):
         for suffix in ("base_url", "api_key", "model"):
             monkeypatch.setattr(settings, f"{prefix}_{suffix}", "")
 

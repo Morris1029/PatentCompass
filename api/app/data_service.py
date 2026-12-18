@@ -3,7 +3,7 @@
 import hashlib
 from datetime import date
 
-from sqlalchemy import Text, cast, exists, func, or_, select
+from sqlalchemy import Text, cast, exists, func, or_, select, text
 
 from app.config import get_settings
 from app.db import session_scope
@@ -16,9 +16,49 @@ from app.models import (AnalysisResult, Chart, DatasetVersion, Evidence, PatentA
 
 from patentcompass_core.parsing import HEADERS, REQUIRED, _date, _priorities, _text, parse_workbook, split_values
 from patentcompass_core.charts import build_chart_options
-from patentcompass_core.statistics import COUNTING_METHOD, compute_statistics
+from patentcompass_core.statistics import COUNTING_METHOD, compute_statistics, geography_view
 from patentcompass_core.retrieval import (KEYWORD_EXPANSIONS, keyword_groups as _keyword_groups,
-                                        keyword_score, reciprocal_rank_fusion, text_hash as _text_hash)
+                                        fallback_query, keyword_score, reciprocal_rank_fusion, resolve_search,
+                                        text_hash as _text_hash)
+
+
+def validate_scope(content, *, inherited=None):
+    if "fixed_selection" in content:
+        fixed = content.pop("fixed_selection")
+        if fixed is not None:
+            if fixed != (inherited or {}).get("fixed_selection"):
+                raise AppError(422, "INVALID_SCOPE_FIELD", "请在对话中选择并确认研究集合")
+            content["fixed_selection"] = fixed
+    allowed = {"fixed_selection", "industry", "goal", "need", "focus", "start", "end", "type", "patent_type", "q", "applicant", "ipc",
+               "application_start", "application_end", "source_region", "coverage"}
+    if set(content) - allowed:
+        raise AppError(422, "INVALID_SCOPE_FIELD", "研究范围含不支持的字段", sorted(set(content) - allowed))
+    if content.get("type") or content.get("patent_type"):
+        raise AppError(422, "PATENT_TYPE_UNAVAILABLE", "当前数据未提供可核验的专利类型字段，暂时不能按发明或实用新型筛选")
+    for key in ("q", "applicant", "ipc"):
+        value = content.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > 1000):
+            raise AppError(422, "INVALID_SCOPE_FILTER", "检索条件必须是长度不超过 1000 的文本", {"field": key})
+    for key in ("start", "end"):
+        value = content.get(key)
+        if value not in (None, ""):
+            try:
+                content[key] = int(value)
+            except (TypeError, ValueError):
+                raise AppError(422, "INVALID_YEAR", "年份必须为整数")
+            if not 1800 <= content[key] <= 2200:
+                raise AppError(422, "INVALID_YEAR", "年份超出支持范围")
+    if content.get("start") and content.get("end") and content["start"] > content["end"]:
+        raise AppError(422, "INVALID_DATE_RANGE", "开始年份不能晚于结束年份")
+    for key in ("application_start", "application_end"):
+        if content.get(key):
+            try:
+                content[key] = date.fromisoformat(str(content[key])).isoformat()
+            except ValueError:
+                raise AppError(422, "INVALID_DATE", "日期需要使用 YYYY-MM-DD")
+    if content.get("application_start") and content.get("application_end") and content["application_start"] > content["application_end"]:
+        raise AppError(422, "INVALID_DATE_RANGE", "申请开始日期不能晚于结束日期")
+    return content
 
 
 def import_dataset(ctx) -> dict:
@@ -62,11 +102,21 @@ def import_dataset(ctx) -> dict:
     if result["status"] != "ready":
         raise AppError(422, "DATASET_QUALITY_FAILED", "导入数据包含异常，请查看质量说明", result)
     ctx.emit("dataset.ready", {"dataset_version_id": version_id, "application_count": result["application_count"]})
+    if get_settings().embedding_enabled:
+        with session_scope() as session:
+            ctx.guard(session)
+            schedule_embedding_index(session, session.get(Project, ctx.project_id) if ctx.project_id else None, [version_id])
     return result
 
 
 def _filtered_statement(dataset_ids: list[str], filters: dict):
     statement = select(PatentApplication).where(PatentApplication.dataset_version_id.in_(dataset_ids))
+    if fixed := filters.get("fixed_selection"):
+        if dataset_ids != [fixed["version"]]:
+            raise AppError(409, "SELECTION_CHANGED", "当前集合属于其他数据版本，请在范围与目标中解除固定后重新检索")
+        members = select(func.jsonb_array_elements_text(Evidence.content["ids"])).where(
+            Evidence.id == fixed["id"], Evidence.kind == "explore_set")
+        statement = statement.where(cast(PatentApplication.id, Text).in_(members))
     if "application_ids" in filters:
         statement = statement.where(PatentApplication.id.in_(filters["application_ids"]))
     if filters.get("start"):
@@ -79,7 +129,11 @@ def _filtered_statement(dataset_ids: list[str], filters: dict):
         statement = statement.where(PatentApplication.application_date <= _date(filters["application_end"]))
     for name, column in (("applicant", PatentApplication.applicants), ("ipc", PatentApplication.ipc_codes)):
         if filters.get(name):
-            statement = statement.where(cast(column, Text).ilike(f"%{filters[name]}%"))
+            if name == "ipc" and filters.get("ipc_exact"):
+                code = "".join(filters[name].upper().split())
+                statement = statement.where(column.contains([code]))
+            else:
+                statement = statement.where(cast(column, Text).ilike(f"%{filters[name]}%"))
     if filters.get("application_number"):
         statement = statement.where(PatentApplication.application_number.ilike(f"%{filters['application_number']}%"))
     if filters.get("publication_number"):
@@ -95,6 +149,20 @@ def _filtered_statement(dataset_ids: list[str], filters: dict):
 
 def search_patents(session, project: Project, filters: dict | None = None) -> dict:
     filters = dict(filters or {})
+    if filters.get("mode") == "auto":
+        _, mode, active = resolve_search(filters)
+        try:
+            result = search_patents(session, project, {**active, "mode": mode})
+            return {**result, "requested_mode": "auto"}
+        except AppError as error:
+            if mode != "hybrid" or error.code not in {"MODEL_NOT_CONFIGURED", "EMBEDDING_INDEX_NOT_READY",
+                                                      "EMBEDDING_DIMENSION_MISMATCH", "MODEL_REQUEST_FAILED"}:
+                raise
+            result = search_patents(session, project, {**active, "mode": "keywords", "q": fallback_query(active.get("q", ""))})
+            dataset_ids = active.get("dataset_version_ids", [project.dataset_version_id] if project.dataset_version_id else [])
+            index_id = (schedule_embedding_index(session, project, dataset_ids)
+                        if get_settings().embedding_enabled and error.code == "EMBEDDING_INDEX_NOT_READY" else None)
+            return {**result, "requested_mode": "auto", "fallback_reason": error.code, "index_run_id": index_id}
     scope_id = filters.pop("scope_version_id", project.scope_version_id)
     scope = session.get(ScopeVersion, scope_id) if scope_id else None
     dataset_ids = filters.pop("dataset_version_ids", [project.dataset_version_id] if project.dataset_version_id else [])
@@ -121,9 +189,15 @@ def search_patents(session, project: Project, filters: dict | None = None) -> di
             raise AppError(422, "SEMANTIC_QUERY_REQUIRED", "语义检索需要输入检索内容")
         candidates = list(session.scalars(statement))
         model = get_settings().embedding_model
-        indexed = {row.application_id: row for row in session.scalars(select(PatentEmbedding).where(
-            PatentEmbedding.application_id.in_([p.id for p in candidates]), PatentEmbedding.model == model))}
-        if any(p.id not in indexed or indexed[p.id].text_sha256 != _text_hash(p) for p in candidates):
+        hashes = {p.id: _text_hash(p) for p in candidates}
+        # Ranking stays in pgvector. Only transfer metadata for hash and dimension checks.
+        indexed = {row.application_id: row for row in session.execute(select(
+            PatentEmbedding.id, PatentEmbedding.application_id, PatentEmbedding.text_sha256, PatentEmbedding.dimension).where(
+            PatentEmbedding.application_id.in_(hashes), PatentEmbedding.model == model,
+            PatentEmbedding.dimension == func.vector_dims(PatentEmbedding.embedding),
+            func.vector_norm(PatentEmbedding.embedding) > 0))
+            if row.text_sha256 == hashes[row.application_id]}
+        if len(indexed) != len(hashes):
             raise AppError(409, "EMBEDDING_INDEX_NOT_READY", "当前数据版本的语义索引尚未就绪，请先创建索引任务")
         vector = embed([query])[0]
         if any(e.dimension != len(vector) for e in indexed.values()):
@@ -131,7 +205,7 @@ def search_patents(session, project: Project, filters: dict | None = None) -> di
         distance = PatentEmbedding.embedding.cosine_distance(vector)
         candidate_limit = max(1, min(int(filters.get("candidate_limit", 500)), 500))
         result = session.execute(select(PatentEmbedding.application_id, distance.label("distance")).where(
-            PatentEmbedding.application_id.in_(indexed), PatentEmbedding.model == model).order_by(distance,
+            PatentEmbedding.id.in_([row.id for row in indexed.values()])).order_by(distance,
             PatentEmbedding.application_id).limit(candidate_limit)).all()
         by_id = {p.id: p for p in candidates}
         items = [by_id[row.application_id] for row in result]
@@ -144,13 +218,35 @@ def search_patents(session, project: Project, filters: dict | None = None) -> di
             items = [by_id[patent_id] for patent_id in ordered]
     else:
         items = list(session.scalars(statement.order_by(PatentApplication.application_date.desc(), PatentApplication.id)))
-    return {"items": items, "scores": scores, "mode": mode, "candidate_count": len(items), "scope_application_count": total}
+    return {"items": items, "scores": scores, "mode": mode, "requested_mode": mode,
+            "fallback_reason": None, "candidate_count": len(items), "scope_application_count": total}
+
+
+def schedule_embedding_index(session, project, dataset_ids):
+    settings = get_settings()
+    dataset_ids = sorted(str(value) for value in dataset_ids)
+    if not settings.embedding_enabled or not dataset_ids:
+        return None
+    key = "embedding-index:" + settings.dev_owner_id + ":" + settings.embedding_model + ":" + ":".join(dataset_ids)
+    session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+    existing = session.scalar(select(ResearchRun).where(ResearchRun.kind == "index",
+        ResearchRun.owner_id == settings.dev_owner_id, ResearchRun.dataset_version_ids == dataset_ids,
+        ResearchRun.payload["index_model"].astext == settings.embedding_model,
+        ResearchRun.status.in_(["queued", "running", "waiting_input"])).order_by(ResearchRun.created_at.desc()))
+    if existing:
+        return existing.id
+    from app.jobs import create_run
+    run = create_run(session, "index", project, {"index_model": settings.embedding_model, "automatic": True})
+    run.dataset_version_ids = dataset_ids
+    return run.id
 
 
 def build_embeddings(ctx) -> dict:
     settings = get_settings()
     if not settings.embedding_enabled:
         raise AppError(503, "MODEL_NOT_CONFIGURED", "尚未配置向量模型")
+    if ctx.payload.get("index_model", settings.embedding_model) != settings.embedding_model:
+        raise AppError(409, "EMBEDDING_MODEL_CHANGED", "索引任务的模型配置已变化，请使用当前模型重新建立索引")
     with session_scope() as session:
         patents = list(session.scalars(select(PatentApplication).where(
             PatentApplication.dataset_version_id.in_(ctx.dataset_version_ids)).order_by(PatentApplication.id)))
@@ -210,8 +306,8 @@ def analyze(ctx) -> dict:
     def calculate():
         with session_scope() as session:
             project = session.get(Project, ctx.project_id)
-            result = search_patents(session, project, {"scope_version_id": ctx.scope_version_id,
-                                                     "dataset_version_ids": ctx.dataset_version_ids})
+            from app.exploration import task_filters
+            result = search_patents(session, project, task_filters(session, ctx))
             patents = result["items"]
             ids = [patent.id for patent in patents]
             publications = list(session.scalars(select(PatentPublication).where(PatentPublication.application_id.in_(ids))))
@@ -266,14 +362,12 @@ def analyze(ctx) -> dict:
                 "overview": ready(summary, list(charts)),
                 "landscape": ready({"yearly": summary["yearly"], "applicants": summary["applicants"]}, ["yearly", "applicants"]),
                 "technology": ready({"classification": "IPC", "ipc": summary["ipc"]}, ["ipc"]),
-                "opportunities": unavailable("当前仅提供确定性样本统计；候选机会需要模型分析和外部补检"),
-                "roadmap": unavailable("当前样本缺少权利要求与法律状态，尚未执行语义路线分析"),
-                "geography": ready({"country": summary["country"],
-                    "counting_method": "共同来源国家全计数，统计申请人来源，不等于保护地",
-                    "unavailable": {"province": "样本没有省市或详细地址", "protection": "缺少有效保护地及法律状态",
-                                    "family": "没有完整同族数据"}}, ["country"]),
+                "opportunities": unavailable("尚未生成候选方向；可基于检索专利、研究目标和范围直接生成并保存，无需完整语义分析"),
+                "roadmap": unavailable("尚未生成布局与路线图；可基于检索专利、研究目标和范围直接生成并保存，无需完整语义分析"),
+                "geography": ready(geography_view(summary), ["country"]),
             }
-            _update_analysis_context(session, ctx, analysis)
+            if not ctx.payload.get("explore_set_id"):
+                _update_analysis_context(session, ctx, analysis)
             ctx.guard(session)
             session.flush()
             return _analysis_result(session, analysis)

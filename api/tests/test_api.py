@@ -73,14 +73,33 @@ def run(client, project_id, action, **payload):
     return status.json()
 
 
-def test_all_29_business_operations_have_openapi_contracts(client):
+def test_business_operations_have_openapi_contracts(client):
     document = client.get("/openapi.json").json()
     operations = [(path, method, operation) for path, methods in document["paths"].items() if path.startswith("/api/")
                   for method, operation in methods.items()]
-    assert len([item for item in operations if not item[0].startswith(("/api/capabilities", "/api/management"))]) == 44
+    conversation_features = {
+        ("/api/conversations", "post"),
+        ("/api/projects/{id}/patents/{patent_id}/evidence", "get"),
+        ("/api/conversations/{id}/answer-versions", "get"),
+        ("/api/conversations/{id}/answer-versions", "post"),
+        ("/api/conversations/{id}/answer-versions/select", "post"),
+        ("/api/conversation-notifications", "get"),
+    }
+    business = {(path, method) for path, method, _ in operations
+                if not path.startswith(("/api/capabilities", "/api/management"))}
+    assert conversation_features <= business
+    exploration_features = {
+        ("/api/exploration/versions", "get"),
+        ("/api/projects/{id}/explore", "get"),
+        ("/api/projects/{id}/explore", "post"),
+        ("/api/projects/{id}/explore/{patent_id}", "get"),
+        ("/api/projects/{id}/explore/actions", "post"),
+    }
+    assert exploration_features <= business
+    assert len(business - conversation_features - exploration_features) == 45
     management = [item for item in operations if item[0].startswith("/api/management")]
     assert len(management) == 5 and all(item[1] == "get" for item in management)
-    assert len(operations) == 52
+    assert len(operations) == 53 + len(conversation_features) + len(exploration_features)
     for path, method, operation in operations:
         assert "responses" in operation, (method, path)
         assert "422" in operation["responses"], (method, path)
@@ -301,6 +320,89 @@ def test_semantic_and_hybrid_preserve_relevance_across_api_pages(client, api_dat
         assert first["items"][0]["score"] > second["items"][0]["score"]
         assert first["scope_application_count"] == first["candidate_count"] == 2
         assert first["total"] is None and second["next_cursor"] is None
+    path = f"/api/projects/{project['id']}/explore"
+    root = client.get(path).json()
+    one = root["items"][0]["id"]
+    assert len(client.get(f"{path}/{one}").json()["similar"]) == 1
+    subset = client.post(path, json={"version": root["version"], "scope": root["scope"], "ids": [one]}).json()
+    assert client.get(f"{path}/{one}", params={"selection_id": subset["id"]}).json()["similar"] == []
+
+
+def test_explorer_freezes_exact_groups_across_scope_and_project_changes(client, api_dataset):
+    project = api_dataset["project"]
+    path = f"/api/projects/{project['id']}/explore"
+    root = client.get(path).json()
+    args = {"version": root["version"], "scope": root["scope"]}
+    assert len(root["items"]) == 2
+    one, two = [row["id"] for row in root["items"]]
+    exact = client.post(path, json={**args, "ipc": "B64U10/1"}).json()
+    assert exact["count"] == 0
+    contains = client.post(path, json={**args, "ipc": "B64U10/1", "ipc_exact": False}).json()
+    assert contains["count"] == 2
+    assert client.post(path, json={**args, "mode": "field", "q": "B64U10/1", "ipc_exact": False}).json()["count"] == 2
+    assert client.post(path, json={**args, "ipc": "B64U10/1", "ipc_exact": False}).json() == contains
+    chart = {"tab": "evolution", "dimension": "ipc", "group": root["items"][0]["ipc"][0],
+             "year": root["items"][0]["date"][:4]}
+    frozen = client.post(path, json={**args, "parent": contains["id"], "ids": [one, one], "chart": chart}).json()
+    assert frozen["count"] == 1
+    assert client.post(path, json={**args, "parent": frozen["id"], "ids": [two]}).status_code == 409
+    query = {"selection_id": frozen["id"]}
+    assert client.get(path + "/" + two, params=query).status_code == 404
+    other = client.post("/api/projects", json={"name": "其他项目"}).json()["id"]
+    assert client.get(f"/api/projects/{other}/explore", params=query).status_code == 404
+    message = {"initial_message": {"content": "核查", **query}}
+    assert client.post(f"/api/projects/{other}/conversations", json=message).status_code == 404
+    assert client.patch(f"/api/projects/{project['id']}/scope", json={
+        "expected_scope_version_id": root["scope"], "changes": {"end": 2021}, "confirmed": True}).status_code == 200
+    current = client.get(path).json()
+    assert len(current["items"]) == 1
+    assert client.post(path, json={**args, "scope": current["scope"], "ids": [one, two]}).status_code == 409
+    saved = client.get(path, params=query).json()
+    assert saved["chart"] == chart and saved["parent"] == contains["id"]
+    assert saved["historical"] and [x["id"] for x in saved["items"]] == [one]
+    assert client.get(path + "/" + one, params=query).json()["abstract"]
+    assert client.post(path + "/actions", json={**query, "action": "classify"}).status_code == 409
+
+
+def test_explorer_mode_failure_is_explicit_and_zero_results_are_not_expanded(client, api_dataset):
+    path = f"/api/projects/{api_dataset['project']['id']}/explore"
+    root = client.get(path).json()
+    args = {"version": root["version"], "scope": root["scope"], "q": "nonexistent"}
+    group = client.post(path, json=args).json()
+    assert group["count"] == 0
+    data = client.get(path, params={"selection_id": group["id"]}).json()
+    assert data["requested_mode"] == "auto" and data["mode"] == "keywords"
+    assert data["fallback_reason"] == "MODEL_NOT_CONFIGURED" and data["items"] == []
+    for mode in ("hybrid", "semantic"):
+        assert client.post(path, json={**args, "mode": mode}).status_code == 503
+    assert client.post(path + "/actions", json={"action": "report", "selection_id": group["id"]}).status_code == 422
+
+
+def test_explorer_report_revisions_keep_exact_evidence_and_reject_conflicts(client, api_dataset):
+    project = api_dataset["project"]
+    confirm(client, project)
+    path = f"/api/projects/{project['id']}/explore"
+    root = client.get(path).json()
+    previous = None
+    versions = []
+    for record in root["items"]:
+        group = client.post(path, json={"version": root["version"], "scope": root["scope"],
+                                      "label": record["number"], "ids": [record["id"]]}).json()
+        request = {"action": "report", "selection_id": group["id"], "expected_version": previous}
+        reply = client.post(path + "/actions", json=request)
+        assert reply.status_code == 202, reply.text
+        run_id = reply.json()["run_id"]
+        execute_run(run_id)
+        task = client.get(f"/api/runs/{run_id}").json()
+        assert task["status"] == "succeeded", task
+        previous = task["result"]["report_version_id"]
+        versions.append((previous, record))
+        assert client.post(path + "/actions", json=request).status_code == 409
+    for version, record in versions:
+        result = client.get(f"/api/reports/{task['result']['report_id']}/versions/{version}?view=display").json()
+        group = client.get(path, params={"selection_id": result["selection_id"]}).json()
+        assert [item["id"] for item in group["items"]] == [record["id"]]
+        assert any(record["number"] in block.get("text", "") for block in result["content"]["blocks"])
 
 
 def test_cancelled_import_can_resume_same_version_without_duplicate_patents(client, db_session):

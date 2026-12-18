@@ -51,6 +51,21 @@ def _post(config, route, payload):
         raise CapabilityError(502, "MODEL_REQUEST_FAILED", "模型服务调用失败，请检查服务配置或稍后重试") from exc
 
 
+def _history_call(item):
+    value = deepcopy(item)
+    if value.get("type") == "function_call":
+        raw = value.get("arguments", "")
+        try:
+            if not isinstance(json.loads(raw), dict):
+                raise ValueError()
+        except (ValueError, TypeError):
+            # Invalid generated calls were rejected by the tool dispatcher. Keep
+            # their original text as data, rather than poisoning every retry with
+            # a historical function.arguments value rejected by the provider.
+            value["arguments"] = json.dumps({"_invalid_json_arguments": raw}, ensure_ascii=False)
+    return value
+
+
 def response_input(messages):
     """Replay response items rather than reconstructing lossy assistant messages."""
     items = []
@@ -59,15 +74,15 @@ def response_input(messages):
             replay = message.get("_response_items")
             if not isinstance(replay, list) or not replay:
                 raise CapabilityError(422, "INVALID_MODEL_HISTORY", "模型续接记录无效")
-            items.extend(deepcopy(replay))
+            items.extend(_history_call(item) for item in replay)
         elif message.get("role") == "tool":
             items.append({"type": "function_call_output", "call_id": message["tool_call_id"],
                           "output": message["content"]})
         elif message.get("role") == "assistant" and message.get("tool_calls"):
             if message.get("content"):
                 items.append({"role": "assistant", "content": message["content"]})
-            items.extend({"type": "function_call", "call_id": call["id"],
-                          "name": call["function"]["name"], "arguments": call["function"]["arguments"]}
+            items.extend(_history_call({"type": "function_call", "call_id": call["id"],
+                          "name": call["function"]["name"], "arguments": call["function"]["arguments"]})
                          for call in message["tool_calls"])
         else:
             items.append({"role": message["role"], "content": message.get("content") or ""})
@@ -160,6 +175,22 @@ class ResponsesGateway:
 
     def chat(self, messages, tools=None):
         return _message(_post(self.config, "responses", self._payload(messages, tools, False)))
+
+    def search_web(self, query):
+        payload = self._payload([{"role": "user", "content": query}], None, False)
+        payload["tools"] = [{"type": "web_search"}]
+        result = _post(self.config, "responses", payload)
+        message = _message(result)
+        sources = {}
+        for item in result["output"]:
+            if item.get("type") == "web_search_call":
+                for source in item.get("action", {}).get("sources", []):
+                    row = {"url": source} if isinstance(source, str) else source
+                    if isinstance(row, dict) and isinstance(row.get("url"), str):
+                        sources[row["url"]] = {key: row[key] for key in ("url", "title", "snippet") if key in row}
+        if not sources:
+            raise CapabilityError(502, "WEB_SEARCH_NO_SOURCES", "联网搜索未返回可核验来源，不能将模型回答当作检索证据")
+        return {"summary": message.get("content") or "", "sources": list(sources.values())}
 
     def stream_chat(self, messages, tools=None, on_delta=None):
         payload = self._payload(messages, tools, True)

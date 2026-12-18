@@ -31,13 +31,15 @@ def test_configuration_uses_actual_shared_loaders_and_never_returns_secrets(clie
     monkeypatch.setattr(settings, "llm_api_key", "PRIVATE-TOKEN")
     monkeypatch.setattr(settings, "llm_base_url", "https://user:password@private.invalid/v1")
     data = client.get("/api/management/configuration").json()
-    assert data["identity"] == {"owner_id": settings.dev_owner_id, "display_name": "本地用户"}
+    assert data["identity"] == {"owner_id": settings.dev_owner_id, "display_name": "测试账号"}
     assert data["agent"]["system_prompt"]["content"] == read_system_prompt()
     assert data["skills"] == list_skills()
     assert data["agent"]["tools"] == agent_runtime.definitions()
     from app.tool_service import catalogue
-    assert len(data["mcp"]["tools"]) == len(catalogue()) == 39
-    assert len(data["agent"]["tools"]) == 26
+    assert len(data["mcp"]["tools"]) == len(catalogue())
+    assert {"start_report_draft", "read_web_source", "generate_report_image"} <= set(catalogue())
+    assert {item["function"]["name"] for item in data["agent"]["tools"]} >= {
+        "prepare_agent_action", "start_report_draft", "submit_report_section", "search_web_sources"}
     assert "prepare_agent_action" not in {item["name"] for item in data["mcp"]["tools"]}
     assert not {"PRIVATE-TOKEN", "private.invalid", "password"}.intersection(json.dumps(data).split())
     assert "PRIVATE-TOKEN" not in json.dumps(data) and "private.invalid" not in json.dumps(data)
@@ -119,6 +121,7 @@ def test_new_runtime_records_model_tool_contract_and_correlated_receipts(client,
         return "当前可以按需加载技能并调用共享工具。"
 
     monkeypatch.setattr(model_provider, "stream_chat", Director(script()))
+    monkeypatch.setattr(model_provider, "chat", lambda *args, **kwargs: {"content": '{"mode":"execute","action":"chat"}'})
     response = client.post(f"/api/projects/{project.id}/conversations", json={"initial_message": {"content": "解释当前能力", "action": "auto"}})
     assert response.status_code == 202, response.text
     identifier = response.json()["run_id"]
@@ -132,4 +135,5 @@ def test_new_runtime_records_model_tool_contract_and_correlated_receipts(client,
     calls = [item["payload"] for item in events if item["event_type"] == "agent.tool.called"]
     returns = [item["payload"] for item in events if item["event_type"] == "agent.tool.completed"]
     assert {item["call_id"] for item in calls} == {item["call_id"] for item in returns}
-    assert returns[-1]["outcome"] == "error" and returns[-1]["error_code"] == "SKILL_RESOURCE_NOT_FOUND"
+    assert any(item["outcome"] == "error" and item["error_code"] == "SKILL_RESOURCE_NOT_FOUND" for item in returns)
+    assert returns[-1]["name"] == "finish_execution" and returns[-1]["outcome"] == "returned"
