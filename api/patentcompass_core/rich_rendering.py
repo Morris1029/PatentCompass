@@ -1,4 +1,5 @@
 """Word export of canonical rich documents, frozen figures and citations."""
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +13,38 @@ from docx.opc.constants import RELATIONSHIP_TYPE
 
 from .contracts import CapabilityError
 from .report_document import node_text, normalize_document, walk_nodes
-from .reports import DEFAULT_REPORT_LAYOUT
+from .reports import DEFAULT_REPORT_LAYOUT, patent_reference
+
+
+def _print_option(snapshot):
+    # ECharts renders a wide desktop canvas that Word scales down to the text width.
+    option = deepcopy(snapshot)
+    if option.get("series") and option["series"][0].get("type") == "sankey":
+        option["title"]["textStyle"] = {"fontSize": 26}
+        option["series"][0].update(top=72, bottom=28, nodeGap=16, nodeWidth=20,
+                                    label={"fontSize": 21, "width": 280, "overflow": "truncate"})
+    if "xAxis" not in option or "yAxis" not in option:
+        return option
+    matrix = "visualMap" in option
+    option["grid"] = {"top": 64, "bottom": 76 if matrix else 30, "left": "3%", "right": "6%", "containLabel": True}
+    option.setdefault("title", {}).setdefault("textStyle", {})["fontSize"] = 26
+    for axis in ("xAxis", "yAxis"):
+        spec = option[axis]
+        label = spec.setdefault("axisLabel", {})
+        label["fontSize"] = 19 if matrix else 22
+        if spec.get("type") == "category":
+            if len(spec["data"]) <= 20:
+                label["interval"] = 0
+            if axis == "yAxis":
+                label.update(width=300 if matrix else 455, overflow="truncate")
+            elif matrix:
+                label.update(width=195, overflow="truncate", rotate=50)
+    if matrix:
+        scale = option["visualMap"]
+        scale.update(calculable=False, text=[f"{scale['max']} 件", "0"], textStyle={"fontSize": 18})
+    for series in option["series"]:
+        series.setdefault("label", {})["fontSize"] = 18 if matrix else 22
+    return option
 
 
 def build_rich_docx(content, version_number, *, render_chart_callable=None, renderer=None,
@@ -23,6 +55,7 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
     lead = next((node for node in root["content"] if node.get("attrs", {}).get("id") == "body-decision-1"), None)
     decision_figures = next((node for node in root["content"] if node.get("attrs", {}).get("id") == "figures-decision"), None)
     layout = {**(default_layout or DEFAULT_REPORT_LAYOUT), **content.get("layout", {})}
+    formal = layout.get("template_version") == "navigation-v2"
     document = Document()
     section = document.sections[0]
     section.page_width, section.page_height = Inches(layout["page_width_inches"]), Inches(layout["page_height_inches"])
@@ -38,6 +71,23 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
     document.styles["Normal"].paragraph_format.space_after = Pt(7)
     document.styles["Title"].font.size = Pt(26)
     document.styles["Title"].paragraph_format.space_before = Pt(40 if study and lead else 100)
+    if formal:
+        for name, face, points in (("Title", "黑体", 26), ("Heading 1", "黑体", 18),
+                                   ("Heading 2", "黑体", 16), ("Heading 3", "黑体", 14),
+                                   ("Normal", family, size), ("Caption", "宋体", 11), ("TOC Heading", "黑体", 18)):
+            style = document.styles[name]
+            style.font.name, style.font.size = face, Pt(points)
+            style.font.color.rgb = RGBColor(0, 0, 0)
+            style.font.italic = False
+            fonts = style._element.get_or_add_rPr().rFonts
+            for attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
+                fonts.attrib.pop(qn("w:" + attr), None)
+            fonts.set(qn("w:eastAsia"), face)
+            if name.startswith("Heading"):
+                style.paragraph_format.keep_with_next = True
+                style.paragraph_format.space_before = Pt(10)
+                style.paragraph_format.space_after = Pt(6)
+        document.styles["Normal"].paragraph_format.space_after = Pt(3)
     footer = section.footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
     footer.add_run("第 ")
@@ -46,12 +96,19 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
     update = OxmlElement("w:updateFields"); update.set(qn("w:val"), "true"); document.settings.element.append(update)
     counters, figures, chapters, heading_index = [0] * 6, 0, 0, 0
     outline, outline_counters = [], [0] * 6
+    def prefix(counts, level, text):
+        if formal and level == 1 and text.startswith("附录"):
+            return ""
+        if formal and level == 1 and counts[0] <= 10:
+            return "第" + "一二三四五六七八九十"[counts[0]-1] + "章　"
+        return ".".join(map(str, counts[:level])) + "　"
+
     for index, node in enumerate(node for node in walk_nodes(root) if node["type"] == "heading"):
         level = node["attrs"].get("level", 1)
         outline_counters[level - 1] += 1
         outline_counters[level:] = [0] * (6 - level)
         if level <= 3:
-            outline.append((level, ".".join(map(str, outline_counters[:level])) + "　" + node_text(node), f"report_heading_{index + 1}"))
+            outline.append((level, prefix(outline_counters, level, node_text(node)) + node_text(node), f"report_heading_{index + 1}"))
 
     def runs(paragraph, children):
         for node in children:
@@ -63,7 +120,7 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
             text = node.get("text", "") if kind == "text" else node["attrs"].get("label", "[来源]")
             marks = {mark["type"]: mark.get("attrs", {}) for mark in node.get("marks", [])}
             run = paragraph.add_run(text)
-            run.bold, run.italic, run.underline = "bold" in marks, "italic" in marks, "underline" in marks
+            run.bold, run.italic, run.underline = True if "bold" in marks else None, "italic" in marks, "underline" in marks
             run.font.strike = "strike" in marks
             run.font.superscript = kind == "citation"
             if "code" in marks:
@@ -105,9 +162,6 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                         runs(target.add_paragraph(), lead["content"])
                         if decision_figures:
                             runs(target.add_paragraph(), decision_figures["content"])
-                        note = target.add_paragraph("引用编号对应文末参考来源。案例来自标题与摘要，完整保护范围需要另行核查。")
-                        note.paragraph_format.space_before = Pt(16)
-                        note.runs[0].font.size = Pt(10)
                     else:
                         target.add_paragraph(f"报告修订 {version_number}").alignment = WD_ALIGN_PARAGRAPH.CENTER
                     target.add_page_break()
@@ -124,7 +178,10 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                             toc.add_run()._r.append(instruction)
                             separator = OxmlElement("w:fldChar"); separator.set(qn("w:fldCharType"), "separate"); toc.add_run()._r.append(separator)
                         link = OxmlElement("w:hyperlink"); link.set(qn("w:anchor"), anchor)
-                        run = toc.add_run(text); toc._p.remove(run._r); link.append(run._r); toc._p.append(link)
+                        run = toc.add_run(text)
+                        if formal:
+                            run.font.size, run.bold = Pt(12), level == 1
+                        toc._p.remove(run._r); link.append(run._r); toc._p.append(link)
                         if index == len(outline) - 1:
                             end = OxmlElement("w:fldChar"); end.set(qn("w:fldCharType"), "end"); toc.add_run()._r.append(end)
                     target.add_page_break()
@@ -136,7 +193,7 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                     if level == 1:
                         paragraph.paragraph_format.page_break_before = chapters > 0
                         chapters += 1
-                    paragraph.add_run(".".join(map(str, counters[:level])) + "　")
+                    paragraph.add_run(prefix(counters, level, node_text(node)))
                     runs(paragraph, children)
                     heading_index += 1
                     bookmark = OxmlElement("w:bookmarkStart"); bookmark.set(qn("w:id"), str(heading_index)); bookmark.set(qn("w:name"), f"report_heading_{heading_index}")
@@ -145,6 +202,9 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                 elif kind in {"paragraph", "codeBlock"}:
                     paragraph = target.add_paragraph()
                     paragraph.paragraph_format.left_indent = Inches(depth * .22)
+                    if formal and not depth:
+                        paragraph.paragraph_format.first_line_indent = Pt(28)
+                        paragraph.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
                     runs(paragraph, children)
                     if study and children and any(m["type"] == "bold" for m in children[0].get("marks", [])):
                         paragraph.paragraph_format.keep_with_next = True
@@ -185,6 +245,14 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                                 if paragraph_node["type"] == "paragraph":
                                     paragraph = cell.paragraphs[0] if index == 0 else cell.add_paragraph()
                                     runs(paragraph, paragraph_node.get("content", []))
+                                    if formal:
+                                        paragraph.paragraph_format.keep_with_next = y == 0
+                                        paragraph.paragraph_format.line_spacing = 1.15
+                                        paragraph.paragraph_format.space_after = Pt(3)
+                                        paragraph.paragraph_format.space_before = Pt(3)
+                                        for run in paragraph.runs:
+                                            run.font.size = Pt(11)
+                                            run.bold = cell_node["type"] == "tableHeader"
                                 else:
                                     render([paragraph_node], cell, depth)
                             if cell_node["type"] == "tableHeader":
@@ -193,6 +261,9 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                                 for dx in range(cols):
                                     occupied.add((y + dy, x + dx))
                             x += cols
+                    if formal:
+                        for row in table.rows:
+                            row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
                     repeat = OxmlElement("w:tblHeader"); table.rows[0]._tr.get_or_add_trPr().append(repeat)
                 elif kind in {"reportChart", "reportDiagram", "reportImage"}:
                     asset = content.get("assets", {}).get(attrs.get("asset_id"))
@@ -205,18 +276,20 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                         data = load_image_callable(asset)
                     else:
                         path = Path(temporary) / f"figure-{figures}.png"
+                        option = _print_option(asset["option"]) if formal and kind == "reportChart" else asset.get("option")
                         if kind == "reportDiagram" and load_image_callable is not None:
                             data = load_image_callable(asset)
                         elif render_chart_callable is not None:
-                            render_chart_callable(asset["option"], path); data = path.read_bytes()
+                            render_chart_callable(option, path); data = path.read_bytes()
                         elif renderer is not None:
-                            data = render_chart(asset["option"], renderer=renderer)
+                            data = render_chart(option, renderer=renderer)
                         else:
                             raise CapabilityError(503, "CHART_RENDERER_UNAVAILABLE", "图形导出需要渲染器")
                     paragraph = target.add_paragraph()
                     paragraph.alignment = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT}[attrs.get("alignment", "center")]
                     usable = layout["page_width_inches"] - layout["margins_inches"]["left"] - layout["margins_inches"]["right"]
                     width = min(usable, layout["chart_width_inches"]) * attrs.get("width_percent", 100) / 100
+                    paragraph.paragraph_format.line_spacing = 1.0
                     paragraph.add_run().add_picture(BytesIO(data), width=Inches(width))
                     paragraph.paragraph_format.keep_with_next = True
                     caption = target.add_paragraph(f"图 {figures}　{attrs.get('caption', '')}", "Caption")
@@ -251,8 +324,15 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                     paragraph.add_run("；获取于 " + metadata["retrieved_at"][:10])
             else:
                 evidence = item["evidence"]["content"]
-                paragraph.add_run(str(evidence.get("application_number", item["source_id"])) + " " + evidence.get("title", "专利原文证据"))
-                if evidence.get("source_sheet") and evidence.get("source_row"):
-                    paragraph.add_run(f"（{evidence['source_sheet']} 第 {evidence['source_row']} 行）")
+                if evidence.get("title"):
+                    paragraph.add_run(patent_reference(evidence))
+                else:
+                    paragraph.add_run(str(evidence.get("application_number", item["source_id"])) + "　题名未载明")
+                    if evidence.get("source_sheet") and evidence.get("source_row"):
+                        paragraph.add_run(f"（{evidence['source_sheet']} 第 {evidence['source_row']} 行）")
+                paragraph.paragraph_format.left_indent = Pt(24)
+                paragraph.paragraph_format.first_line_indent = Pt(-24)
+                for run in paragraph.runs:
+                    run.font.size = Pt(12)
     output = BytesIO(); document.save(output)
     return output.getvalue()

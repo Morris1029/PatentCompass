@@ -1,4 +1,5 @@
 "use client";
+import { patentCitation } from "@/lib/patent-citation";
 import { useEffect, useId, useRef, useState } from "react";
 import { api, describe, Json, post, refresh, statusLabel, terminal, useApi } from "@/lib/api";
 import { useStore } from "@/lib/store";
@@ -141,8 +142,8 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
   const samples = chat && preview && <div className="study-preview">
     <strong>{isComplete ? `本轮样本抽查 · 展示 ${preview.records.length} 件，统计范围 ${preview.total} 件` : `已核对 ${preview.total} 件申请`}</strong>
     {preview.literal && Object.keys(preview.literal).length > 0 && <span>{Object.entries(preview.literal).map(([term, count]) => `${term} · ${count} 件`).join("　")}</span>}
-    {preview.records.map((row: Json) => <details key={row.id} data-verified-fact={row.application_number}>
-      <summary>{row.application_number}　{row.title}</summary>
+    {preview.records.map((row: Json, index: number) => <details key={row.id} data-verified-fact={row.application_number}>
+      <summary>{patentCitation(row, index+1)}</summary>
       <small>{[row.application_date, row.applicants?.join("、")].filter(Boolean).join(" · ")}</small>
       <p>{row.abstract || "未提供摘要"}</p><small>{row.source_sheet} · 第 {row.source_row} 行</small>
     </details>)}
@@ -157,7 +158,7 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
     const searchDetails: string[] = Array.isArray(activity.details) && activity.details.length ? activity.details : queries.length ? [`检索词：${queries.join(" / ")}`] : [];
     const progress = activity.kind === "analyze" ? { ...activity, ...latestProgress } : activity;
     const stage = progress.phase || ({ extract: "提取技术要素", taxonomy: "归并技术主题", statistics: "计算样本统计", persist: "保存分析结果" } as Record<string, string>)[progress.stage];
-    return <div className={`turn-action ${activity.status}`} key={activity.id}><span className="turn-action-mark" aria-hidden="true">{activity.status === "succeeded" ? "✓" : activity.status === "failed" ? "!" : "·"}</span><div className="turn-action-copy"><span>{text}</span>{activity.kind.startsWith("search_") && <p className="turn-action-detail">{activity.kind === "search_patents" ? "本地专利样本" : "项目资料"}{searchDetails.length > 0 && ` · ${searchDetails.join(" · ")}`}</p>}{activity.kind === "analyze" && (stage || progress.processed_count !== undefined || progress.completed_dimensions !== undefined) && <div className="turn-action-detail">{stage && <span>{stage} · </span>}{progress.completed_dimensions !== undefined ? `技术维度 ${progress.completed_dimensions} / ${progress.total_dimensions || "—"}` : progress.processed_count !== undefined ? `已处理 ${progress.processed_count} / ${progress.total_count || "—"} 条` : null}{progress.total_count > 0 && progress.processed_count !== undefined && <progress aria-label="样本分析进度" value={progress.processed_count} max={progress.total_count} />}</div>}</div>{activity.status === "succeeded" && <>
+    return <div className={`turn-action ${activity.status}`} key={activity.id}><span className="turn-action-mark" aria-hidden="true">{activity.status === "succeeded" ? "✓" : activity.status === "failed" ? "!" : "·"}</span><div className="turn-action-copy"><span>{text}</span>{activity.kind.startsWith("search_") && <p className="turn-action-detail">{activity.kind === "search_patents" ? "本地专利样本" : "项目资料"}{searchDetails.length > 0 && ` · ${searchDetails.join(" · ")}`}</p>}{activity.kind === "analyze" && activity.status === "running" && (stage || progress.processed_count !== undefined || progress.completed_dimensions !== undefined) && <div className="turn-action-detail">{stage && <span>{stage} · </span>}{progress.stage === "taxonomy" && progress.completed_dimensions !== undefined ? `技术维度 ${progress.completed_dimensions} / ${progress.total_dimensions || "—"}` : progress.processed_count !== undefined ? `已处理 ${progress.processed_count} / ${progress.total_count || "—"} 条` : null}{progress.total_count > 0 && progress.processed_count !== undefined && <progress aria-label="样本分析进度" value={progress.processed_count} max={progress.total_count} />}</div>}</div>{activity.status === "succeeded" && <>
       {!activity.report_version_id && activity.analysis_id && navigate && <AnalysisLink item={activity} researchId={researchId || project?.research_id} navigate={navigate} />}
       {activity.file_id && <a className="text-button" href={`/api/files/${activity.file_id}`}>下载 Word ↓</a>}
     </>}</div>;

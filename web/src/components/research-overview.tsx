@@ -15,9 +15,9 @@ export default function ResearchOverview({ project, analysis, navigate, actions,
     { title: "导航报告", done: !!project.current_report_version_id, status: project.current_report_version_id ? "已生成" : "待生成" },
   ];
   const shortcuts: { tab: string; icon: WorkspaceIconName; title: string; description: string }[] = [
-    { tab: "analysis", icon: "analysis", title: "态势分析", description: "查看技术发展、竞争主体与地域布局" },
-    { tab: "layout", icon: "layout", title: "布局与路线图", description: "梳理候选方向、推进条件与阶段行动" },
-    { tab: "data", icon: "data", title: "数据与证据", description: "管理专题数据，回查专利与原文依据" },
+    { tab: "analysis", icon: "analysis", title: "态势分析", description: "对照方法、场景、年度和申请人" },
+    { tab: "layout", icon: "layout", title: "布局计划", description: "梳理候选方向、推进条件与阶段行动" },
+    { tab: "data", icon: "data", title: "数据与范围", description: "管理专题数据，回查专利与原文依据" },
   ];
   return <div className="research-overview">
     <div className="overview-body">
@@ -28,9 +28,9 @@ export default function ResearchOverview({ project, analysis, navigate, actions,
         ["行级摘要", analysis?.summary?.abstract_count ?? data?.abstract_count, "analysis"],
         ["统计单位", "件申请", "data"],
       ].map(([label, value, icon]) => <div className="overview-metric" key={label}><span className="overview-metric-icon"><WorkspaceIcon name={icon as WorkspaceIconName} size={26} /></span><div><span>{label}</span><strong>{value ?? "—"}</strong></div></div>)}</div>
-      <section className="overview-progress overview-surface"><h2><WorkspaceIcon name="layout" />研究进展</h2><ol>{steps.map((step, index) => <li key={step.title} className={step.done ? "is-complete" : ""}><span className="progress-node">{step.done ? <WorkspaceIcon name="check" size={15} /> : index + 1}</span><strong>{step.title}</strong><span>{step.status}</span></li>)}</ol><p className="overview-progress-note">按当前研究的已有数据与成果展示；你可以随时回到对话继续梳理。</p></section>
+      <section className="overview-progress overview-surface"><h2><WorkspaceIcon name="layout" />研究进展</h2><ol>{steps.map((step, index) => <li key={step.title} className={step.done ? "is-complete" : ""}><span className="progress-node">{step.done ? <WorkspaceIcon name="check" size={15} /> : index + 1}</span><strong>{step.title}</strong><span>{step.status}</span></li>)}</ol></section>
       {children}
     </div>
-    <section className="overview-shortcuts" aria-label="分析工作入口"><div className="overview-shortcuts-heading"><h2><WorkspaceIcon name="data" />分析工作入口</h2><p>按研究需要，继续查看与梳理成果</p></div><div className="overview-shortcut-grid">{shortcuts.map(item => <button key={item.tab} className="overview-shortcut" onClick={() => navigate({ tab: item.tab, analysis: null })}><span className="overview-shortcut-icon"><WorkspaceIcon name={item.icon} size={30} /></span><span><strong>{item.title}</strong><small>{item.description}</small></span><span className="shortcut-arrow" aria-hidden="true">›</span></button>)}</div></section>
+    <section className="overview-shortcuts" aria-label="分析工作入口"><div className="overview-shortcuts-heading"><h2><WorkspaceIcon name="data" />分析工作入口</h2></div><div className="overview-shortcut-grid">{shortcuts.map(item => <button key={item.tab} className="overview-shortcut" onClick={() => navigate({ tab: item.tab, analysis: null })}><span className="overview-shortcut-icon"><WorkspaceIcon name={item.icon} size={30} /></span><span><strong>{item.title}</strong><small>{item.description}</small></span><span className="shortcut-arrow" aria-hidden="true">›</span></button>)}</div></section>
   </div>;
 }

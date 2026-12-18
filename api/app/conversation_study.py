@@ -49,7 +49,16 @@ def task_context(ctx):
 
 def project_task(ctx, state, action, **details):
     request = {**task_context(ctx), "action": action, **details}
-    value = tool(ctx, state, "start_agent_task", key=action, request=request)
+    key = action
+    if action == "export" and state.get("children"):
+        # Reusing the failed export's receipt would replay its error on every retry.
+        with session_scope() as session:
+            ctx.guard(session)
+            last = session.get(ResearchRun, state["children"][-1])
+            if (last and last.project_id == ctx.project_id and last.kind == "export" and last.status == "failed"
+                    and last.payload.get("report_version_id") == details.get("report_version_id")):
+                key = f"export-after-{last.id}"
+    value = tool(ctx, state, "start_agent_task", key=key, request=request)
     with session_scope() as session:
         ctx.guard(session)
         child = session.get(ResearchRun, value["run_id"])

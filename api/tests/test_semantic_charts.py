@@ -120,7 +120,7 @@ def test_full_classification_counts_every_application_and_reuses_cache(db_sessio
     assert {row["applicant"]: row["count"] for row in matrix} == {"Alpha": 1, "Beta": 2}
     assert sum(row["count"] for row in analysis.views["landscape"]["data"]["annual_theme"]) == 2
     assert db_session.scalar(select(func.count()).select_from(SemanticMembership).where(SemanticMembership.analysis_id == analysis.id)) == 2
-    assert db_session.scalar(select(func.count()).select_from(ChartVersion)) == 9
+    assert db_session.scalar(select(func.count()).select_from(ChartVersion)) == 11
     direction = analysis.views["opportunities"]["data"]["items"][0]
     assert direction["support_count"] == 2
     assert direction["counterexample_search"]["examined_count"] == 2

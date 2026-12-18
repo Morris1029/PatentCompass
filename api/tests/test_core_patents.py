@@ -164,6 +164,21 @@ def test_classification_reuses_evidence_rules_and_reports_local_direction_bounda
     json.dumps(result)
 
 
+def test_extraction_retries_only_malformed_rows_and_checks_their_quotes():
+    batches = []
+    def generate(messages):
+        rows = json.loads(messages[-1]["content"])["records"]
+        batches.append([r["id"] for r in rows])
+        tag = {"label": "相机", "field": "abstract", "quote": "camera", "confidence": .95}
+        return {"content": json.dumps({"records": [
+            {"id": r["id"], "elements": [tag], "methods": [tag],
+             "scenarios": ["相机"] if r["id"] == "p1" and len(batches) == 1 else [tag]} for r in rows]})}
+
+    result = extract_records([patent(), patent("b")], generate)
+    assert batches == [["p0", "p1"], ["p1"]]
+    assert not validate_extraction(patent("b"), result["b"])["review_reasons"]
+
+
 def test_unverified_or_low_confidence_quotes_do_not_enter_theme_counts():
     row = {"elements": [{"label": "Invented", "quote": "not in original", "confidence": .9}],
            "methods": [{"label": "Uncertain", "quote": "autonomous landing", "confidence": .5}], "scenarios": []}
@@ -306,3 +321,22 @@ def test_generic_method_does_not_count_as_a_verified_mechanism():
         {"label": "控制", "quote": "autonomous landing", "confidence": .98}]})
     assert not result["methods"]
     assert "methods:insufficient_evidence" in result["review_reasons"]
+
+
+def test_large_audit_keeps_source_quotes_and_bounds_every_batch():
+    from patentcompass_core.semantics import audit_groups
+
+    names = [str(i) for i in range(65)]
+    original = {"themes": [{"label": "检测", "members": names}]}
+    quotes = {name: ["原文 " + name] for name in names}
+    checked = []
+    def generate(messages):
+        request = json.loads(messages[-1]["content"])
+        batch = request["groups"]["检测"]
+        assert 1 <= len(batch) <= 50
+        for item in batch:
+            assert item["quotes"] == quotes[item["member"]]
+            checked.append(item["member"])
+        return {"content": '{"changes":[]}'}
+    result = audit_groups("methods", {"methods": names}, original, generate, quotes)
+    assert result == original and sorted(checked) == sorted(names)

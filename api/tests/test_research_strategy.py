@@ -47,6 +47,16 @@ def test_original_agent_saves_strategy_without_reclassifying_or_changing_statist
     revised = db_session.get(AnalysisResult, state["result"]["analysis_id"])
     assert revised.id != base.id and revised.revision_of_id == base.id
     assert revised.summary == old_summary and base.views == old_views
+    from app.exploration import analysis_choices
+    db_session.refresh(source)
+    choices = analysis_choices(db_session, source, None)["choices"]
+    assert [(c["stage"], c["result_version"]) for c in choices] == [("strategy", 2), ("statistics", 1)]
+    original_run = db_session.get(ResearchRun, base.run_id)
+    strategy_run = db_session.get(ResearchRun, revised.run_id)
+    original_run.payload = {**original_run.payload, "parent_run_id": strategy_run.payload["parent_run_id"]}
+    db_session.flush()
+    choices = analysis_choices(db_session, source, None)["choices"]
+    assert [c["result_version"] for c in choices] == [1, None]
     db_session.expire(revised)
     assert revised.views["opportunities"]["status"] == revised.views["roadmap"]["status"] == "ready"
     item = revised.views["roadmap"]["data"]["items"][0]
@@ -219,10 +229,11 @@ def test_grounded_comparison_is_separate_and_cited_in_layout(db_session, source,
         "evidence": [{"kind": "patent", "id": p.id, "application_id": p.id,
                       "content": {"application_number": p.application_number, "abstract": p.abstract}} for p in (a, b)]})
     assert nodes[0]["content"][-1]["attrs"]["source_id"] == a.id
-    assert nodes[2]["content"][-1]["attrs"]["source_id"] == b.id
-    assert nodes[2]["content"][0]["text"].count("摘要摘录") == 1
-    assert b.abstract in nodes[2]["content"][0]["text"]
-    assert "核对原文和申请主体" in nodes[3]["content"][0]["text"]
+    assert [ref["attrs"]["source_id"] for ref in nodes[2]["content"][1:]] == [a.id, b.id]
+    assert nodes[3]["content"][-1]["attrs"]["source_id"] == b.id
+    assert nodes[3]["content"][0]["text"].count("摘要摘录") == 1
+    assert b.abstract in nodes[3]["content"][0]["text"]
+    assert "核对原文和申请主体" in str(nodes[4:6])
     assert "核对原文和完整权利要求" in nodes[-2]["content"][0]["text"]
     assert "缺少定位误差" in nodes[-1]["content"][0]["text"]
     with pytest.raises(AppError) as error:

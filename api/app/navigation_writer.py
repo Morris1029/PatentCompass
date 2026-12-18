@@ -56,6 +56,9 @@ def outline(ctx, source):
     records = source["records"]
     keys = {f"S{i}": number for i, number in enumerate(records, 1)}
     packet = {**source, "records": {k: records[n] for k, n in keys.items()}}
+    routes = source.get("route_cases", [])
+    if routes:
+        packet["route_cases"] = [[k for k, n in keys.items() if n in group] for group in routes]
     packet["user_brief"] = relabel(source["user_brief"], keys)
     packet["prior_questions"] = [relabel(q, keys) for q in source["prior_questions"]]
 
@@ -78,19 +81,28 @@ def outline(ctx, source):
                 return sum(any(re.search(r"\b" + re.escape(t) + r"\b", title) for t in terms) for terms in groups)
             if groups and direct(selected[1]) > direct(selected[0]):
                 selected[0], selected[1] = selected[1], selected[0]
+        if len(routes) == 2 and all(routes):
+            # A representative from each independently supported direction, even if the model picked two from one.
+            order = list(dict.fromkeys([*selected, *records]))
+            pair = next(([a, b] for a in order if a in routes[0]
+                         for b in order if b in routes[1] and b != a), None)
+            if pair:
+                other = [n for n in order if n not in routes[0] and n not in routes[1]]
+                selected = list(dict.fromkeys(pair + other + order))[:3]
         plan = [{"id": item["id"], "title": text(item["title"], 55),
                  "purpose": text(item["purpose"], 280)} for item in sections]
         for item in plan:
             if item["id"] == "comparison":
                 item["title"] = COMPARISONS[topic][0]
-        return {"title": text(value["title"], 80), "cases": selected, "topic": topic, "sections": plan}
+        title = re.sub(r"([\u4e00-\u9fff]{2,8})\1+", r"\1", text(value["title"], 80))
+        return {"title": title, "cases": selected, "topic": topic, "sections": plan}
 
     return checked_json(ctx, "outline",
         '设计完整专利导航报告的研究问题，不预写结论。返回 {"title":"具体技术与决策对象","cases":["S1","S2","S3"],'
         '"sections":[{"id":"decision","title":"章节名","purpose":"该节要回答的问题"}]}。'
         'cases 按相关性选三个不同案例的键，少于三个时全部选入。第一项选直接说明用户核心用途、最值得先验证的一项。'
         '第二项是待比较的另一种机制。第三项是表面相似但应排除的反例。用户质疑某例是否相关时，优先把它放在反例。'
-        '比较两家公司或两条路线时，前两项尽量各取一方，案例之间有可对比的条件。年度回顾选择不同年份的个案。'
+        '提供 route_cases 时按验证顺序各选一件支持专利，反例从两组之外选择。比较两家公司时各取一方。年度回顾选择不同年份的个案。'
         'sections 六项各一次。第一项 decision 首页决策。中间四项按需要排序，包括 trend 样本变化与解释，'
         'landscape 主体差异与技术布局，comparison 两个具体方向的对照，challenge 容易误判的反例。'
         '最后 action 优先级、补证和停止条件。自拟中文短标题，体现委托情境，禁用编号、企业简称和断言。'
@@ -136,6 +148,8 @@ def verify_text(value, facts, records):
             re.search(r"(?:样本|本统计|当前统计|统计范围)仅(?:含|包括|包含|有|收录|覆盖|限于|针对).{0,20}" + re.escape(term), value, re.I)
             for term in facts.get("literal", {})):
         raise ValueError("全样本统计未加原词限制。原词子集只用于另表与案例筛选。")
+    if re.search(r"(?:用户|委托方|客户)(?:已|明确|要求|希望|下一步|决定|更|已明确){0,4}(?:优先|选定|倾向|偏好|首选)", value):
+        raise ValueError("不得把报告的验证次序写成委托方的既定偏好。基于技术证据提出有条件的建议。")
     for clause in re.split(r"[。，；！？\n]", value):
         unsupported = re.search(r"审校(?:意见|指出)|按(?:照)?审稿|上一(?:次|轮)校验|重写本节|主流技术路径|专利包围圈|"
                                 r"技术护城河|布局核心在于|规避空间|专利规避难度|已形成.{0,6}技术壁垒|"
@@ -501,6 +515,8 @@ def write_section(ctx, source, outline, section, previous):
         data["annual_context"] = {"applications": facts["yearly"], "names": facts.get("yearly_names", {})}
         for key, n in keys.items():
             data["records"][key]["application_date"] = records[n].get("application_date")
+    if kind in {"decision", "comparison", "challenge", "landscape"} and source.get("saved_directions"):
+        data["priorities"] = [d.get("title") for d in source["saved_directions"]]
     if kind == "action":
         # Action paragraphs have no individual patent references. Case citations follow separately.
         data["recommendation"] = previous.get("decision")
@@ -524,7 +540,10 @@ def write_section(ctx, source, outline, section, previous):
                     # The cover, chat receipt and targeted edit all use the same linked paragraph.
                     conclusion = conclusion.rstrip("。") + "。" + sentences.pop(1)
                 paragraphs.append({"text": "".join(sentences), "evidence": [quotes[key]]})
-            paragraphs.append({"text": conclusion, "evidence": [quotes["S1"]] if kind == "decision" else []})
+            cited = [quotes["S1"]] if kind == "decision" else []
+            if kind in {"decision", "comparison"} and len(source.get("route_cases", [])) == 2:
+                cited = list(quotes.values())
+            paragraphs.append({"text": conclusion, "evidence": cited})
         else:
             paragraphs = [{"text": text(item, 300)} for item in value["steps"]]
         for i, para in enumerate(paragraphs, 1):
@@ -553,6 +572,11 @@ def write_section(ctx, source, outline, section, previous):
         format_instruction = ('返回 {"steps":["一段具体行动","另一段行动","决策条件"]}。每段约 100 字。'
                               '只有行动计划，不添加历史判断。没有具体案例时写清为什么应补证及如何核实。')
     focus = FOCUS[kind]
+    if data.get("priorities"):
+        if kind == "decision":
+            focus += "priorities 是研究建议，用户尚未选定优先项。说明先验证第一项的技术依据、条件与可能改判的证据。"
+        else:
+            focus += "priorities 是全篇验证次序。本节只说明个案的用途、差异及适用边界。不得由局部选例另定研究路线优先级。"
     if kind == "comparison":
         focus += COMPARISONS[topic][1]
     if kind == "decision":
@@ -568,7 +592,8 @@ def write_section(ctx, source, outline, section, previous):
         '只讨论原文直接描述的用途。不能仅据摘要断言另一方案无法解决问题。不得把研究目标当成专利已解决的问题。相邻案例必须写明缺口。效果只能表述为申请人希望达到的目的，不能说已经证实。'
         '不能断言性能、成本、技术优劣或专利保护。不能由缺少记载推出某功能不存在。准确保留触发条件的方向和等号。'
         '原文表示减少或降低的，不得写成消除或彻底避免。核对信号实际发送对象与动作，按语境翻译技术术语。'
-        '用朴实的中文，建议必须说明理由。前面的问题只是背景，不把用户的猜想当成结论。'
+        '直接写判断、依据与行动，不重复研究范围、样本限制或免责声明。区分实测结果和技术主张，具体缺口与验证办法合写。'
+        '不要写“样本内支持”“待验证”等状态标记，不把用户的猜想当成结论。'
         + focus + FRAMES[topic], data, checked)
 
 
@@ -588,6 +613,9 @@ def review(ctx, source, outline, sections):
         if not isinstance(value["issues"], list) or not isinstance(value.get("changes", []), list):
             raise ValueError("issues 与 changes 必须是数组")
         if value["issues"]:
+            if all(isinstance(issue, dict) and issue.get("phrase") and issue.get("replacement")
+                   for issue in value["issues"]):
+                raise ValueError("可定位且有替换建议的意见请核实后放入 changes，不得臆测委托方已选定路线。确实无法修复的事项仅在 issues 中写明原因。")
             if ctx is not None:
                 ctx.emit("report.validation", {"stage": "review", "reason": str(value["issues"][:3])[:350]})
             raise AppError(422, "REPORT_REVIEW_REQUIRED", "存在无法由原文解决的问题，已保留草稿",
@@ -629,6 +657,7 @@ def review(ctx, source, outline, sections):
     return checked_json(ctx, "review",
         '你是独立的终审编辑。读整份 manuscript 和各段来源，逐处核对原文、研究任务、取舍与反例。'
         '准确就返回 {"issues":[],"changes":[]}。不为各章凑意见，不写过程或褒贬。'
+        'issues 只接受确实缺证且无法通过说明局限修复的原因字符串。可修正的事项必须放入 changes。'
         '只修会误导判断的错误。每项格式 {"at":1,"reason":"具体错误及依据，限50字",'
         '"phrase":"该段中实际存在的一处原句","replacement":"仅替换该原句的新句子"}。at 为 manuscript 的数字段号。'
         'phrase 必须逐字摘抄原文的连续片段，至少四字，能唯一定位。不要返回整段，禁止把其他段落复制过来。'
@@ -694,8 +723,7 @@ def method_nodes(facts, basis):
     nodes = [paragraph(f"{method}。{bounds}。{('附加筛选为 ' + selected + '。') if selected else ''}"
                        f"纳入 {facts['total']} 件申请。每个申请号计一件，同一申请的多个公开标识不重复计数。"
                        "同一申请内的相同署名只计一次，多人共同申请给各署名分别全计，未合并关联公司。"),
-             paragraph("样本用于比较已导入的记录。标题和摘要用于筛选及技术初判。申请人来源字段不代表保护地或需求地。"
-                       "完整权利要求、同族及法律状态需要另行核查，不能据此判断市场份额、实施自由或区域投资回报。")]
+             paragraph("技术比较以题名和摘要为依据，保护范围与法律状态需另查权利要求和登记信息。")]
     origin = basis.get("selection_origin") or {}
     if origin:
         filters = origin["filters"]
@@ -708,10 +736,7 @@ def method_nodes(facts, basis):
         nodes.append(paragraph(f"有同族编号的 {coverage['numbered']} 件申请对应 {coverage['families']} 个不同编号。"
                                "同族可能覆盖多地，统计图仍按申请计数，无编号记录不参与同族去重。"))
     if coverage.get("countries"):
-        ranked = sorted(coverage["countries"].items(), key=lambda item: (-item[1], item[0]))
-        nodes.append(paragraph(f"申请人来源可核查 {coverage['located']} 件，缺失 {facts['total'] - coverage['located']} 件。"
-                               "按每件申请涉及的来源地分别计数，前列为" +
-                               "、".join(f"{name}（{count} 件）" for name, count in ranked[:5]) + "。"))
+        nodes.append(paragraph(f"申请人来源可核查 {coverage['located']} 件，缺失 {facts['total'] - coverage['located']} 件。"))
     offices = basis.get("office_years", {})
     if len(offices) > 1:
         nodes.append(table(["公开局", "最早申请年", "最晚申请年", "申请数（件）"],
@@ -724,7 +749,7 @@ def method_nodes(facts, basis):
     themes = [[label, t["label"], t["count"]] for d, label in
               (("elements", "基础要素"), ("methods", "技术方法"), ("scenarios", "应用场景"))
               for t in sorted(taxonomy.get(d, []), key=lambda t: -t.get("count", 0))[:3] if t.get("count")]
-    if themes:
+    if themes and not any(c["kind"] == "theme_profile" for c in basis.get("charts", [])):
         nodes.append(paragraph("每个维度按申请件数列出前三个主题。单件可归入多个主题，待复核申请仅计入已有依据的维度，不能跨行累加。"))
         nodes.append(table(["分类维度", "主题", "涉及申请（件）"], themes))
     if facts.get("first_date"):
@@ -862,12 +887,11 @@ def figure_note(kind, facts):
                 "同一申请可归在不同署名下，数量不代表市场份额。")
 
 
-def layout_nodes(basis):
+def layout_nodes(basis, quotes=None):
+    def sentences(items):
+        return "。".join(value.rstrip("。；、 ") for value in items) + "。"
+
     nodes = []
-    coverage = basis.get("summary", {}).get("semantic")
-    if coverage:
-        nodes.append(paragraph(f"语义分类覆盖 {coverage['total_count']} 件申请，其中 {coverage['classified_count']} 件已归类，"
-                               f"{coverage['review_count']} 件待复核。", identifier="layout-coverage"))
     evidence = {row["application_id"]: row for row in basis["evidence"] if row["kind"] == "patent"}
     plans = (basis.get("views", {}).get("roadmap", {}).get("data") or {}).get("items", [])
     for i, plan in enumerate(plans):
@@ -878,14 +902,26 @@ def layout_nodes(basis):
         support = [evidence[k]["id"] for k in ids[:2] if k in evidence]
         if not support:
             continue
-        nodes.append(paragraph(f"候选方向 · {plan['title']}（样本内支持 {len(ids)} 件，待验证）",
+        nodes.append(paragraph(f"方向 {i + 1}　{plan['title']}",
                                identifier=key, sources=support, bold=True))
         detail = [plan.get(k) for k in ("description", "goal_fit")]
-        if plan.get("technical_difference"):
-            detail.append("结构对照与待验证的机理假设 · " + plan["technical_difference"])
         if any(detail):
             nodes.append(paragraph(" ".join(filter(None, detail)), identifier=key + "-fit"))
         comparisons = plan.get("counterexample_search", {}).get("results", [])
+        if quotes is not None:
+            for item in [*plan.get("evidence", []), *comparisons]:
+                ref = evidence.get(item["application_id"])
+                if not ref or not item.get("quote"):
+                    continue
+                row = ref["content"]
+                for field in ("abstract", "title"):
+                    if item["quote"] in (row.get(field) or ""):
+                        quotes.setdefault(row["application_number"], {"field": field, "quote": item["quote"]})
+                        break
+        if plan.get("technical_difference"):
+            refs = list(dict.fromkeys([*support, *(evidence[r["application_id"]]["id"] for r in comparisons
+                                                 if r["application_id"] in evidence)]))
+            nodes.append(paragraph(plan["technical_difference"], identifier=key + "-mechanism", sources=refs))
         for j, application_id in enumerate(list(dict.fromkeys(r["application_id"] for r in comparisons))[:2]):
             ref = evidence.get(application_id)
             if ref:
@@ -896,14 +932,15 @@ def layout_nodes(basis):
                 nodes.append(paragraph(f"技术对照 · {ref['content']['application_number']} {rows[0]['title']}（单列核查）{detail}",
                                        identifier=f"{key}-compare-{j}", sources=[ref["id"]]))
         for j, phase in enumerate(plan.get("phases", [])):
-            tasks = "、".join(action["title"] for action in phase.get("actions", []))
+            tasks = sentences([action["title"] for action in phase.get("actions", [])]) if phase.get("actions") else ""
             parts = [phase["title"], tasks, phase.get("deliverable"), phase.get("acceptance") or "、".join(phase.get("conditions", []))]
-            nodes.append(paragraph(" · ".join(filter(None, parts)), identifier=f"{key}-phase-{j}"))
+            nodes.append(paragraph(parts[0], identifier=f"{key}-phase-{j}", bold=True))
+            nodes.append(table(["验证任务", "交付物", "验收与停止条件"], [[value or "待补充" for value in parts[1:]]]))
         if plan.get("conditions"):
-            nodes.append(paragraph("推进条件 · " + "、".join(plan["conditions"]), identifier=key + "-conditions"))
+            nodes.append(paragraph("推进条件 · " + sentences(plan["conditions"]), identifier=key + "-conditions"))
         risks = [risk["title"] for risk in plan.get("risks", [])] + plan.get("evidence_gaps", [])
         if risks:
-            nodes.append(paragraph("风险与待补证事项 · " + "、".join(risks), identifier=key + "-risks"))
+            nodes.append(paragraph("风险与补证　" + sentences(risks), identifier=key + "-risks"))
     return nodes
 
 
@@ -976,7 +1013,7 @@ def compose(facts, outline, basis, sections, records=None):
                 extra.append(paragraph(comparison, identifier="figures-common-years"))
             body[1:1] = extra
         if kind == "action":
-            body.extend(layout_nodes(basis))
+            body.extend(layout_nodes(basis, quotes))
         assembled[kind] = body
     index = []
     # Keep the actual rows behind joint filings, overlaps and named counterexamples

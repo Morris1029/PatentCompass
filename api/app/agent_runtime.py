@@ -433,7 +433,9 @@ def _invoke(ctx, state, name, arguments, call_id):
             if name == "start_semantic_analysis":
                 from patentcompass_agent import prompt_version
                 from patentcompass_core.semantics import PROMPT_VERSION
-                child.payload = {**child.payload, "semantic_execution": "parallel",
+                request_text = session.get(Message, ctx.payload["message_id"]).content
+                fresh = any(key in request_text for key in ("不使用缓存", "不复用缓存", "禁用缓存", "跳过缓存"))
+                child.payload = {**child.payload, "semantic_execution": "parallel", "fresh_classification": fresh,
                     "extraction_prompt_version": prompt_version("semantic-extraction", PROMPT_VERSION)}
                 if child.status == "waiting_input":
                     child.status, child.dispatch_pending, child.input_request = "queued", True, None
@@ -550,10 +552,13 @@ def _answer(ctx, state, response):
                 selected = [p for p in selected if p["application_number"].casefold() in content.casefold()]
             if "findings" in state:
                 retrieved = [row for row in retrieved if row["application_number"].casefold() in content.casefold()]
+            from app.patent_bibliography import add_publications
+            sources = [dict(item) for item in citations(selected, retrieved)]
+            add_publications(session, [item for item in sources if item.get("application_number")])
             message = Message(conversation_id=ctx.conversation_id, run_id=ctx.run_id, role="assistant", content=content,
                 reference={"report_version_id": ctx.payload.get("reference_version_id"), "analysis_id": ctx.payload.get("analysis_id"),
                     "scope_version_id": ctx.scope_version_id, "dataset_version_ids": ctx.dataset_version_ids,
-                    "citations": citations(selected, retrieved)},
+                    "citations": sources},
                 cards=[{"type": "artifact", **state["artifacts"]}] if state["artifacts"] else [])
             session.add(message)
             session.flush()

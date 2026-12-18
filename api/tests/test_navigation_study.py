@@ -93,8 +93,11 @@ def test_navigation_report_real_services_and_pinned_sources(client, db_session, 
     assert [ref["evidence"]["content"]["application_number"] for ref in report.content["source_references"]] == [
         "EXAMPLE-0", "EXAMPLE-1"]
     assert report.content["source"]["study"]["intersection"] == 2
-    assert len(report.content["assets"]) == 2
-    assert sum(row["type"] == "heading" for row in report.content["blocks"]) == 8
+    assert {c["kind"] for c in report.content["assets"].values()} == {"yearly", "applicants", "country", "ipc"}
+    assert [node["content"][0]["text"] for node in report.content["document"]["content"]
+            if node["type"] == "heading" and node["attrs"]["level"] == 1] == [
+        "研究概况", "现状与发展趋势", "技术分支与专利导航分析", "竞争主体与地域布局", "路径导航与实施建议", "附录　专利原文核查索引"]
+    assert report.content["layout"]["body_font_pt"] == 14
     assert db_session.scalar(select(RunStep).where(RunStep.run_id == report.run_id, RunStep.key == "writer_review_0"))
 
     def follow(text):
@@ -112,8 +115,9 @@ def test_navigation_report_real_services_and_pinned_sources(client, db_session, 
     new = db_session.get(ReportVersion, revised["report_version_id"])
     diff = [a["id"] for a, b in zip(report.content["blocks"], new.content["blocks"], strict=True) if a != b]
     assert diff == ["body-decision-1"]
-    assert new.content["blocks"][1]["text"] == "先验证移动平台的相机定位，再决定是否转向复杂地形。[1]"
-    assert new.content["blocks"][1]["rich_text"]["content"][-1]["type"] == "citation"
+    lead = next(b for b in new.content["blocks"] if b["id"] == "body-decision-1")
+    assert lead["text"] == "先验证移动平台的相机定位，再决定是否转向复杂地形。[1]"
+    assert lead["rich_text"]["content"][-1]["type"] == "citation"
     answer = db_session.get(Message, follow("第一版的原句是什么")["message_id"])
     assert answer.reference["report_version_id"] == report.id
     source_record = answer.reference["citations"][0]
@@ -183,6 +187,17 @@ def test_population_figures_cannot_be_attributed_to_keyword_subsets():
     assert "比上年" not in writer.annual_section({"yearly": {2016: 2, 2018: 1}, "total": 3})[0]["text"]
 
 
+def test_outline_uses_both_saved_routes_and_a_separate_counterexample(monkeypatch):
+    source = {"user_brief": "评估加工设备", "prior_questions": [], "facts": {"query": {}},
+              "records": {n: {"title": n} for n in "abcde"}, "route_cases": [["a", "b", "c"], ["d"]]}
+    def choose(_ctx, _task, _prompt, data, check):
+        assert data["route_cases"] == [["S1", "S2", "S3"], ["S4"]]
+        return check({"title": "研究", "cases": ["S1", "S2", "S3"],
+                      "sections": [{"id": k, "title": k, "purpose": k} for k in writer.FOCUS]})
+    monkeypatch.setattr(writer, "checked_json", choose)
+    assert writer.outline(None, source)["cases"] == ["a", "d", "e"]
+
+
 def test_full_review_refuses_unresolved_or_untraceable_changes(monkeypatch):
     from app.errors import AppError
     source = {"user_brief": "选方向", "prior_questions": [], "facts": {"total": 100, "yearly": {"2024": 100}}, "records": {}}
@@ -222,6 +237,11 @@ def test_full_review_refuses_unresolved_or_untraceable_changes(monkeypatch):
     response["changes"] = [proposed]
     proposed["text"] += "该公司共 100 件。"
     with pytest.raises(ValueError):
+        writer.review(None, source, outline, draft)
+    with pytest.raises(ValueError, match="既定偏好"):
+        writer.verify_text("用户下一步优先改进夹持与传送结构", source["facts"], {})
+    response["issues"] = [{"at": 1, "phrase": "可定位的错误", "replacement": "需进一步核实"}]
+    with pytest.raises(ValueError, match="changes"):
         writer.review(None, source, outline, draft)
     response["issues"] = ["缺少关键决策依据"]
     with pytest.raises(AppError) as error:
@@ -691,6 +711,9 @@ def test_one_request_classifies_saves_evidence_and_exports_new_report(client, db
     version = db_session.get(ReportVersion, data["report_version_id"])
     analysis = db_session.get(AnalysisResult, version.analysis_id)
     assert analysis.summary["semantic"]["total_count"] == 2
+    blocks = version.content["document"]["content"]
+    phase = next(i for i, b in enumerate(blocks) if b.get("attrs", {}).get("id") == "layout-0-phase-0")
+    assert blocks[phase + 1]["type"] == "table"
     assert [a["analysis_id"] for a in result["activities"] if a["kind"] == "analyze"] == [analysis.id]
     assert result["activities"][-1]["file_id"] == data["file_id"]
     assert analysis.views["roadmap"]["data"]["items"][0]["counterexample_search"]["results"]

@@ -42,3 +42,33 @@ def test_rich_word_exports_format_tables_frozen_figures_sources_and_toc(tmp_path
         xml = archive.read("word/document.xml").decode()
         assert 'w:anchor="report_heading_1"' in xml and 'w:bookmarkStart' in xml
         assert b'https://example.org/policy' in archive.read("word/_rels/document.xml.rels")
+
+
+def test_navigation_typography_and_references_distinguish_application_and_publication():
+    from docx.oxml.ns import qn
+    from patentcompass_core.reports import NAVIGATION_REPORT_LAYOUT, patent_reference
+
+    record = {"title": "阀体", "applicants": ["甲", "乙"], "application_number": "CN100",
+              "application_date": "2019-03-05", "publication_number": "CN123A", "publication_date": "2020-02-03"}
+    doc = document({"type": "heading", "content": [{"type": "text", "text": "研究概况"}]}, paragraph("研究正文"))
+    content = canonical_content(doc, base={"layout": NAVIGATION_REPORT_LAYOUT})
+    content["source_references"] = [{"kind": "patent", "source_id": "a", "number": 1, "evidence": {"content": record}}]
+    result = Document(BytesIO(build_docx(content, 1)))
+    assert result.paragraphs[-1].text == "[1] 甲、乙. 阀体: CN123A[P]. 2020-02-03."
+    assert result.styles["Normal"].font.size.pt == 14
+    assert result.styles["Normal"].paragraph_format.line_spacing == 1.5
+    for style, name in (("Heading 1", "黑体"), ("Normal", "仿宋")):
+        assert result.styles[style]._element.rPr.rFonts.get(qn("w:eastAsia")) == name
+    assert patent_reference({**record, "applicants": ["CO., LTD."]}).startswith("CO., LTD. 阀体:")
+    assert "公开日期未载明" in patent_reference({"application_date": "2000-01-01"})
+
+
+def test_print_labels_preserve_chart_snapshot():
+    from patentcompass_core.rich_rendering import _print_option
+    snapshot = {"xAxis": {"type": "category", "data": ["技术一", "技术二"]}, "yAxis": {"type": "value"},
+                "series": [{"type": "bar", "data": [9, 7]}]}
+    original = deepcopy(snapshot)
+    printed = _print_option(snapshot)
+    assert printed["xAxis"]["axisLabel"]["fontSize"] >= 20
+    assert printed["series"][0]["data"] == original["series"][0]["data"]
+    assert snapshot == original

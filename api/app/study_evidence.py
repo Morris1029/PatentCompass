@@ -236,5 +236,7 @@ def read_study(ctx, query):
             from app.exploration import frozen
             statement = statement.where(p.id.in_(frozen(session, ctx.project_id, selection)["ids"]))
         data = summarize(session.scalars(statement.execution_options(yield_per=500)), query)
+        from app.patent_bibliography import add_publications
+        add_publications(session, data["records"])
         data.update(scope=scope.content, dataset_version_ids=ctx.dataset_version_ids, scope_version_id=scope.id)
         return data

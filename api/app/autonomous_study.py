@@ -125,7 +125,25 @@ def propose(ctx, state):
         rows = session.scalars(select(PatentApplication).where(PatentApplication.id.in_(analysis.patent_ids))
                                .order_by(PatentApplication.application_number)).all()
         selected = {r["id"] for r in state["citations"]}
-        rows.sort(key=lambda row: row.id not in selected)
+        if len(rows) > 32:
+            # Keep inspected cases. Fill remaining slots by relevance across publication offices.
+            from collections import defaultdict
+            terms = {t.casefold() for k in ("literal", "concepts") for t in state["study_query"].get(k, []) if t}
+            # Use shorter clues for ranking only, never for expanding the fixed selection.
+            words = set(re.findall(r"[a-z]{3,}", " ".join(terms)))
+            words.update(re.findall(r"(?=([一-龥]{2}))", question))
+            def relevance(row):
+                title, abstract = row.title.casefold(), (row.abstract or "").casefold()
+                exact = sum(2 if t in title else int(t in abstract) for t in terms)
+                return 4 * exact + sum(2 if t in title else int(t in abstract) for t in words)
+            buckets = defaultdict(list)
+            for row in sorted(rows, key=relevance, reverse=True):
+                if row.id not in selected:
+                    offices = (row.raw_record or {}).get("_geo", {}).get("offices") or ["—"]
+                    buckets[offices[0]].append(row)
+            pool = [(i, row) for group in buckets.values() for i, row in enumerate(group)]
+            rows = [row for row in rows if row.id in selected] + [
+                row for _, row in sorted(pool, key=lambda item: (item[0], -relevance(item[1])))]
         records = {row.application_number: {"id": row.id, "title": row.title,
                    "applicants": row.applicants, "quotes": {f"Q{j}": q for j, q in
                        enumerate([v for v in strategy_quotes(row).values() if v != row.title][:8], 1)}}
@@ -154,6 +172,7 @@ def propose(ctx, state):
         return [d.model_dump(mode="json") for d in directions]
     directions = writer.checked_json(ctx, "strategy",
         '面向研发团队提出两项按优先级排列的独立研究建议。每项尽量选择两件直接支持和一件不同的对照。'
+        '两项建议分别回应用户要求比较的两条路线，优先选择核心机制明确的直接依据。仅关键词相同的相邻用途只能用作对照。'
         '仅根据原句对比结构与机制，缺少记载只能写摘要未说明，禁止断言不存在或仅具备某功能，明确差异、目标适配、反例与假设。每项至少两阶段，匹配样件单变量对照和可靠性复测。'
         '验收同时说明相对基线改善与退化停止条件，禁止编造数值。以下字段全部必填，evidence 和 comparisons 是以实际申请号为键、该记录内存在的Q编号为值的字典，每件仅选一条最重要的引文，必须核对片段明确描述技术机制。'
         '{"directions":[{"title":"方向","description":"建议","goal_fit":"匹配","technical_difference":"按支持与对照顺序描述结构区别，不写申请号，系统自动标注",'

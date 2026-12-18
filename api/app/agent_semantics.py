@@ -24,10 +24,11 @@ def analyze(ctx):
         check_context(session, ctx)
         run = ctx.guard(session)
         patents = [PatentRecord.model_validate(row) for row in _records(session, run)]
+        fresh = run.payload.get("fresh_classification", False)
         completed = _steps(session, run, "agent_batch_")
         # A cancelled chat can leave useful, evidence-checked batches. Only reuse
         # exactly the same frozen inputs, host model and extraction Skill.
-        previous = session.scalars(select(ResearchRun).where(
+        previous = [] if fresh else session.scalars(select(ResearchRun).where(
             ResearchRun.project_id == ctx.project_id, ResearchRun.owner_id == run.owner_id,
             ResearchRun.kind == "agent_analysis", ResearchRun.id != run.id,
             ResearchRun.scope_version_id == run.scope_version_id,
@@ -41,7 +42,7 @@ def analyze(ctx):
                 for key, value in _steps(session, old, "agent_batch_").items():
                     completed.setdefault(key, value)
         keys = {row.id: _cache_key(row, model) for row in patents}
-        cached = {row.cache_key: row.extraction for row in session.scalars(select(SemanticCache).where(
+        cached = {} if fresh else {row.cache_key: row.extraction for row in session.scalars(select(SemanticCache).where(
             SemanticCache.cache_key.in_(set(keys.values()))))}
         for batch in completed.values():
             for identifier, extraction in batch.items():
@@ -51,7 +52,7 @@ def analyze(ctx):
     pending = list({keys[row.id]: row for row in patents if keys[row.id] not in cached}.values())
     chunks = iter([pending[offset:offset + 10] for offset in range(0, len(pending), 10)])
     saved = set()
-    metrics = {"mode": "parallel", "concurrency": 4, "model_requests": 0, "usage": {}}
+    metrics = {"mode": "parallel", "fresh_classification": fresh, "concurrency": 4, "model_requests": 0, "usage": {}}
     metrics_lock = Lock()
 
     def generate(messages, tools=None):
@@ -107,6 +108,9 @@ def analyze(ctx):
                     for row in batch:
                         extraction = semantics.validate_extraction(row, result[row.id])
                         key = keys[row.id]
+                        if fresh:
+                            cached[key] = extraction
+                            continue
                         session.execute(insert(SemanticCache).values(id=new_id(), cache_key=key,
                             text_sha256=text_hash(row), model=model, schema_version=semantics.SCHEMA_VERSION,
                             prompt_version=prompt_version("semantic-extraction", semantics.PROMPT_VERSION),
@@ -123,7 +127,10 @@ def analyze(ctx):
 
     with session_scope() as session:
         extractions = _extractions(session, ctx.guard(session))
-    taxonomy = _taxonomy(ctx, extractions, generate)
+    from app.hybrid_classification import resolve
+    taxonomy = _taxonomy(ctx, extractions, generate, fresh=fresh)
+    assignments = resolve(ctx, patents, taxonomy, semantics.assign_themes(extractions, taxonomy), generate)
+    metrics["hybrid"] = taxonomy.get("hybrid")
     with session_scope() as session:
         run = ctx.guard(session)
         for dimension in semantics.DIMENSIONS:
@@ -132,5 +139,5 @@ def analyze(ctx):
                 "mapping": {key: value for key, value in taxonomy["mapping"].items() if key.startswith(dimension + ":")},
                 "unmapped_labels": taxonomy.get("unmapped_labels", {}).get(dimension, [])})
     result = ctx.step("persist_agent_analysis", lambda: _persist(ctx, patents,
-        semantics.assign_themes(extractions, taxonomy), taxonomy, cached_count))
+        assignments, taxonomy, cached_count))
     return {**result, "execution": metrics}

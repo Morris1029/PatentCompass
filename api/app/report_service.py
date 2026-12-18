@@ -104,7 +104,8 @@ def load_snapshot(session, ctx):
         PatentApplication.id.in_({r["application_id"] for r in patents}))).all()}
     for ref in patents:
         if row := originals.get(ref["application_id"]):
-            ref["content"] = {**ref["content"], "applicants": row.applicants, "abstract": row.abstract,
+            ref["content"] = {**ref["content"], "application_id": row.id, "title": row.title,
+                              "application_number": row.application_number, "applicants": row.applicants, "abstract": row.abstract,
                               "application_date": row.application_date.isoformat()}
     records = list(session.scalars(select(PatentApplication).where(
         PatentApplication.id.in_(analysis.patent_ids)).order_by(
@@ -118,6 +119,8 @@ def load_snapshot(session, ctx):
                                 "abstract": row.abstract, "applicants": row.applicants,
                                 "source_sheet": row.source_sheet, "source_row": row.source_row,
                                 "dataset_version_id": row.dataset_version_id})
+    from app.patent_bibliography import add_publications
+    add_publications(session, [*representatives, *(r["content"] for r in patents)], "application_id")
     origin = {}
     if fixed := scope.content.get("fixed_selection"):
         from app.exploration import frozen

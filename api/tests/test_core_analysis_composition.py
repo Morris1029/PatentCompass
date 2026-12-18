@@ -27,8 +27,8 @@ def records():
 def generate(messages):
     value = json.loads(messages[-1]["content"])
     if "records" in value:
-        tags = {"elements": ("Camera", "camera"), "methods": ("Landing", "autonomous landing"),
-                "scenarios": ("Platform", "moving platform")}
+        tags = {"elements": ("摄像机", "camera"), "methods": ("自主降落", "autonomous landing"),
+                "scenarios": ("移动平台", "moving platform")}
         value = {"records": [{"id": row["id"], **{dimension: [{"label": label, "quote": quote,
             "field": "abstract", "confidence": .9}] for dimension, (label, quote) in tags.items()}}
             for row in value["records"]]}
@@ -53,7 +53,7 @@ def test_classification_composes_semantic_views_evidence_charts_report_and_word(
     assert [(item["applicant"], item["count"]) for item in matrix] == [("A", 2), ("B", 2)]
     assert draft["views"]["opportunities"]["data"]["items"][0]["support_count"] == 2
     assert draft["views"]["roadmap"]["data"]["items"][0]["phases"]
-    assert len(draft["charts"]) == 9
+    assert len(draft["charts"]) == 11
     chart_ids = {chart["id"] for chart in draft["charts"]}
     evidence_ids = {evidence["id"] for evidence in draft["evidence"]}
     for chart in draft["charts"]:

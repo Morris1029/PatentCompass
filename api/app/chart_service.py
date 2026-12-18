@@ -128,12 +128,14 @@ def _recount(session, chart, base, filters):
     patents = result["items"]
     by_value = defaultdict(list)
     dimension = base["data"]["dimension"]
-    if dimension in {"annual_theme", "subject_matrix"}:
+    if dimension in {"annual_theme", "subject_matrix", "theme_profile", "method_scene"}:
         from app.models import SemanticMembership
         assignments = {row.application_id: {"assignment": row.assignment} for row in session.scalars(select(SemanticMembership).where(
             SemanticMembership.analysis_id == analysis.id, SemanticMembership.application_id.in_([p.id for p in patents])))}
-        computed = heatmap_snapshot(dimension, base["data"]["title"], patents, assignments,
-                                   analysis.views["technology"]["data"]["taxonomy"]["methods"])
+        themes = analysis.views["technology"]["data"]["taxonomy"]
+        computed = (core_charts.theme_snapshot(dimension, assignments, themes)
+                    if dimension in {"theme_profile", "method_scene"} else
+                    heatmap_snapshot(dimension, base["data"]["title"], patents, assignments, themes["methods"]))
         return {**computed, "provenance": {**provenance, "application_ids": [p.id for p in patents], "filters": filters,
                 "filter_base_application_ids": provenance.get("filter_base_application_ids", provenance.get("application_ids", []))}}
     if dimension in {"year", "applicant", "ipc", "country"}:

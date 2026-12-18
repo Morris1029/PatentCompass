@@ -33,7 +33,12 @@ def render_chart(option, output_path=None, *, renderer: RendererConfig):
     with TemporaryDirectory(prefix="patentcompass-chart-") as temporary:
         source = Path(temporary) / "option.json"
         target = Path(output_path) if output_path is not None else Path(temporary) / "chart.png"
-        source.write_text(json.dumps(option, ensure_ascii=False), encoding="utf-8")
+        payload = option
+        if "visualMap" in option and isinstance(option.get("yAxis"), dict):
+            rows = len(option["yAxis"].get("data", []))
+            if rows > 12:
+                payload = {"option": option, "height": min(1500, 335 + 28 * rows)}
+        source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         try:
             subprocess.run([str(renderer.node_binary), str(renderer.script_path), "--input", str(source), "--output", str(target)],
                            check=True, capture_output=True, timeout=renderer.timeout_seconds)
@@ -69,15 +74,16 @@ def build_docx(content, version_number, *, renderer=None, render_chart_callable=
         setattr(section, f"{edge}_margin", Inches(inches))
     for style_name in ("Normal", "Title", "Heading 1", "Heading 2", "Caption"):
         style = document.styles[style_name]
-        style.font.name = family
+        face = "黑体" if layout.get("template_version") == "navigation-v2" and style_name.startswith(("Heading", "Title")) else family
+        style.font.name = face
         style.font.color.rgb = RGBColor(0, 0, 0)
-        style._element.get_or_add_rPr().rFonts.set(qn("w:eastAsia"), family)
+        style._element.get_or_add_rPr().rFonts.set(qn("w:eastAsia"), face)
     for border in document.styles["Title"]._element.xpath("./w:pPr/w:pBdr"):
         border.getparent().remove(border)
     normal = document.styles["Normal"]
     normal.font.size = Pt(body_size)
     normal.paragraph_format.space_after = Pt(7)
-    normal.paragraph_format.line_spacing = 1.25
+    normal.paragraph_format.line_spacing = 1.5 if layout.get("template_version") == "navigation-v2" else 1.25
     document.add_paragraph(content["title"], "Title")
     analysis_id = content.get("source", {}).get("analysis_id")
     document.add_paragraph(f"报告版本 {version_number}" + (f"    分析结果 {analysis_id}" if analysis_id else ""))
@@ -158,9 +164,10 @@ def build_docx(content, version_number, *, renderer=None, render_chart_callable=
                 document.add_paragraph("来源：当前报告固定分析样本；计数单位为申请记录。", "Caption")
     for paragraph in document.paragraphs:
         for run in paragraph.runs:
-            _font(run, 20 if paragraph.style.name == "Title" else
-                  14 if paragraph.style.name == "Heading 1" else
-                  11 if paragraph.style.name == "Heading 2" else body_size, family)
+            size = {"Title": 20, "Heading 1": 14, "Heading 2": 11}.get(paragraph.style.name, body_size)
+            if layout.get("template_version") == "navigation-v2":
+                size = {"Title": 26, "Heading 1": 18, "Heading 2": 16}.get(paragraph.style.name, body_size)
+            _font(run, size, paragraph.style.font.name or family)
     for table in document.tables:
         for row in table.rows:
             for cell in row.cells:

@@ -20,13 +20,66 @@ def build_chart_options(input: dict) -> dict:
     labels = [str(row["label"]) for row in rows]
     values = [row["count"] for row in rows]
     horizontal = kind != "yearly"
-    return {"animation": False, "backgroundColor": "#ffffff", "title": {"text": title, "left": "center"},
+    option = {"animation": False, "backgroundColor": "#ffffff", "title": {"text": title, "left": "center"},
             "tooltip": {"trigger": "axis"}, "grid": {"left": "5%", "right": "7%", "bottom": "8%", "top": "15%", "containLabel": True},
             "xAxis": {"type": "value"} if horizontal else {"type": "category", "data": labels},
             "yAxis": {"type": "category", "data": labels, "inverse": True,
                       "axisLabel": {"width": 260, "overflow": "truncate"}} if horizontal else {"type": "value", "minInterval": 1},
             "series": [{"type": "bar", "data": values, "label": {"show": True, "position": "right" if horizontal else "top"},
                         "itemStyle": {"color": "#236b8e"}}]}
+
+    if kind == "yearly":
+        option["series"][0].update(type="line", symbolSize=9, lineStyle={"width": 3},
+                                   areaStyle={"color": "#b8dfdf", "opacity": .5})
+    return option
+
+
+def theme_snapshot(kind, assignments, themes):
+    """Count typed themes and actual method/scenario intersections in the same cohort."""
+    dimensions = {"elements": "要素", "methods": "方法", "scenarios": "场景"}
+    colors = {"elements": "#236b8e", "methods": "#078478", "scenarios": "#c07b32"}
+    labels = {t["id"]: t["label"] for group in themes.values() for t in group}
+    values, metadata = defaultdict(list), {}
+    for identifier, item in assignments.items():
+        row = item["assignment"]
+        if kind == "theme_profile":
+            for dim, name in dimensions.items():
+                for key in set(row[dim]):
+                    values[key].append(identifier)
+                    metadata[key] = {"dimension": dim, "label": name + " · " + labels[key]}
+        else:
+            for method in set(row["methods"]):
+                for scene in set(row["scenarios"]):
+                    key = method + "/" + scene
+                    values[key].append(identifier)
+                    metadata[key] = {"method": method, "scene": scene, "label": labels[method] + " → " + labels[scene]}
+    rows = sorted(({"value": key, "count": len(ids), **metadata[key]} for key, ids in values.items()),
+                  key=lambda r: (-r["count"], r["label"]))
+    if kind == "theme_profile":
+        title = "要素、技术方法与应用场景"
+        shown = [r for dim in dimensions for r in [item for item in rows if item["dimension"] == dim][:5]]
+        option = build_chart_options({"kind": kind, "title": title, "rows": shown})
+        option["series"][0]["data"] = [{"value": r["count"], "itemStyle": {"color": colors[r["dimension"]]}}
+                                        for r in shown]
+    else:
+        title = "技术方法与应用场景的共现关系"
+        shown = rows[:12]
+        nodes, links = {}, []
+        for r in shown:
+            for end, side in (("method", "left"), ("scene", "right")):
+                key = r[end]
+                nodes[key] = {"name": key, "label": {"position": side, "formatter": labels[key]},
+                              "itemStyle": {"color": "#236b8e" if end == "method" else "#13877e"}}
+            links.append({"source": r["method"], "target": r["scene"], "name": r["label"], "value": r["count"]})
+        option = {"animation": False, "backgroundColor": "#ffffff", "title": {"text": title, "left": "center"},
+                  "tooltip": {"trigger": "item", "renderMode": "richText", "formatter": "{b}  {c}"},
+                  "series": [{"type": "sankey", "data": list(nodes.values()), "links": links, "left": "26%",
+                              "right": "26%", "top": 52, "bottom": 16, "nodeGap": 10, "nodeWidth": 13,
+                              "label": {"fontSize": 12, "width": 120, "overflow": "truncate"},
+                              "lineStyle": {"color": "gradient", "opacity": .42},
+                              "emphasis": {"focus": "adjacency"}, "draggable": False}]}
+    return {"option": option, "data": {"title": title, "dimension": kind, "rows": shown, "all_rows": rows,
+            "unit": "件申请"}, "selections": {"dimension": kind, "values": dict(values)}}
 
 
 def statistical_snapshots(calculated, analysis_id):

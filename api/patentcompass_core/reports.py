@@ -17,6 +17,21 @@ DEFAULT_REPORT_LAYOUT = {
 }
 
 
+NAVIGATION_REPORT_LAYOUT = {**DEFAULT_REPORT_LAYOUT, "template_version": "navigation-v2",
+                            "font_family": "仿宋", "body_font_pt": 14,
+                            "margins_inches": {"top": 1, "bottom": 1, "left": 1, "right": 1}}
+
+
+def patent_reference(evidence):
+    authors = "、".join(evidence.get("applicants") or []) or "申请人未载明"
+    title = evidence.get("title") or "题名未载明"
+    number = evidence.get("publication_number") or next(iter(evidence.get("publication_numbers") or []), "")
+    if not number:
+        number = "公开号未载明（申请号 " + (evidence.get("application_number") or "未载明") + "）"
+    date = evidence.get("publication_date") or "公开日期未载明"
+    return f"{authors.rstrip().rstrip('.')}. {title}: {number}[P]. {date}."
+
+
 def build_report_content(snapshot, *, default_layout=None):
     """Build a detached report from explicit facts and frozen assets.
 
@@ -170,18 +185,19 @@ def build_report_content(snapshot, *, default_layout=None):
     add("representatives-method", "paragraph", text=(
         "以下按申请日期从新到旧列出最多五条样本记录，仅用于追溯原文，不代表技术重要性排名。"
         "保留英文摘要原文，不据此推断授权或法律状态。"))
-    for record in snapshot["representatives"]:
+    for i, record in enumerate(snapshot["representatives"], 1):
         key = record["application_id"]
         add(f"patent-{key}", "heading", level=2,
             text=f"{record['application_number']} {record['title']}")
         add(f"patent-source-{key}", "paragraph", text=(
-            f"公开编号：{', '.join(record['publication_numbers'])}；申请人：{'; '.join(record['applicants'])}。"
+            f"[{i}] {patent_reference(record)} "
             f"来源工作表：{record['source_sheet']}；原始行：{record['source_row']}；"
             f"数据版本：{record['dataset_version_id']}。"), application_id=key)
         add(f"abstract-{key}", "paragraph", text=record["abstract"], application_id=key)
     title = "专利导航研究报告" if semantic_ready or strategy_ready else "专利样本统计简报"
     return {"title": f"{snapshot['project_name']} {title}", "blocks": blocks,
-            "layout": deepcopy(DEFAULT_REPORT_LAYOUT if default_layout is None else default_layout),
+            "layout": deepcopy(NAVIGATION_REPORT_LAYOUT if (semantic_ready or strategy_ready) and default_layout in (None, DEFAULT_REPORT_LAYOUT)
+                               else default_layout or DEFAULT_REPORT_LAYOUT),
             "source": {key: deepcopy(value) for key, value in snapshot.items()
                        if key not in {"charts", "evidence", "representatives", "project_name"}},
             "evidence_snapshot": deepcopy(snapshot["evidence"]),

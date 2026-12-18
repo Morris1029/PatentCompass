@@ -1,4 +1,5 @@
 "use client";
+import { patentCitation } from "@/lib/patent-citation";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { Extension, Node as TiptapNode, mergeAttributes, type Editor, type JSONContent } from "@tiptap/core";
 import { EditorContent, NodeViewWrapper, ReactNodeViewRenderer, useEditor, type NodeViewProps } from "@tiptap/react";
@@ -282,8 +283,8 @@ export default function ReportEditor({ project, version, currentId, editable, on
     <ErrorNotice error={error} />
     {run && <TaskCard id={run} project={project} onResult={saved} />}
     {selection && <div className="report-selection-toolbar" role="toolbar" aria-label="所选文字操作"><span className="small">已选择 {selection.text.length} 字</span><button type="button" className="text-button" disabled={!editable || dirty} onMouseDown={event => event.preventDefault()} onClick={() => { setInstruction(""); setMode("ai"); }}>让 Agent 修改</button><button type="button" className="text-button" disabled={dirty} onMouseDown={event => event.preventDefault()} onClick={() => reference()}>引用到主对话</button>{dirty && <span className="small muted">请先保存修改</span>}</div>}
-    <div className="report-document-layout"><aside className="report-document-outline" aria-label="报告目录"><strong>目录</strong>{outline.map(item => <button key={item.id} type="button" style={{ paddingLeft: `${8 + (item.level - 1) * 12}px` }} onClick={() => jump(item.id)}>{item.number}　{item.title}</button>)}</aside>
-      <article className="report-paper report-continuous-paper" data-report-version={version.id}
+    <div className="report-document-layout"><aside className="report-document-outline" aria-label="报告目录"><strong>目录</strong>{outline.map(item => <button key={item.id} type="button" style={{ paddingLeft: `${8 + (item.level - 1) * 12}px`, fontWeight: item.level === 1 ? 650 : 400 }} onClick={() => jump(item.id)}>{item.level === 1 && item.title.startsWith("附录") ? "" : `${item.number}　`}{item.title}</button>)}</aside>
+      <article className="report-paper report-continuous-paper" data-report-version={version.id} data-template={version.content.layout?.template_version}
         onMouseDownCapture={e => { if ((e.target as HTMLElement).closest("[data-source-id]")) e.preventDefault(); }}
         onClickCapture={showSource} onKeyDownCapture={e => { if (e.key === "Enter" || e.key === " ") showSource(e); }}
         style={{ fontSize: `${version.content.layout?.body_font_pt || 10.5}pt` }}>
@@ -292,8 +293,8 @@ export default function ReportEditor({ project, version, currentId, editable, on
           <p className="muted">{groups.length} 份来源 · {references.length} 条原文记录。同一来源的不同段落可分别查看。</p>
           {groups.map(group => <p key={group[0].source_id}>
             {group.map(item => <button key={item.source_id} type="button" className="text-button" data-source-id={item.source_id}
-              id={`source-${item.source_id}`} aria-label={`查看来源 [${item.number}]`}>[{item.number}]</button>)}
-            {group[0].evidence?.content?.application_number || group[0].source_metadata?.title || group[0].source_metadata?.url || "项目研究资料"}
+              id={`source-${item.source_id}`} aria-label={`查看来源 [${item.number}]`}>[{item.number}]</button>)}{" "}
+            {group[0].kind === "patent" ? patentCitation(group[0].evidence.content) : group[0].source_metadata?.title || group[0].source_metadata?.url || "项目研究资料"}
             {group[0].source_metadata?.published_at && ` · ${group[0].source_metadata.published_at}`}
           </p>)}
         </section>}
@@ -302,7 +303,7 @@ export default function ReportEditor({ project, version, currentId, editable, on
     {sourceId && <Modal title={source ? `来源 [${source.number}] · 第 ${version.number} 版` : "来源暂不可用"} close={() => setSourceId(undefined)}>
       <div className="source-original" data-original-source={sourceId}>
         {original ? <><div className="source-locator">{original.application_number} · {original.source_sheet} 第 {original.source_row} 行</div>
-          <h3>{original.title}</h3><p className="small muted">{original.applicants?.join("、")}</p>
+          <p className="patent-citation">{patentCitation(original, source?.number)}</p>
           <strong>{excerptOnly && !expanded ? "引文片段" : "摘要原文"}</strong><p>{original.abstract || "本条记录未提供摘要，当前只能核对标题。"}</p></> :
           source?.text ? <><h3>{source.source_metadata?.title || "项目研究资料"}</h3><p>{source.text}</p>
             {source.source_metadata?.url && <a target="_blank" rel="noopener noreferrer" href={source.source_metadata.url}>打开原始网页 ↗</a>}</> :

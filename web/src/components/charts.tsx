@@ -1,4 +1,5 @@
 "use client";
+import { patentCitation } from "@/lib/patent-citation";
 import { useEffect, useRef, useState } from "react";
 import type { EChartsOption } from "echarts";
 import { api, Json, Page, post, put, refresh, useApi } from "@/lib/api";
@@ -15,15 +16,25 @@ function ChartScope({ chart }: { chart: Json }) {
   return <div className="coverage-strip"><span>此图表版本：<strong>{count === undefined ? "申请数未记录" : `${count} 条申请`}</strong></span><span>{filters.length ? `已保存的局部筛选：${filters.map(([key, value]) => `${labels[key] || key}＝${key === "theme_ids" && Array.isArray(value) ? value.map(id => chart.data?.all_rows?.find((row: Json) => row.value === id)?.label || "已选主题").join("、") : String(value)}`).join("；")}` : "沿用冻结分析的全部入选申请"}</span></div>;
 }
 
-export function EChart({ option, onSelect, large = false }: { option: Json; onSelect?: (name: string) => void; large?: boolean }) {
+export function EChart({ option, onSelect, large = false }: { option: Json; onSelect?: (name: string, index?: number) => void; large?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     let disposed = false; let cleanup: (() => void) | undefined;
     import("echarts").then(echarts => {
       if (!ref.current || disposed) return;
       const chart = echarts.init(ref.current, undefined, { renderer: "svg" });
-      chart.setOption(option as EChartsOption);
-      chart.on("click", event => onSelect?.(event.name));
+      const series = option.series?.[0];
+      const heatmap = series?.type === "heatmap";
+      const links = series?.type === "sankey";
+      if (heatmap || links) {
+        const tooltip = {trigger: "item", renderMode: "richText", formatter: (e: Json) => {
+          if (links) return e.dataType === "node" ? e.data.label.formatter : e.data.name + "  " + e.value + " 件";
+          const [x, y, count] = e.value;
+          return option.xAxis.data[x] + "\n" + option.yAxis.data[y] + "  " + count + " 件";
+        }};
+        chart.setOption({...option, tooltip} as EChartsOption);
+      } else chart.setOption(option as EChartsOption);
+      chart.on("click", event => { if (event.dataType !== "node") onSelect?.(event.name, event.dataIndex); });
       const observer = new ResizeObserver(() => chart.resize()); observer.observe(ref.current);
       cleanup = () => { observer.disconnect(); chart.dispose(); };
     });
@@ -49,8 +60,10 @@ function InteractiveChart({chart, projectId}: {chart:Json; projectId:string}) {
   const annual=chart.kind==="yearly";
   const rows:Json[]=[...(chart.data?.all_rows||[])].sort((a,b)=>annual?Number(a.label)-Number(b.label):b.count-a.count);
   const matches=rows.filter(r=>r.label.toLowerCase().includes(search.trim().toLowerCase()));
+  const visual = !table && ["annual_theme","subject_matrix","yearly","method_scene","theme_profile"].includes(chart.kind);
+  const plotted:Json[] = chart.data?.rows || [];
   const visible=matches.slice(offset,offset+12);
-  const current=visible.find(r=>r.value===selected)||visible[0];
+  const current=visual ? plotted.find(r=>r.value===selected)||plotted[0] : visible.find(r=>r.value===selected)||visible[0];
   const peak=Math.max(1,...rows.map(r=>r.count));
   const total=chart.provenance?.application_ids?.length;
   const cursor=cursors.at(-1);
@@ -62,27 +75,30 @@ function InteractiveChart({chart, projectId}: {chart:Json; projectId:string}) {
   return <div className="pc-grid wb-chart">
     <section className="pc-box">
       <div className="pc-between"><h2>{title}</h2><div className="pc-actions">
-        <button className="pc-link" onClick={()=>setTable(!table)}>{table?"切换图表":"查看表格"}</button>
-        <button className="pc-link" onClick={()=>setEdit(true)}>图表版本与编辑 ↗</button>
+        <button className="pc-link" onClick={()=>{
+          const index=rows.findIndex(r=>r.value===current?.value);
+          setSearch("");setOffset(Math.floor(Math.max(0,index)/12)*12);choose(current?.value);setTable(!table);
+        }}>{table?"切换图表":"查看表格"}</button>
+        <button className="pc-link" onClick={()=>setEdit(true)}>编辑图表 ↗</button>
       </div></div>
-      <p>{total!=null?"统计范围 "+total+" 件 · ":""}图表 V{chart.number} · {savedFilters(chart).length?"已应用局部筛选":"沿用分析范围"}</p>
-      {rows.length>12&&<div className="pc-between pc-filter"><input type="search" placeholder="查找分组" aria-label="查找分组" value={search} onChange={e=>{setSearch(e.target.value);page(0)}}/>
+      {savedFilters(chart).length>0&&<p>已筛选 · {total} 件</p>}
+      {!visual&&rows.length>12&&<div className="pc-between pc-filter"><input type="search" placeholder="查找分组" aria-label="查找分组" value={search} onChange={e=>{setSearch(e.target.value);page(0)}}/>
         <small>{matches.length} 组 · 第 {Math.floor(offset/12)+1} 页</small>
         <button className="pc-link" disabled={!offset} onClick={()=>page(offset-12)}>上一页</button>
         <button className="pc-link" disabled={offset+12>=matches.length} onClick={()=>page(offset+12)}>下一页</button></div>}
-      {!visible.length?<p className="pc-empty">{search?"未找到匹配分组":"本图没有可核对的数据。"}</p>:
+      {visual&&plotted.length?<div className="pc-overflow"><EChart option={{...chart.option, title:{show:false}}} large
+        onSelect={(_,index)=>{if(index!=null&&plotted[index])choose(plotted[index].value)}}/></div>:
+        !visible.length?<p className="pc-empty">{search?"未找到匹配分组":"本图没有可核对的数据。"}</p>:
         table?<DataTable headings={["分组","申请件数"]} rows={visible.map(r=>[<button key={r.value} className="pc-link" onClick={()=>choose(r.value)}>{r.label}</button>,r.count])}/>:
-        annual?<div className="wb-years">{visible.map(r=><button key={r.value} onClick={()=>choose(r.value)} aria-pressed={current===r}>
-          <b>{r.count}</b><i style={{height:Math.round(177*r.count/peak)}}/><span>{r.label}</span></button>)}</div>:
         <div className="pc-bars">{visible.map(r=><button key={r.value} onClick={()=>choose(r.value)} aria-pressed={current===r}>
           <span>{r.label}</span><i><i style={{width:100*r.count/peak+"%"}}/></i><b>{r.count} 件</b></button>)}</div>}
-      <div className="pc-summary"><small>{annual?"按申请年去重统计。未显示的年份没有样本，不代表行业没有申请。":"各组按申请去重，多标签或共同申请人可分别计入不同组。"}</small></div>
+      <div className="pc-summary"><small>{visual&&plotted.length<rows.length?"图示 "+plotted.length+" 组，表格含全部 "+rows.length+" 组。":""}{annual?"按申请年去重。":"同一申请可计入多组。"}</small></div>
     </section>
     <aside className="pc-box pc-proof"><small>原文核查</small>
       {current?<><h2>{current.label}</h2><div className="pc-count">{current.count} <span>件申请</span></div>
         <ErrorNotice error={error}/>
         {!result&&!error&&current.count>0&&<p>正在读取申请…</p>}
-        {result?.items.map(row=><details key={row.id} className="wb-patent"><summary><small>{row.application_number}</small>{row.title}</summary><p>{row.applicants?.join("、")}</p><p>{row.abstract||"未提供摘要"}</p></details>)}
+        {result?.items.map((row,i)=><details key={row.id} className="wb-patent"><summary>{patentCitation(row,5*cursors.length+i+1)}</summary><p>申请号 {row.application_number}</p><p>{row.abstract||"未提供摘要"}</p></details>)}
         {(cursor||result?.next_cursor)&&<div className="pc-between pc-pager">
           <button className="pc-link" disabled={!cursor} onClick={()=>setCursors(cursors.slice(0,-1))}>前 5 件</button>
           第 {cursors.length+1} 页<button className="pc-link" disabled={!result?.next_cursor} onClick={()=>setCursors([...cursors,result!.next_cursor!])}>后 5 件</button></div>}
@@ -119,7 +135,7 @@ export function ChartDialog({ id, initial, projectId, close, frozen, onInsert }:
     <ChartScope chart={chart} />
     <EChart option={chart.option || {}} large onSelect={label => { setCursors([]); setName(chart.data?.all_rows?.find((row: Json) => row.label === label)?.value || label); }} />
     <p className="small muted">点击数据查看对应快照中的申请记录。共同申请人采用全计数；多 IPC 标签分别计数。</p>
-    {name && <section className="section"><div className="section-head"><h3>原文下钻 · {displayName}</h3><button className="text-button" onClick={() => setName(undefined)}>收起</button></div><ErrorNotice error={drillError} />{drill?.items && <DataTable headings={["申请号", "名称", "申请人"]} rows={drill.items.map(item => [item.application_number, <details key={item.id}><summary>{item.title}</summary><p className="small whitespace">{item.abstract}</p></details>, item.applicants?.join("；")])} />}{drill && <div className="actions">
+    {name && <section className="section"><div className="section-head"><h3>原文下钻 · {displayName}</h3><button className="text-button" onClick={() => setName(undefined)}>收起</button></div><ErrorNotice error={drillError} />{drill?.items && <DataTable headings={["申请号", "参考专利与摘要"]} rows={drill.items.map((item,i) => [item.application_number, <details key={item.id}><summary>{patentCitation(item,50*cursors.length+i+1)}</summary><p className="small whitespace">{item.abstract}</p></details>])} />}{drill && <div className="actions">
       <button className="text-button" disabled={!cursors.length} onClick={() => setCursors(cursors.slice(0, -1))}>上一页</button>
       <span>第 {cursors.length + 1} 页</span>
       <button className="text-button" disabled={!drill.next_cursor} onClick={() => setCursors([...cursors, drill.next_cursor!])}>下一页</button>

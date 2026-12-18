@@ -631,6 +631,8 @@ def create_app(start_dispatcher=True):
         found = search_patents(session, project, filters)
         page = (ranked_page(found, limit, cursor) if found["mode"] in {"semantic", "hybrid"}
                 else paginate(found["items"], limit, cursor))
+        from app.patent_bibliography import add_publications
+        add_publications(session, page["items"])
         page.update(mode=found["mode"], candidate_count=found["candidate_count"],
                     scope_application_count=found["scope_application_count"],
                     requested_mode=found.get("requested_mode", mode), fallback_reason=found.get("fallback_reason"),
@@ -947,6 +949,9 @@ def create_app(start_dispatcher=True):
             kinds = session.execute(select(Chart.kind, Chart.id).where(
                 Chart.analysis_id == analysis.id, Chart.id.in_(selected["chart_ids"])))
             selected = {**selected, "charts_by_kind": dict(kinds.all())}
+        if view in {"roadmap", "opportunities", "overview"} and selected.get("data"):
+            from app.patent_bibliography import enrich_directions
+            selected = enrich_directions(session, selected, analysis.patent_ids)
         if view == "technology" and (reviews := (selected.get("data") or {}).get("review_records")):
             numbers = dict(session.execute(select(PatentApplication.id, PatentApplication.application_number)
                 .where(PatentApplication.dataset_version_id.in_(analysis.dataset_version_ids),

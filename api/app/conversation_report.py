@@ -79,7 +79,7 @@ def _draft_step(ctx, draft_id, key, callback):
     return result
 
 
-def _author(ctx, state, draft_id, basis):
+def _author(ctx, state, draft_id, basis, saved_outline=None):
     source = _source(ctx, state)
     if (source["facts"]["total"] != basis["summary"]["application_count"]
             or source["facts"].get("selection_sha256") != basis.get("selection_sha256")):
@@ -92,6 +92,9 @@ def _author(ctx, state, draft_id, basis):
         cases = {r["application_id"]: r["content"] for r in basis["evidence"] if r["kind"] == "patent"}
         selected = {cases[k]["application_number"]: cases[k] for k in ids if k in cases}
         source["records"] = {**selected, **source["records"]}
+        source["route_cases"] = [[cases[r["application_id"]]["application_number"]
+                                  for r in plan.get("evidence", []) if r["application_id"] in cases]
+                                 for plan in plans[:2] if plan.get("basis") != "mock"]
     source["saved_directions"] = [{k: plan[k] for k in ("title", "goal_fit", "technical_difference", "evidence_gaps")
                                    if plan.get(k)} for plan in plans if plan.get("basis") != "mock"]
     _progress(ctx, state, "outline", 0, "提炼决策问题与检索口径")
@@ -128,6 +131,14 @@ def _author(ctx, state, draft_id, basis):
     review = _draft_step(ctx, draft_id, review_key, lambda: writer.review(ctx, source, outline, sections))
     sections = writer.apply_review(sections, review["changes"], source["facts"], source["records"])
     body = writer.compose(state["findings"], outline, basis, sections, source["records"])
+    # Resume existing drafts with the original section IDs and order.
+    if not saved_outline or saved_outline["sections"][0]["id"] == "overview":
+        from app.navigation_chapters import chapters
+        directory, body = chapters(basis, source["user_brief"], body, outline)
+        title = outline["title"]
+        if "专利导航" not in title:
+            title = re.sub(r"(?:导航|分析|研究)?报告$|导航$", "", title) + "专利导航报告"
+        return title, directory, body
     directory = list(outline["sections"])
     directory.insert(1, {"id": "methods", "title": "样本范围与复核口径"})
     directory.append({"id": "sources", "title": "申请号与原文定位"})
@@ -152,7 +163,7 @@ def _publish(ctx, state):
         saved = _steps(session, run, "report_")
         status = run.status
     if status == "waiting_input":
-        title, directory, body = _author(ctx, state, draft_id, saved["report_basis"])
+        title, directory, body = _author(ctx, state, draft_id, saved["report_basis"], saved.get("report_outline"))
         if "report_outline" not in saved:
             tool(ctx, state, "submit_report_outline", key="outline",
                  request={"run_id": draft_id, "title": title, "sections": directory})

@@ -1,3 +1,4 @@
+import { patentCitation } from "@/lib/patent-citation";
 import type { ReactNode } from "react";
 import type { Json } from "@/lib/api";
 
@@ -6,21 +7,21 @@ export default function ResearchStrategy({ item, children }: { item: Json; child
   const comparisons:Json[]=item.counterexample_search?.results||[];
   const patents=new Map(comparisons.map(row=>[row.application_id,row]));
   return <article className="pc-box wb-brief">
-    <div className="pc-between"><small>{item.priority} · {mock?"模拟方案":"研究建议 · 待验证"}</small>
+    <div className="pc-between"><small>{item.priority} · {mock?"模拟方案":"研发建议"}</small>
       <span className="pc-chip">原文支持 {mock?0:item.support_count??item.supporting_application_ids?.length??0} 条</span>
     </div>
     <h2>{item.title||item.direction}</h2><p>{item.description}</p>
-    {item.provenance?.label&&<p>{item.provenance.label}</p>}
+    {mock&&item.provenance?.label&&<p>{item.provenance.label}</p>}
     {!mock&&<>
-      <h3>目标、结构对照与待验证假设</h3>
+      <h3>目标与技术差异</h3>
       <p>{item.goal_fit||"尚未核实与研发目标的匹配程度。"}</p>
       {item.technical_difference&&<p>{item.technical_difference}</p>}
       {item.evidence_gaps?.map((gap:string,i:number)=><p key={i}><strong>待补证　</strong>{gap}</p>)}
       {patents.size ? <details>
         <summary>对照申请 · {patents.size} 件（不计入支持数）</summary>
         <p>{item.counterexample_search.interpretation}</p>
-        {Array.from(patents.values()).map((row:Json)=><blockquote key={row.application_id}>
-          <strong>{row.title}</strong><p>{[row.application_number,...(row.applicants||[])].filter(Boolean).join(" · ")}</p>
+        {Array.from(patents.values()).map((row:Json,index:number)=><blockquote key={row.application_id}>
+          <p>{patentCitation(row,(item.evidence?.length||0)+index+1)}</p>
           {comparisons.filter(c=>c.application_id===row.application_id).map((c,i)=><p key={i}>{c.quote}</p>)}
         </blockquote>)}
       </details> : <p>尚无已核实的对照申请。</p>}
@@ -36,7 +37,7 @@ export default function ResearchStrategy({ item, children }: { item: Json; child
     {!!item.conditions?.length&&<details><summary>推进条件</summary>{item.conditions.map((text:string,i:number)=><p key={i}>{text}</p>)}</details>}
     <h3>风险与核查依据</h3>
     {(item.risks||[]).map((r:Json,i:number)=><p key={r.id||i}>{r.title||String(r)}{r.reason&&" · "+r.reason}</p>)}
-    {!mock&&item.evidence?.map((e:Json,i:number)=><blockquote key={i}>{e.quote} <small>{e.application_number}</small></blockquote>)}
+    {!mock&&item.evidence?.map((e:Json,i:number)=><blockquote key={i}>{e.quote} <p>{patentCitation(e,i+1)}</p></blockquote>)}
     {children}
   </article>;
 }

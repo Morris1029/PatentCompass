@@ -177,16 +177,27 @@ def analysis_choices(session, project, research):
     rows = session.execute(select(
         AnalysisResult.id, AnalysisResult.created_at, func.jsonb_array_length(AnalysisResult.patent_ids),
         AnalysisResult.summary["semantic"], ResearchRun.payload["explore_set_id"].astext,
-        AnalysisResult.revision_of_id,
+        AnalysisResult.revision_of_id, ResearchRun.kind, ResearchRun.payload["parent_run_id"].astext,
         func.jsonb_array_length(AnalysisResult.views["roadmap"]["data"]["items"]),
         func.jsonb_array_length(AnalysisResult.views["opportunities"]["data"]["items"]))
         .join(ResearchRun, ResearchRun.id == AnalysisResult.run_id)
         .where(AnalysisResult.project_id == project.id, AnalysisResult.scope_version_id == scope,
                AnalysisResult.dataset_version_ids == [version])
-        .order_by(AnalysisResult.created_at.desc()))
-    choices = [dict(id=key, date=dt, count=count, semantic=stats, selection_id=selection if not revision else None,
-                    plan_count=plans or 0, direction_count=directions or 0)
-               for key, dt, count, stats, selection, revision, plans, directions in rows]
+        .order_by(AnalysisResult.created_at.desc(), AnalysisResult.id)).all()
+    # Only fold a base created by the same agent task, never a prior research result.
+    parents = {key: parent for key, _, _, _, _, _, _, parent, _, _ in rows}
+    adopted = research.analysis_id if research else project.current_analysis_id
+    intermediate = {base for _, _, _, _, _, base, kind, parent, _, _ in rows
+                    if kind == "agent_strategy" and parent and parents.get(base) == parent and base != adopted}
+    choices = []
+    number = len(rows) - len(intermediate)
+    for key, dt, count, stats, selection, revision, kind, _, plans, directions in rows:
+        stage = "strategy" if kind == "agent_strategy" else "correction" if revision else "semantic" if stats else "statistics"
+        choices.append(dict(id=key, date=dt, count=count, semantic=stats, selection_id=selection if not revision else None,
+                            plan_count=plans or 0, direction_count=directions or 0, stage=stage,
+                            result_version=None if key in intermediate else number))
+        if key not in intermediate:
+            number -= 1
     return {"choices": choices, "scope_application_count": total}
 
 
@@ -217,6 +228,8 @@ def explore(session, project, research, identifier=None, analysis_id=None):
         if len(rank) != len(items):
             raise AppError(409, "INCOMPLETE_SELECTION", "原集合存在不可访问记录，不能使用其他版本代替")
         items.sort(key=lambda x: rank[x["id"]])
+    from app.patent_bibliography import add_publications
+    add_publications(session, items)
     ids = {r["id"] for r in items}
     histories = session.execute(select(AnalysisResult.id, AnalysisResult.created_at, AnalysisResult.patent_ids,
         AnalysisResult.summary["semantic"]["review_count"])

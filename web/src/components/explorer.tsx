@@ -1,5 +1,6 @@
 "use client";
 
+import { patentCitation } from "@/lib/patent-citation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Json, post, put, refresh, terminal, useApi, useReportVersion } from "@/lib/api";
@@ -66,7 +67,7 @@ export default function Explorer({project, tab, navigate}: Props) {
   const latestSameSet = data?.choices?.find((c:Json)=>c.same_set);
   const version = libraries?.items.find(v=>v.id === data?.version);
   const requestedDim = query.get("dim") as Dimension;
-  const options: Dimension[] = tab === "subjects" ? ["applicants","countries"] : ["topic","ipc",...semantics];
+  const options: Dimension[] = tab === "subjects" ? ["applicants","countries"] : data?.analysis_id ? [...semantics,"ipc","topic"] : ["topic","ipc",...semantics];
   const enriched = tab === "subjects" && items.some(row => row.offices?.length);
   const panel = enriched && data?.matched_panel;
   const matched = panel ? items.filter(row=>row.offices?.some(code=>panel.offices.includes(code))) : [];
@@ -209,8 +210,8 @@ export default function Explorer({project, tab, navigate}: Props) {
     <button className="btn primary" disabled={!members.length||busy||data?.historical} onClick={()=>ask(members,name)}>带入对话</button>
     <button className="btn secondary" disabled={!members.length||busy||data?.historical} onClick={()=>setAction({kind:"report",rows:members,label:name,version:project.current_report_version_id||undefined})}>加入报告</button>
   </div>;
-  const preview=(row:Applicant)=><button key={row.id} className="pc-patent" onClick={()=>showPatent(row)}>
-    <small>{row.number}　{row.date.slice(0,4)}</small><b>{row.title}</b><p>{row.applicants.join("、")}</p></button>;
+  const preview=(row:Applicant,index:number)=><button key={row.id} className="pc-patent" onClick={()=>showPatent(row)}>
+    <small>申请号 {row.number}</small><span>{patentCitation(row,index+1)}</span></button>;
   function switchVersion(choice:Library){
     void run(async valid=>{
       await put(base+"/datasets",{research_id:project.research_id,expected_revision:project.revision,dataset_version_ids:[choice.id]});
@@ -221,10 +222,7 @@ export default function Explorer({project, tab, navigate}: Props) {
     });
   }
   return <section className="pc" aria-label={names[tab]}>
-    <div className="pc-head"><div><h1>{names[tab]}</h1><p>{
-      tab==="search"?"从一件申请核查原文、技术归属和相似专利。":tab==="topic"?"对比来源主题、IPC 与逐件语义分类，检查每条申请的归类依据。":
-      tab==="evolution"?"沿申请年观察技术分布，点击任一分组回到对应申请。":"按申请人和来源地核查技术布局。"
-    }</p></div>
+    <div className="pc-head"><div><h1>{names[tab]}</h1></div>
     {data?.version&&<div className="pc-actions"><button className="pc-link" onClick={()=>go({tab:"search",within:null,group:null,year:null})}>当前集合 {format(items.length)} 件</button>
       <button className="btn secondary" disabled={busy||!target.length||data.historical||inProgress} onClick={()=>setAction({kind:"classify",rows:target,label:scopeLabel})}>语义分类 · {format(target.length)} 件</button></div>}</div>
     <ErrorNotice error={error||taskError||libraryError||problem}/>
@@ -293,7 +291,8 @@ export default function Explorer({project, tab, navigate}: Props) {
         {!!rows.length&&<><div className="pc-table"><div className="pc-row pc-thead"><span/><span>申请标题 / 申请号</span><span>申请人</span><span>来源主题</span><span>申请日</span></div>
           {rows.slice((page-1)*pageSize,page*pageSize).map(row=><div className="pc-row" key={row.id}>
             <input type="checkbox" checked={checked.includes(row.id)} aria-label={"选择 "+row.number} onChange={e=>setChecked(e.target.checked?[...checked,row.id]:checked.filter(v=>v!==row.id))}/>
-            <button className="pc-row-title" onClick={()=>showPatent(row)}><b>{row.title}</b><small>{row.number}　{row.ipc[0]} {row.ipc.length>1?" +"+(row.ipc.length-1):""}</small></button>
+            <button className="pc-row-title" onClick={()=>showPatent(row)}><b>{row.title}</b><small>申请号 {row.number}　{row.ipc[0]} {row.ipc.length>1?" +"+(row.ipc.length-1):""}</small>
+              {row.publication_number&&<small>公开（公告）号 {row.publication_number}　{row.publication_date}</small>}</button>
             <span>{row.applicants.join("、")||"未提供"}</span><span>{row.topic||"未提供"}</span><time>{row.date}</time>
           </div>)}</div>
           <div className="pc-between pc-pager"><span>第 {(page-1)*pageSize+1}–{Math.min(page*pageSize,rows.length)} 件，共 {format(rows.length)} 件</span>
@@ -303,6 +302,15 @@ export default function Explorer({project, tab, navigate}: Props) {
       </div>
     </>}
     {data?.version&&tab!=="search"&&<>
+      {tab==="subjects"&&items.length>0&&<div className="pc-subject-summary" aria-label="竞争与地域概况">
+        {(["applicants","countries","offices"] as const).filter(k=>options.includes(k)).map(k=>{
+          const covered=items.filter(row=>labelsFor(row,k).length);
+          const count=new Set(covered.flatMap(row=>labelsFor(row,k))).size;
+          return <button key={k} aria-pressed={dim===k} onClick={()=>update({...clear,dim:k})}>
+            <span>{k==="applicants"?"申请人署名":dimensions[k]}</span><strong>{format(count)}</strong>
+            <small>{k==="applicants"?"同名合并，联合申请分别计入":k==="offices"?"公开记录来源，含国际公布":"按申请人所在地统计"} · 覆盖 {covered.length}/{items.length} 件</small></button>;
+        })}
+      </div>}
       <div className="pc-between pc-options"><div role="group" className="pc-tabs" aria-label="分析维度">{options.map(v=>
         <button aria-pressed={v===dim} key={v} onClick={()=>update({...clear,dim:v})}>{dimensions[v]}</button>)}</div>
         {!!data.choices.length&&<label>语义版本 <select aria-label="选择语义版本" value={data.analysis_id||""} onChange={e=>update({...clear,classId:e.target.value})}>
@@ -321,7 +329,7 @@ export default function Explorer({project, tab, navigate}: Props) {
       {tab==="topic"&&reviews>0&&<div className="pc-between pc-review-queues">
         <span>待复核 {reviews} 件</span>
         <button className="pc-link" disabled={!gaps.length||busy||data.historical} onClick={()=>analyze(gaps,"缺少维度归属","search")}>缺少维度归属 {gaps.length} 件 →</button>
-        <button className="pc-link" disabled={!toCheck.length||busy||data.historical} onClick={()=>analyze(toCheck,"三维已有归属，仍需核对候选","search")}>三维已有归属，仍需核对候选 {toCheck.length} 件 →</button>
+        <button className="pc-link" disabled={!toCheck.length||busy||data.historical} onClick={()=>analyze(toCheck,"三维已有归属，仍需核对候选","search")}>已有归属待核对 {toCheck.length} 件 →</button>
       </div>}
       {semantic&&classified+reviews<items.length&&<div className="pc-note">当前版本已处理 {classified+reviews} / {items.length} 件。待分类与待复核分开统计，部分覆盖时请勿据此推断技术趋势。{!data.analysis_id&&data.choices.length>0?" 请选择上方已完成的分类版本。":""}</div>}
       {offices.length>1&&<p className="pc-note">
@@ -373,8 +381,8 @@ export default function Explorer({project, tab, navigate}: Props) {
             <small>{subset(selected.rows,y)[0]?.number}</small></button>)}</div>
         </section>}
         {dim==="applicants"&&methods.length>0&&<details className="pc-box">
-          <summary>申请人 × 技术方法</summary>
-          <p>按当前列表展示 {shown.length} 位申请人。可在上方搜索或翻页，点击件数核对原始申请。仅统计已有方法标签的申请。</p>
+          <summary>按申请人筛选技术方法</summary>
+
           <div className="pc-overflow"><table className="pc-matrix"><thead><tr><th>申请人</th>{methods.map(m=><th key={m.id}>{m.label}</th>)}</tr></thead>
             <tbody>{shown.map(g=><tr key={g.key}><th>{g.label}</th>{methods.map(m=>{
               const members=g.rows.filter(row=>labelsFor(row,"methods").includes(m.id));
@@ -383,7 +391,7 @@ export default function Explorer({project, tab, navigate}: Props) {
                 onClick={()=>analyze(members,name,"search")}>{members.length}</button></td>;
             })}</tr>)}</tbody></table></div>
         </details>}
-        <p className="pc-note">{dim==="topic"?"来源主题取自导入表的“演示主题”，与模型语义分类分开展示。":semantic?"同一申请可归入多个标签。仅计算每个维度已归类的申请，缺失情况单列。":"多值按组分别计数，组间不可直接相加。"}年度总量按申请去重。{years.length>0&&"当前集合申请年 "+years[0]+"–"+years.at(-1)+"，各年收录可能不完整。"}年度先后不代表技术继承。</p>
+        <p className="pc-note">{dim==="topic"?"来源主题取自导入表。":"按申请去重，同一申请可计入多组。"}{tab==="evolution"&&years.length>0&&"申请年 "+years[0]+"–"+years.at(-1)+"，末年可能未收全。"}</p>
         {tab==="evolution"&&<details className="pc-box"><summary>引证关系</summary><p>当前数据没有可核查的引用方向、两端标识及出处，仅提供年度分布和单件向量相似项。</p></details>}</div>
         <aside className="pc-box pc-proof">
           <small>当前选择</small><h2>{label}</h2><div className="pc-count">{format(segment.length)} <span>件申请</span></div>
@@ -414,7 +422,7 @@ export default function Explorer({project, tab, navigate}: Props) {
       <div className="pc-confirm"><h3>{action.label} · {format(action.rows.length)} 件申请</h3>
         <p>数据 {data?.version.slice(0,8)}　{action.rows.slice(0,3).map(d=>d.number).join("、")}{action.rows.length>3?" 等":""}</p>
         {action.kind==="report"?<><label>证据段落标题<input value={section} maxLength={160} onChange={e=>setSection(e.target.value)}/></label>
-          <details><summary>核对全部 {action.rows.length} 件引用</summary><div className="pc-editbox">{action.rows.map(d=><p key={d.id}>{d.number}　{d.title}</p>)}</div></details>
+          <details><summary>核对全部 {action.rows.length} 件引用</summary><div className="pc-editbox">{action.rows.map((d,i)=><p key={d.id}>{patentCitation(d,i+1)}</p>)}</div></details>
           {latest&&<label>插入位置<select value={after} onChange={e=>setAfter(e.target.value)}><option value="">报告末尾</option>
             {(report?.content?.blocks||[]).filter((b:Json)=>b.type==="heading").map((b:Json)=><option key={b.id} value={b.id}>{b.text} · 标题下方</option>)}</select></label>}
           <p>{latest?"将专题证据附加至所选位置，生成新修订，旧版可回查。":"将按所选集合生成首份统计报告，保留全部申请作为该版依据。"}</p>
@@ -468,6 +476,8 @@ function Single({row,detail,data,error,close,expand,previous,open,group,revise,a
   const [editing, setEditing]=useState<Dimension>();
   const [tags, setTags]=useState<string[]>([]);
   const quotes:Json[]=detail?.assignment?.evidence||[];
+  const reviewed=semantics.filter(dim=>detail?.assignment?.review_history?.[dim]);
+  const peers=Object.keys(detail?.assignment?.neighbours||{});
   const geo=detail?.geography;
   const intervals=quotes.map(q=>({start:detail?.abstract.indexOf(q.quote),length:q.quote?.length||0}))
     .filter(p=>p.start>=0&&p.length>0).sort((a,b)=>a.start-b.start);
@@ -480,8 +490,9 @@ function Single({row,detail,data,error,close,expand,previous,open,group,revise,a
   return <dialog className="pc-drawer" aria-label="单件探索" ref={dialog} onCancel={close} onClick={e=>{if(e.target===e.currentTarget)close();}}>
     <div><header className="pc-between">{previous?<button className="pc-link" onClick={previous}>← 上一件</button>:<b>单件探索</b>}<button className="pc-link" aria-label="关闭单件" onClick={close}>关闭 ×</button></header>
     <div className="pc-body">
-      <small>{row.number} · {row.date}</small><h2>{row.title}</h2><p>{row.applicants.join("、")}</p>
-      <p>公开号　{detail?.publications.join("、")}</p>
+      <small>申请号 {row.number} · 申请日 {row.date}</small><h2>{row.title}</h2>
+      <section><h3>引用此专利</h3><p className="patent-citation">{patentCitation(row,1)}</p>
+        {detail&&detail.publications.length>1&&<small>全部公开记录　{detail.publications.join("、")}</small>}</section>
       {geo&&<section>
         <h3>{geo.location_scope}</h3>
         {geo.locations.map((loc:Json,i:number)=><p key={i}>{loc.applicant&&loc.applicant+" · "}
@@ -521,6 +532,19 @@ function Single({row,detail,data,error,close,expand,previous,open,group,revise,a
         {editing&&<div className="pc-editbox"><b>校正{dimensions[editing]}</b>
           {data.taxonomy[editing]?.map((t:Theme)=><label key={t.id}><input type="checkbox" checked={tags.includes(t.id)} onChange={e=>setTags(e.target.checked?[...tags,t.id]:tags.filter(v=>v!==t.id))}/>{t.label}</label>)}
           <button className="btn secondary" onClick={()=>revise(editing,tags)}>保存为新版本</button></div>}
+        {reviewed.length>0&&<details><summary>混合复核 · {reviewed.map(k=>dimensions[k]).join("、")}</summary>
+          {reviewed.map(dim=>{
+            const prior=detail!.assignment.review_history[dim];
+            const name=(e:Json)=>{
+              const parent=data.taxonomy[dim]?.find((t:Theme)=>t.id===e.theme_id);
+              return e.label+(parent?"（"+parent.label+"）":"");
+            };
+            const before=[...new Set<string>([...prior.evidence,...prior.unmapped].map(name))];
+            const now=quotes.filter(q=>q.dimension===dim).map(name);
+            return <p key={dim}><b>{dimensions[dim]}</b>　{before.join("、")||"缺少归属"} → {now.join("、")||"待复核"}</p>;
+          })}
+          {peers.length>0&&<small>向量与 IPC 匹配 {peers.length} 件相近申请，分类依据见本件原文。</small>}
+        </details>}
         {detail?.assignment?.unmapped_evidence?.map((item:Json,i:number)=><blockquote key={i}>
           <strong>待核对标签 · {item.label}</strong><p>{item.quote}</p><small>尚未计入主题统计</small>
         </blockquote>)}
@@ -530,12 +554,12 @@ function Single({row,detail,data,error,close,expand,previous,open,group,revise,a
       <section><h3>摘要原文</h3><small>{detail?data.version.slice(0,8)+" · "+detail.sheet+" 第 "+detail.row+" 行":"加载中…"}</small>
         <p className="pc-abstract">{text}{detail?.abstract.slice(end)||(!detail?.abstract&&detail?"缺少摘要":"")}</p>{actions}
       </section>
-      <section><h3>集合内相似申请</h3><p>从 {items.length} 件中排除本件，按向量余弦相似度展示前 5 件。相似度不表示引证关系。</p>
+      <section><h3>集合内相似申请</h3><small>按向量余弦相似度取前 5 件</small>
         {detail?.indexed===false&&<p>当前申请的向量暂不可用。</p>}
         {detail?.indexed&&!detail.similar.length&&<p>当前集合没有其他可比申请。</p>}
         {detail?.similar.map((neighbor:Json)=>{
           const other=items.find(d=>d.id===neighbor.id);
-          return other&&<button className="pc-patent" key={other.id} onClick={()=>open(other.id)}><small>{other.number}　相似度 {neighbor.score.toFixed(3)}</small><b>{other.title}</b></button>;
+          return other&&<button className="pc-patent" key={other.id} onClick={()=>open(other.id)}><small>{other.number}　相似度 {neighbor.score.toFixed(3)}{peers.includes(other.id)?" · IPC 匹配":""}</small><b>{other.title}</b></button>;
         })}
       </section>
     </div></div>

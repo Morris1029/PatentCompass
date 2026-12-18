@@ -28,6 +28,7 @@ const imports = {
   react: moduleUrl(`export function useEffect() {} export function useRef(value) { return { current: value }; } export function useState(value) { return [value, () => {}]; }`),
   "next/navigation": navigationUrl,
   "@/lib/api": apiUrl,
+  "@/lib/patent-citation": pathToFileURL(require.resolve("../src/lib/patent-citation.ts")).href,
   "@/lib/analysis-conversation": pathToFileURL(require.resolve("../src/lib/analysis-conversation.ts")).href,
   "@/lib/store": moduleUrl(`export function useStore(select) { return select({ track() {}, draft() {} }); }`),
   "./explorer": moduleUrl("export default function Explorer() { return null; }"),
@@ -98,10 +99,57 @@ test("layout offers a saved plan rather than a newer classification with no plan
   assert.equal(requests.length, 0);
 });
 
+test("cross analysis keeps candidate directions in the layout only", () => {
+  query("tab=analysis"); response({ analysis_id: null });
+  const html = renderToStaticMarkup(createElement(Workbench, { project, navigate() {} }));
+  for (const title of ["年度 × 方法", "方法 × 场景", "主体 × 方法"]) assert.ok(html.includes(title));
+  assert.doesNotMatch(html, /候选方向/);
+});
+
 test("analysis offers statistics directly when data is ready", async () => {
   query("tab=analysis"); response({ analysis_id: null });
   const tree = nodes(Workbench({ project, navigate() {} }));
   await tree.find(node => node.type === "button" && text(node) === "生成态势分析").props.onClick();
   assert.equal(requests[0].body.initial_message.action, "analyze");
   assert.equal(requests[0].body.initial_message.semantic_mode, "off");
+});
+
+test("saved full-scope plans link to the matching analysis and subsets keep their own selection", () => {
+  query("tab=analysis&analysis=geography");
+  const open = (count, selection_id) => {
+    response({ analysis_id: "saved", data: {status: "ready", data: {}}, scope_application_count: 155,
+      choices: [{id: "saved", count, semantic: {}, selection_id}] });
+    const targets = [];
+    const tree = nodes(Workbench({ project, navigate: value => targets.push(value) }));
+    tree.find(node => node.type === "button" && text(node).includes("比较主体与地域"))?.props.onClick();
+    return targets[0];
+  };
+  const route = open(155, null);
+  assert.equal(route.tab, "subjects");
+  assert.equal(route.dim, "countries");
+  assert.equal(route.classId, "saved");
+  assert.equal(route.set, null);
+  assert.equal(open(14, null), undefined);
+  assert.equal(open(14, "fixed").set, "fixed");
+});
+
+test("one study shows the adopted result and keeps its preliminary analysis in collapsed history", () => {
+  const semantic = { classified_count: 338, review_count: 97 };
+  const choices = [
+    { id: "e5e4a6b1", count: 435, semantic, plan_count: 2, stage: "strategy", result_version: 1 },
+    { id: "29dec3a1", count: 435, semantic, plan_count: 3, stage: "semantic", result_version: null },
+  ];
+  const targets = [];
+  const props = { project: { ...project, current_analysis_id: choices[0].id }, navigate: v => targets.push(v) };
+  query("tab=analysis");
+  response({ analysis_id: choices[0].id, choices });
+  const html = renderToStaticMarkup(createElement(Workbench, props));
+  assert.match(html, /当前研究成果 V1.*435 件专利 · 2 项布局计划.*完整归类 338 · 待复核 97/);
+  assert.match(html, /<details class="wb-history"><summary>查看历史版本.*当前采用.*初步分析.*中间成果/);
+  assert.doesNotMatch(html, /e5e4a6b1|29dec3a1/);
+  nodes(Workbench(props)).find(n => n.type === "button" && text(n).includes("初步分析")).props.onClick();
+  query("tab=layout&analysis_id=29dec3a1");
+  response({ analysis_id: choices[1].id, choices });
+  nodes(Workbench(props)).find(n => n.type === "button" && text(n) === "返回当前成果").props.onClick();
+  assert.deepEqual(targets, [{ analysis_id: choices[1].id }, { analysis_id: null }]);
 });

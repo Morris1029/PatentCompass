@@ -228,6 +228,8 @@ def publish(ctx):
             *[node for content in contents for node in content["document"]["content"][1:]]]}
         assets = {key: deepcopy(value) for content in contents for key, value in content["assets"].items()}
         base = _base(saved["report_basis"])
+        from patentcompass_core.reports import NAVIGATION_REPORT_LAYOUT
+        base["layout"] = deepcopy(NAVIGATION_REPORT_LAYOUT)
         if run.payload.get("study"):
             base["source"]["study"] = run.payload["study"]
         base["assets"].update(assets)

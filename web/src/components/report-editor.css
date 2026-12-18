@@ -87,3 +87,10 @@
 }
 @media (max-width: 700px) { .report-rich-toolbar { position: static; padding: 8px; gap: 3px; } .report-rich-toolbar > button { padding: 6px 8px; } .report-continuous-paper { padding: 24px 17px; } .report-rich-document .report-document-title { font-size: 23px; } .report-diagram-node-form { grid-template-columns: minmax(0, 1fr); gap: 0; border-bottom: 1px solid var(--line); padding-bottom: 12px; } .report-editor-figure { width: 100% !important; padding: 0; } }
 @media print { .report-rich-toolbar, .report-document-outline, .report-selection-toolbar, .report-figure-controls, .report-readbar, .reader-heading, .report-editor-figure button { display: none; } .report-document-layout { display: block; } .report-continuous-paper { border: 0; box-shadow: none; margin: 0; } }
+
+[data-template="navigation-v2"] .report-rich-document > p { font-family: FangSong, "仿宋", "仿宋_GB2312", serif; line-height:1.65; text-indent:2em; }
+[data-template="navigation-v2"] .report-rich-document :is(h1,h2,h3) { font-family: SimHei, "黑体", sans-serif; }
+[data-template="navigation-v2"] .report-rich-document table { font-size:14px; }
+[data-template="navigation-v2"] .report-source-list { font-size:14px; line-height:1.8; }
+[data-template="navigation-v2"] .report-source-list p:not(.muted) { padding-left:2.4em; text-indent:-2.4em; }
+[data-template="navigation-v2"] .report-source-list button { text-indent:0; }

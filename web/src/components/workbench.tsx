@@ -1,4 +1,5 @@
 "use client";
+import { patentCitation } from "@/lib/patent-citation";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { api, describe, Json, Page, patch, post, put, refresh, terminal, useApi } from "@/lib/api";
@@ -13,17 +14,28 @@ import ResearchOverview from "./research-overview";
 import ResearchStrategy from "./research-strategy";
 import PatentEvidenceDialog from "./patent-evidence-dialog";
 
-const perspectives = [["technology", "技术发展"], ["branches", "技术分支"], ["competition", "竞争主体"], ["geography", "地域布局"], ["opportunity", "候选方向"]];
+const perspectives = [["technology", "年度 × 方法"], ["branches", "方法 × 场景"], ["competition", "主体 × 方法"]];
 export default function Workbench({ project, navigate }: { project: Json; navigate: Navigate }) {
-  const params = useSearchParams(); const tab = params.get("tab") || "overview"; const perspective = params.get("analysis") || "technology";
+  const params = useSearchParams(); const perspective = params.get("analysis") || "technology";
+  const tab = params.get("tab") === "analysis" && perspective === "opportunity" ? "layout" : params.get("tab") || "overview";
   const analysisId = params.get("analysis_id") || project.current_analysis_id; const suffix = `${analysisId ? `&analysis_id=${analysisId}` : ""}${project.research_id ? `&research_id=${project.research_id}` : ""}`;
-  const view = tab === "layout" ? "roadmap" : tab === "analysis" ? ({ branches: "technology", competition: "landscape", geography: "geography", opportunity: "opportunities", technology: "landscape" } as Json)[perspective] || "technology" : "overview";
+  const view = tab === "layout" ? "roadmap" : tab === "analysis" ? ({ branches: "technology", competition: "landscape", geography: "geography", technology: "landscape" } as Json)[perspective] || "technology" : "overview";
   const showResults = tab === "analysis" || tab === "layout";
   const { data: analysis, error, isLoading } = useApi(showResults || tab === "overview" ? `/api/projects/${project.id}/analysis?view=${view}${suffix}` : null, 6000);
   const {data: history} = useApi(showResults||tab==="data"?`/api/projects/${project.id}/explore?summary_only=true${project.research_id?"&research_id="+project.research_id:""}`:null);
   const choices:Json[] = history?.choices||[];
   const current = choices.find(c=>c.id===analysis?.analysis_id);
-  const latestSemantic = choices.find(c=>c.semantic);
+  // Choices are subsets of the same project, data version and scope. Strategy revisions need no extra set.
+  const canInspect = current && (current.selection_id || (current.count > 0 && current.count === history?.scope_application_count));
+  const selected = choices.find(c => c.id === analysisId);
+  const stages: Record<string, string> = { strategy: "智能体综合分析与布局计划", correction: "分类修订", semantic: "语义分类与统计分析", statistics: "统计分析" };
+  const resultName = (c: Json) => c.result_version === null ? "初步分析" :
+    c.result_version ? "研究成果 V" + c.result_version : "研究成果";
+  const adopted = analysisId === project.current_analysis_id;
+  const switchResult = (id: string) => {
+    setDirection(""); setChartKey("");
+    navigate({ analysis_id: id === project.current_analysis_id ? null : id });
+  };
   const [direction,setDirection]=useState("");
   const [chartKey,setChartKey]=useState("");
   const technology = view==="technology"?analysis:undefined;
@@ -52,12 +64,16 @@ export default function Workbench({ project, navigate }: { project: Json; naviga
   const { data: correctionRecords } = useApi<Page>(correction ? `/api/projects/${project.id}/patents?analysis_id=${analysis?.analysis_id || project.current_analysis_id}&limit=200${correctionNumber ? `&application_number=${encodeURIComponent(correctionNumber)}` : ""}` : null);
   const wrapper = analysis?.data; const data = wrapper?.data;
   const selectedPlan = data?.items?.find((d:Json)=>(d.id||d.stable_id)===direction)||data?.items?.[0];
-  const graphNames:Record<string,string> = {yearly:"年度申请",annual_theme:"年度与方法",methods:"技术方法",elements:"基础要素",scenarios:"应用场景",ipc:"IPC",applicants:"申请人",subject_matrix:"主体与方法",country:"来源地"};
-  const graphGroups:Record<string,string[]> = {technology:["yearly","annual_theme"],branches:["methods","elements","scenarios","ipc"],competition:["applicants","subject_matrix"],geography:["country"]};
+  const graphNames:Record<string,string> = {method_scene:"方法与场景",theme_profile:"主题分布",yearly:"年度申请",annual_theme:"年度与方法",methods:"技术方法",elements:"基础要素",scenarios:"应用场景",ipc:"IPC",applicants:"申请人",subject_matrix:"主体与方法",country:"来源地"};
+  const kinds = wrapper?.charts_by_kind || {};
+  const graphGroups:Record<string,string[]> = {
+    technology:kinds.annual_theme?["annual_theme"]:["yearly"],
+    branches:kinds.theme_profile?["method_scene","theme_profile"]:["methods","elements","scenarios","ipc"],
+    competition:kinds.subject_matrix?["subject_matrix"]:["applicants"],geography:["country"]};
   const graphs = (graphGroups[perspective]||[]).filter(k=>wrapper?.charts_by_kind?.[k]);
   const graph = graphs.includes(chartKey)?chartKey:graphs[0];
   const inspect = (target:string) => navigate({tab:target,set:current?.selection_id||null,classId:current?.semantic?current.id:null,
-    dim:target==="topic"?"methods":null,within:null,year:null,group:null,focusId:null,pg:null,job:null,sourceTab:null});
+    dim:target==="subjects"?(perspective==="geography"?"countries":"applicants"):current?.semantic?"methods":null,within:null,year:null,group:null,focusId:null,pg:null,job:null,sourceTab:null});
   const start = async (semantic: boolean | "strategy" = false) => {
     if (submission.current?.busy) return;
     if (!submission.current || submission.current.semantic !== semantic) submission.current = { key: crypto.randomUUID(), semantic, busy: false };
@@ -74,13 +90,13 @@ export default function Workbench({ project, navigate }: { project: Json; naviga
   const bring = async (text: string) => { try { const conversationId = project.main_conversation_id || (project.research_id ? (await post(`/api/research-versions/${project.research_id}/conversation`)).conversation_id : null); const key = `${project.id}:${conversationId || "draft"}`; setDraft(key, { content: [useStore.getState().drafts[key]?.content, text].filter(Boolean).join("\n\n") }); navigate({ view: "chat", research: project.research_id || null, conversation: conversationId, version: null, diff: null, anchor: null, message: null }); } catch (e) { setRunError(e); } };
   const continueConversation = () => navigate({ view: "chat", conversation: project.main_conversation_id || params.get("conversation"), research: project.research_id || null, version: null, diff: null, anchor: null, message: null });
   const scopeConfirmed = project.scope?.confirmed;
-  const strategyView = tab === "layout" || (tab === "analysis" && perspective === "opportunity");
-  const alternate = choices.find(c => c.id !== analysisId && (tab === "layout" ? c.plan_count : c.direction_count) > 0);
-  const strategyEmpty = <Empty title={tab==="layout"?"当前结果还没有布局计划":"当前结果还没有候选方向"}>
+  const strategyView = tab === "layout";
+  const alternate = choices.find(c => c.id !== analysisId && c.result_version !== null && c.plan_count > 0);
+  const strategyEmpty = <Empty title="当前结果还没有布局计划">
     {!project.dataset_version_id ? <button className="btn secondary" onClick={() => navigate({ tab: "data" })}>选择专利数据</button> : <>
-      <p>普通问答和统计分析不会自动生成布局计划。可在对话中发送“请基于当前研究范围生成并保存布局计划”，智能体会结合研究目标核查原文。</p>
+      <p>根据研究目标和当前专利生成阶段任务。</p>
       {alternate && <button className="btn secondary" onClick={() => navigate({ analysis_id: alternate.id })}>
-        查看其他版本 · {alternate.count} 件 · {tab === "layout" ? alternate.plan_count + " 项计划" : alternate.direction_count + " 个方向"} →
+        查看其他版本 · {alternate.count} 件 · {alternate.plan_count} 项计划 →
       </button>}
     </>}
   </Empty>;
@@ -108,17 +124,16 @@ export default function Workbench({ project, navigate }: { project: Json; naviga
         {analysisId && analysisId !== project.current_analysis_id && <p className="pc-note">正在查看其他版本。切换查看不会更改研究采用的结果或报告。新任务按当前研究范围执行{history?.scope_application_count != null ? "（" + history.scope_application_count + " 件）" : ""}。</p>}
         {analysis?.snapshot_status === "stale" && <p className="notice">当前分析基于历史范围或数据版本；修改后的项目条件需要重新计算。历史成果仍可查看。</p>}
         {!analysis ? error ? <button className="text-button" onClick={() => refresh()}>重新读取研究成果</button> : <p className="notice" role="status">正在读取研究成果…</p> : !analysis.analysis_id ? <Empty title="研究结果尚未生成"><p>在对话中明确研究目标，完成数据准备后开展分析。</p><div className="actions"><button className="btn primary" onClick={continueConversation}>继续研究对话</button><button className="btn secondary" onClick={() => navigate({ tab: "data" })}>准备专题数据</button></div></Empty> : wrapper?.status === "unavailable" ? <Empty title="研究概览暂不可用"><p>{wrapper.reason}</p></Empty> : <>
-          <p className="small muted coverage-note">当前为已取得的部分检索结果。共同申请人采用全计数，多 IPC 分别计入；不得推断为领域全部专利。</p><Coverage value={data?.coverage || data?.semantic_coverage || data?.semantic} /><div className="decision-columns"><section className="analysis-surface"><h2>主要发现与候选方向</h2><Readable value={data?.findings} />{(data?.directions || data?.opportunities || []).map((item: Json) => <DirectionCard key={item.id} item={item} open={openDirectionPatent} bring={bring} />)}{!data?.findings && !data?.directions && !data?.opportunities && <Empty title="尚未生成候选方向"><p>可基于当前检索专利、研究目标和范围直接生成候选方向与布局计划。</p><button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>生成布局计划</button></Empty>}</section><section className="analysis-surface"><h2>风险关注</h2><Readable value={data?.risks} />{!data?.risks && <p className="muted">缺少权利要求、完整法律状态及外部补检，相关判断待验证。</p>}</section></div>{data?.actions && <section className="analysis-surface"><h2>建议行动</h2><Readable value={data.actions} /><button className="text-button" onClick={() => bring("请根据当前分析的行动建议，梳理下一阶段需要验证的问题和证据。")}>带入对话 →</button></section>}
+          <Coverage value={data?.coverage || data?.semantic_coverage || data?.semantic} /><section className="analysis-surface"><h2>主要发现</h2><Readable value={data?.findings} />{data?.risks?.length>0&&<details><summary>风险关注</summary><Readable value={data.risks} /></details>}{current&&current.plan_count>0&&<button className="pc-link" onClick={()=>navigate({tab:"layout",analysis_id:current.id})}>查看布局计划 →</button>}</section>{data?.actions && <section className="analysis-surface"><h2>建议行动</h2><Readable value={data.actions} /><button className="text-button" onClick={() => bring("请根据当前分析的行动建议，梳理下一阶段需要验证的问题和证据。")}>带入对话 →</button></section>}
           <div className="chart-grid">{(wrapper?.chart_ids || []).map((id: string) => <ChartCard key={id} id={id} projectId={project.id} />)}</div>
           {(wrapper?.evidence_ids || []).length > 0 && <Evidence ids={wrapper.evidence_ids} />}
         </>}
       </ResearchOverview> : <>
-        <div className="pc-head"><div><h1>{tab==="layout"?"布局计划":"态势分析"}</h1>
-          <p>{tab==="layout"?"按候选方向核对依据、推进条件与阶段任务。":"切换分析结果，查看样本分布与对应的原始申请。"}</p></div>
+        <div className="pc-head"><div><h1>{tab==="layout"?"布局计划":"态势分析"}</h1></div>
           <div className="pc-actions">
             {strategyView ?
               <button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>{analysisId&&analysisId!==project.current_analysis_id?"按研究范围生成布局计划":"生成布局计划"}</button> :
-              <button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>{working ? "提交中…" : analysisId ? "按研究范围重算统计" : "生成态势分析"}</button>}
+              <button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>{working ? "提交中…" : analysisId ? "重算统计" : "生成态势分析"}</button>}
             <details className="wb-run"><summary>更多分析</summary><div className="pc-box">
               <p>当前研究范围 {history?.scope_application_count??"—"} 件。任务由研究对话发起。</p>
               {strategyView ? <button className="pc-link" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>统计分析</button> :
@@ -128,22 +143,31 @@ export default function Workbench({ project, navigate }: { project: Json; naviga
           </div>
         </div>
         <div className="pc-context">
-          <label>分析结果 <select aria-label="分析结果" value={analysisId||""} onChange={e=>{setDirection("");setChartKey("");navigate({analysis_id:e.target.value||null})}}>
-            {!analysisId&&<option value="">请选择结果</option>}
-            {analysisId&&!choices.some(c=>c.id===analysisId)&&<option value={analysisId}>原分析 · {analysisId.slice(0,8)}</option>}
-            {choices.map(c=><option key={c.id} value={c.id}>{c.semantic?"语义分类":"统计分析"} · {c.count} 件{c.plan_count>0?" · "+c.plan_count+" 项计划":""}{c.semantic?" · 待复核 "+c.semantic.review_count:""} · {c.id.slice(0,8)}{c.id===project.current_analysis_id?"（研究采用）":c===latestSemantic?"（最近分类）":""}</option>)}
-          </select></label>
-          {analysis?.summary&&<><b>{analysis.summary.application_count} 件申请</b><span>{analysis.summary.publication_count} 条公开记录</span></>}
+          {analysisId && <strong>{adopted ? "当前" : "正在查看 · "}{selected ? resultName(selected) : "研究成果"}</strong>}
+          {selected && <span>{selected.count} 件专利 · {selected.plan_count} 项布局计划</span>}
+          {!adopted && project.current_analysis_id && <button className="pc-link" onClick={() => switchResult(project.current_analysis_id)}>返回当前成果</button>}
+          {analysis?.summary&&analysis.summary.publication_count!==analysis.summary.application_count&&<span>{analysis.summary.publication_count} 条公开记录</span>}
           {current?.semantic&&<span>完整归类 {current.semantic.classified_count} · 待复核 {current.semantic.review_count}</span>}
+          {tab==="analysis"&&current?.semantic?.hybrid&&<span>{current.semantic.hybrid.clusters} 个相似群组 · {current.semantic.hybrid.clustered} 件</span>}
           {tab==="analysis"&&current&&current.plan_count>0&&<button className="pc-link" onClick={()=>navigate({tab:"layout",analysis_id:current.id})}>查看布局计划 · {current.plan_count} 项 →</button>}
-          {current?.selection_id&&<button className="pc-link" onClick={()=>inspect("search")}>查看原集合 →</button>}
-          {latestSemantic&&current!==latestSemantic&&<button className="pc-link" onClick={()=>navigate({analysis_id:latestSemantic.id})}>最近分类 · {latestSemantic.count} 件 →</button>}
+          {canInspect&&<button className="pc-link" onClick={()=>inspect("search")}>查看原集合 →</button>}
+          {choices.length > (selected ? 1 : 0) && <details key={analysisId} className="wb-history">
+            <summary>查看历史版本</summary>
+            <p>切换仅影响查看，不会更改研究采用的成果或报告。</p>
+            {choices.map(c => <button type="button" key={c.id} disabled={c.id === analysisId}
+              onClick={() => switchResult(c.id)}>
+              <strong>{resultName(c)}</strong>
+              <span>{stages[c.stage] || (c.semantic ? "语义分类" : "统计分析")}</span>
+              <span>{c.count} 件专利 · {c.plan_count} 项布局计划</span>
+              <span>{c.id === project.current_analysis_id ? "当前采用" : c.result_version === null ? "中间成果" : "历史成果"}{c.id === analysisId && " · 查看中"}</span>
+            </button>)}
+          </details>}
         </div>
         {!scopeConfirmed && <p className="notice">研究范围尚未确认。任务会在执行前请你确认口径。<button className="text-button" onClick={() => navigate({ tab: "scope" })}>完善范围 →</button></p>}
         {analysis?.snapshot_status === "stale" && <p className="notice">当前分析基于历史范围或数据版本；修改后的项目条件需要重新计算。历史成果仍可查看。</p>}
         <ErrorNotice error={error || runError || correctionTaskError} />
         {tab === "analysis" && <nav className="workbench-analysis-tabs workspace-nav" aria-label="分析视角">{perspectives.map(([value, label]) => <button key={value} className={perspective === value ? "active" : ""} onClick={() => navigate({ analysis: value })}>{label}</button>)}</nav>}
-        {isLoading ? <p role="status">正在核对分析版本与样本范围…</p> : error&&!analysis ? null : !analysis?.analysis_id ? strategyView ? strategyEmpty : <Empty title="研究结果尚未生成">{project.dataset_version_id ? <p>点击“生成态势分析”，或在对话中发送“请基于当前研究范围生成并保存态势分析”。统计分析完成后即可查看图表。</p> : <button className="btn secondary" onClick={() => navigate({ tab: "data" })}>选择专利数据</button>}</Empty> : <>
+        {isLoading ? <p role="status">正在核对分析版本与样本范围…</p> : error&&!analysis ? null : !analysis?.analysis_id ? strategyView ? strategyEmpty : <Empty title="研究结果尚未生成">{project.dataset_version_id ? <p>点击“生成态势分析”或在对话中发起分析。</p> : <button className="btn secondary" onClick={() => navigate({ tab: "data" })}>选择专利数据</button>}</Empty> : <>
           {wrapper?.status === "unavailable" ? strategyView ? strategyEmpty : <Empty title="此分析视角暂不可用"><p>{wrapper.reason}</p></Empty> : <>
             {strategyView ? !selectedPlan ? strategyEmpty : <div className="wb-plan">
               <nav className="pc-box wb-picks" aria-label="候选方向"><h2>候选方向 · {data.items.length}</h2>
@@ -151,18 +175,20 @@ export default function Workbench({ project, navigate }: { project: Json; naviga
                   onClick={()=>setDirection(item.id||item.stable_id)}>
                   <small>{item.priority||("方向 "+(i+1))}　{item.basis==="mock"?"模拟方案":(item.support_count??0)+" 件支持"}</small>
                   <b>{item.title||item.direction}</b></button>)}
-                <p>核查顺序依据当前样本，外部检索和可行性仍需验证。</p>
               </nav>
-              {tab==="layout"?<ResearchStrategy key={selectedPlan.id||selectedPlan.stable_id} item={selectedPlan}>
+              <ResearchStrategy key={selectedPlan.id||selectedPlan.stable_id} item={selectedPlan}>
                 <DirectionEvidence item={selectedPlan} open={openDirectionPatent} />
                 <button className="btn secondary" onClick={()=>bring("请围绕候选方向「"+(selectedPlan.title||selectedPlan.direction)+"」进一步核查原文与阶段验收条件。")}>带入对话 →</button>
-              </ResearchStrategy>:<div className="pc-box"><DirectionCard item={selectedPlan} open={openDirectionPatent} bring={bring}/>
-                <button className="pc-link" onClick={()=>navigate({tab:"layout"})}>查看阶段计划 →</button></div>}
+              </ResearchStrategy>
             </div>:<>
               {perspective==="branches"&&<div className="pc-between">
-                {current?.semantic&&<span>完整归类 {current.semantic.classified_count} / {current.count} 件，待复核记录按已通过核验的维度统计。</span>}
-                {current?.selection_id?<button className="pc-link" onClick={()=>inspect("topic")}>进入主题分析与复核 →</button>:
+                {canInspect?<button className="pc-link" onClick={()=>inspect("topic")}>进入主题分析与复核 →</button>:
                   <button className="pc-link" onClick={()=>setCorrection(true)} disabled={!Object.keys(taxonomy).length||analysis.analysis_id!==project.current_analysis_id}>纠正分类归属</button>}
+              </div>}
+              {perspective!=="branches"&&<div className="pc-between">
+                {perspective==="competition"&&<span>共同申请按各方分别计入</span>}
+                {canInspect&&<button className="pc-link" onClick={()=>inspect(perspective==="technology"?"evolution":"subjects")}>
+                  {perspective==="technology"?"查看技术演化":"比较主体与地域"} →</button>}
               </div>}
               {graphs.length>1&&<div className="pc-tabs wb-kinds" aria-label="图表指标">{graphs.map(k=><button key={k} aria-pressed={k===graph} onClick={()=>setChartKey(k)}>{graphNames[k]}</button>)}</div>}
               {perspective==="geography"&&!data?.country?.length?<p className="pc-box">当前样本缺少申请人来源信息，无法计算地域排名。</p>:
@@ -204,9 +230,6 @@ function DirectionEvidence({ item, open }: { item: Json; open: (id: string, dire
   if (!ids.length) return null;
   return <div className="actions direction-evidence">{ids.map((id, index) => <button type="button" key={id}
     className="text-button" onClick={() => open(id, item.id)}>查看专利 {evidence.get(id) || index + 1}</button>)}</div>;
-}
-function DirectionCard({ item, open, bring }: { item: Json; open: (id: string, directionId: string) => void; bring: (text: string) => void }) {
-  return <article className="direction-card" id={item.id}><div className="section-head"><h3>{item.title || item.direction}</h3><span className="status-chip">{item.priority || "待排序"} · 待验证</span></div><p className="small">{item.description}</p>{item.provenance && <p className="notice small">{item.provenance.label}</p>}{item.evidence?.map((value: Json, index: number) => <blockquote key={`${value.application_id}:${index}`}><p>{value.quote}</p><cite>{value.application_number}</cite></blockquote>)}<p className="small muted">样本支持 {item.support_count ?? item.supporting_application_ids?.length ?? 0} 条 · 外部补检尚未执行</p><details className="compact-details"><summary>依据、反例与推进条件</summary><Readable value={{ priority_reason: item.priority_reason, conditions: item.conditions, risks: item.risks, actions: item.actions, counterexample_search: item.counterexample_search }} /><DirectionEvidence item={item} open={open} /></details><button className="text-button" onClick={() => bring(`请围绕候选方向「${item.title || item.direction}」，复核支持原文、本地相近记录与推进条件。`)}>带入对话 →</button></article>;
 }
 function Coverage({ value }: { value?: Json }) { return value ? <><div className="coverage-strip">{[["total_count", "入选"], ["processed_count", "已处理"], ["classified_count", "已归类"], ["review_count", "待复核"], ["cached_count", "缓存复用"]].map(([key, label]) => value[key] !== undefined && <span key={key}>{label} <strong>{value[key]}</strong></span>)}</div>{value.counting_note && <p className="small muted">{value.counting_note}</p>}</> : null; }
 function Evidence({ ids }: { ids: string[] }) {

@@ -59,7 +59,7 @@ def _extract_batch(ctx, patents, model):
             "cached_count": len(patents) - len(pending)}
 
 
-def _taxonomy(ctx, extractions, generate_callable=None):
+def _taxonomy(ctx, extractions, generate_callable=None, *, fresh=False):
     version = prompt_version("semantic-taxonomy", TAXONOMY_PROMPT_VERSION)
     labels = taxonomy_labels(extractions)
     if not any(labels.values()):
@@ -71,14 +71,14 @@ def _taxonomy(ctx, extractions, generate_callable=None):
                         "model_options": getattr(get_settings(), "llm_extra_body", {}),
                         "prompt_version": version, "schema_version": SCHEMA_VERSION})
     with session_scope() as session:
-        cached = session.scalar(select(SemanticCache).where(SemanticCache.cache_key == cache_key))
+        cached = None if fresh else session.scalar(select(SemanticCache).where(SemanticCache.cache_key == cache_key))
         if cached:
             return cached.extraction
     dimension_keys = {dimension: _digest({"labels": values, "quotes": examples[dimension], "model": model, "dimension": dimension,
         "model_options": getattr(get_settings(), "llm_extra_body", {}), "prompt_version": version,
         "schema_version": SCHEMA_VERSION}) for dimension, values in labels.items()}
     with session_scope() as session:
-        dimension_cache = {row.cache_key: row.extraction for row in session.scalars(select(SemanticCache).where(
+        dimension_cache = {} if fresh else {row.cache_key: row.extraction for row in session.scalars(select(SemanticCache).where(
             SemanticCache.cache_key.in_(dimension_keys.values())))}
     results = {dimension: dimension_cache[key] for dimension, key in dimension_keys.items() if key in dimension_cache}
 
@@ -95,6 +95,11 @@ def _taxonomy(ctx, extractions, generate_callable=None):
             except AppError as exc:
                 errors.append(exc)
                 continue
+            if fresh:
+                results[dimension] = result
+                ctx.emit("analysis.progress", {"stage": "taxonomy", "completed_dimensions": len(results),
+                                               "total_dimensions": len(DIMENSIONS), "dimension": dimension})
+                continue
             # Each successful dimension survives failures in the other dimensions. Writes stay on the caller thread.
             with session_scope() as session:
                 key = dimension_keys[dimension]
@@ -108,6 +113,8 @@ def _taxonomy(ctx, extractions, generate_callable=None):
     if errors:
         raise errors[0]
     taxonomy = assemble_taxonomy(labels, results)
+    if fresh:
+        return taxonomy
     with session_scope() as session:
         saved = session.scalar(insert(SemanticCache).values(id=new_id(), cache_key=cache_key, text_sha256=labels_hash,
                         model=model, prompt_version=version, schema_version=SCHEMA_VERSION, extraction=taxonomy)
@@ -142,6 +149,8 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
                           "coverage": {"cached_count": cached_count, "model": source_model}}
         draft = analysis_draft(patents, classification, versions, publications)
         coverage = draft["summary"]["semantic"]
+        if taxonomy.get("hybrid"):
+            coverage["hybrid"] = taxonomy["hybrid"]
         if ctx.payload.get("external_agent"):
             coverage["agent"] = {"model": ctx.payload["agent_model"], "skill_version": ctx.payload["skill_version"]}
             if ctx.payload.get("extraction_source_run_id"):
@@ -203,7 +212,8 @@ def analyze(ctx):
         ctx.emit("analysis.progress", {"processed_count": len(extractions), "total_count": len(patents),
                                        "cached_count": cached_count, "stage": "extract"})
     taxonomy = ctx.step("semantic_taxonomy_" + prompt_version("semantic-taxonomy", TAXONOMY_PROMPT_VERSION) + "_" + _digest(extractions)[:16], lambda: _taxonomy(ctx, extractions))
-    assignments = _assign(extractions, taxonomy)
+    from app.hybrid_classification import resolve
+    assignments = resolve(ctx, patents, taxonomy, _assign(extractions, taxonomy), model_provider.chat)
     result = ctx.step("persist_semantic_analysis", lambda: _persist(ctx, patents, assignments, taxonomy, cached_count))
     ctx.emit("analysis.ready", result)
     return result

@@ -18,7 +18,7 @@ from test_agent_runtime import client, Director, _plan
 from test_portable_agent import source, extraction
 
 
-def managed_context(db_session, source, context_factory):
+def managed_context(db_session, source, context_factory, fresh=False):
     db_session.flush()
     db_session.expire_all()
     rows = agent_service._execute(db_session, "get_agent_context",
@@ -27,6 +27,7 @@ def managed_context(db_session, source, context_factory):
     patents = search_patents(db_session, source, {"scope_version_id": source.scope_version_id,
         "dataset_version_ids": [source.dataset_version_id]})["items"]
     return context_factory(source, "agent_analysis", {"external_agent": True, "semantic_execution": "parallel",
+        "fresh_classification": fresh,
         "extraction_prompt_version": prompt_version("semantic-extraction", PROMPT_VERSION),
         "agent_model": get_settings().llm_model, "skill_version": "1", "expected_revision": rows["revision"],
         "expected_analysis_id": rows["analysis_id"],
@@ -86,6 +87,10 @@ def test_parallel_batches_are_bounded_deduplicated_and_cached(db_session, source
     second = agent_semantics.analyze(managed_context(db_session, source, context_factory))
     assert second["cached_count"] == 50
     assert second["execution"]["model_requests"] == 0
+    uncached = agent_semantics.analyze(managed_context(db_session, source, context_factory, fresh=True))
+    assert uncached["cached_count"] == 0
+    assert uncached["execution"]["fresh_classification"] is True
+    assert uncached["execution"]["model_requests"] == first["execution"]["model_requests"]
 
 
 def test_cancelled_manual_checkpoints_are_reused_without_repeating_generation(db_session, source, context_factory, monkeypatch):

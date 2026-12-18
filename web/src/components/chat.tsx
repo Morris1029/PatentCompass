@@ -1,4 +1,5 @@
 "use client";
+import { patentCitation } from "@/lib/patent-citation";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { api, ApiError, Json, Page, post, refresh, statusLabel, useApi } from "@/lib/api";
@@ -201,7 +202,7 @@ export default function Chat({ project, conversationId, conversation, notices, m
     const applicationId = citation.application_id || citation.patent_id || citation.id;
     return <details key={`${applicationId || "reference"}:${i}`} className="compact-details"
       data-verified-fact={applicationId && (citation.abstract || citation.quote) ? citation.application_number : undefined}>
-      <summary>原文依据 {i + 1} · {citation.application_number || citation.title || "资料"}</summary>
+      <summary>{citation.application_number ? patentCitation(citation, i+1) : "原文依据 " + (i+1) + " · " + (citation.title || "资料")}</summary>
       <p className="small whitespace">{citation.quote || citation.text || citation.abstract}</p>
       {(citation.material_id || applicationId) && <button type="button" className="text-button" onClick={async () => {
         try {
@@ -235,7 +236,7 @@ export default function Chat({ project, conversationId, conversation, notices, m
     busy={blocked} reanswer={() => answerOperation()} select={messageId => answerOperation(undefined, messageId)} />;
   return <section ref={chat} className={`home-workbench ${hasConversation ? "has-conversation" : ""}`} aria-label="研究对话">
     <div ref={scroll} className="chat-scroll" role="region" aria-label="对话内容" tabIndex={0} onScroll={event => { const area = event.currentTarget; followBottom.current = area.scrollHeight - area.clientHeight - area.scrollTop < 80; setAtBottom(followBottom.current); }}><div ref={scrollContent} className="chat-scroll-content">
-    {conversation?.research && <div className="research-conversation-banner"><div><strong>{conversation.research.number ? `V${conversation.research.number} · ${conversation.research.main_conversation_id === conversationId ? "研究主对话" : "关联研究"}` : "新研究 · 准备中"}</strong><p>{conversation.research.status === "draft" ? "报告保存后自动分配版本号。如需补充信息，智能体会在对话中提示。" : "日常报告修改保存在本研究的修改记录中。"}</p></div>{(conversation.research.current_revision_id || conversation.research.current_version_id) && <button className="text-button" onClick={() => navigate({ view: "report", research: conversation.research_id, version: null, diff: null, anchor: null, message: null })}>查看报告 →</button>}</div>}
+    {conversation?.research && <div className="research-conversation-banner"><div><strong>{conversation.research.number ? `V${conversation.research.number} · ${conversation.research.main_conversation_id === conversationId ? "研究主对话" : "关联研究"}` : "新研究 · 准备中"}</strong>{conversation.research.status === "draft" && <p>保存报告后分配版本号</p>}</div>{(conversation.research.current_revision_id || conversation.research.current_version_id) && <button className="text-button" onClick={() => navigate({ view: "report", research: conversation.research_id, version: null, diff: null, anchor: null, message: null })}>查看报告 →</button>}</div>}
     {!allMessages.length && <section className="agent-welcome">
       <span className="welcome-mark" aria-hidden="true">✦</span><h1>从一个产业问题开始</h1>
       <p>{project ? "描述你要做的决策。可以先查证据，再决定是否写报告。" : "直接提问，首句会随新项目一起保存。需要专利数据时再确认范围。"}</p>
@@ -278,7 +279,7 @@ export default function Chat({ project, conversationId, conversation, notices, m
     <div className="chat-composer-dock">{hasConversation && (!atBottom || targetMessage) &&
       <div className="chat-jump-latest"><button type="button" className="btn secondary" onClick={jumpToLatest}>回到最新消息 ↓</button></div>}<form className="agent-composer" onSubmit={send} aria-busy={busy}>
       <div className="composer-context">
-      {project?.scope?.content?.fixed_selection && !project.active_runs?.some((run:Json)=>run.id===latest?.run_id) && !draft?.content && !draft?.selection && !draft?.reference && !patents.length && !attachments.length && !blocked &&
+      {project?.scope?.content?.fixed_selection && !conversation?.research?.current_revision_id && !conversation?.research?.current_version_id && !project?.current_report_version_id && !project.active_runs?.some((run:Json)=>run.id===latest?.run_id) && !draft?.content && !draft?.selection && !draft?.reference && !patents.length && !attachments.length && !blocked &&
         <div className="composer-attachments">{["完成语义分类","生成态势分析","生成布局计划","生成完整导航报告"].map(command=>
           <button type="button" className="text-button" key={command} onClick={()=>{setDraft(key,{content:command,submissionKey:undefined});textarea.current?.focus();}}>{command}</button>)}</div>}
       {draft?.reference && <div className="composer-quote"><div><span className="label">引用到对话 · 固定报告版本</span><p>{draft.reference.text.slice(0, 240)}</p></div><button type="button" className="icon-button" aria-label="移除报告引用" onClick={() => setDraft(key, { reference: undefined, submissionKey: undefined })}>×</button></div>}

@@ -151,3 +151,12 @@ body:has(.pc-drawer[open]) {overflow:hidden; }
   .workspace-shell .pc-primary > button::after { left: 5px; right: 5px; height: 3px; }
   .workspace-primary-nav .workspace-report-link { padding-inline: 6px; }
 }
+
+.patent-citation, .pc-patent span, .wb-patent summary { overflow-wrap:anywhere; line-height:1.75; }
+.pc-subject-summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:12px; margin:16px 0; }
+.pc-subject-summary button { display:grid; grid-template-columns:1fr auto; align-items:center; gap:6px; text-align:left; padding:14px 16px; color:inherit; background:#fff; border:1px solid var(--pc-line); border-radius:10px; }
+.pc-subject-summary button[aria-pressed=true], .pc-subject-summary button:hover { background:#edf7f4; border-color:var(--pc-green); }
+.pc-subject-summary strong { font-size:22px; color:var(--pc-green); }
+.pc-subject-summary small { grid-column:1/-1; line-height:1.55; }
+
+.wb-chart .pc-overflow .echart-large { min-width: 570px; }

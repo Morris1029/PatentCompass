@@ -1,6 +1,11 @@
 .pc-work { min-width:0; grid-template-columns:minmax(0,1fr); }
 .pc-work .workbench-panel {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;}
-.pc-work .pc-context select {background:#fff;min-width:0;}
+.pc-work .wb-history {margin-left:auto;}
+.pc-work .wb-history summary {cursor:pointer;color:#087464;font-weight:600;}
+.pc-work .wb-history[open] {width:100%;border-top:1px solid #c7ded8;padding-top:8px;}
+.pc-work .wb-history button {display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;width:100%;margin-top:5px;padding:10px 12px;background:white;border:1px solid transparent;border-radius:6px;color:inherit;text-align:left;}
+.pc-work .wb-history button span:last-child {margin-left:auto;color:#087464;}
+.pc-work .wb-history button:disabled,.pc-work .wb-history button:hover {border-color:#78b5aa;opacity:1;}
 .pc-work .workbench-analysis-tabs {margin:3px 0 0;}
 .pc-work .wb-patent summary::after {content:" ＋";color:#087464;font-size:12px;}
 .pc-work .wb-patent[open] summary::after {content:" －";}

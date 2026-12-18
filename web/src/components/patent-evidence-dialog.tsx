@@ -1,4 +1,5 @@
 "use client";
+import { patentCitation } from "@/lib/patent-citation";
 import { useState } from "react";
 import { useApi, type Json } from "@/lib/api";
 import { historicalEvidence, patentEvidencePath, patentReferenceBody, type DraftPatent, type PatentReference } from "@/lib/patent-evidence";
@@ -23,6 +24,7 @@ export default function PatentEvidenceDialog({ projectId, currentDatasetId, curr
     {!data && !error && <p role="status">正在读取专利原文…</p>}
     {data && <>
       {historical && <p className="notice">这条证据来自历史研究口径。引用时保留其原始数据版本和来源。</p>}
+      <p className="patent-citation">{patentCitation(data,1)}</p>
       <DataTable headings={["字段", "记录"]} rows={[
         ["申请号", data.application_number], ["申请日", data.application_date],
         ["申请人", data.applicants?.join("；")], ["IPC", data.ipc_codes?.join("；")],
