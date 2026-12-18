@@ -52,8 +52,12 @@ def _font(run, size, family):
 
 
 def build_docx(content, version_number, *, renderer=None, render_chart_callable=None,
-               default_layout=None, check_cancelled=lambda: None):
+               default_layout=None, check_cancelled=lambda: None, load_image_callable=None):
     """Render solely from a report version's deep snapshot, including chart options."""
+    if content.get("schema_version") == 2:
+        from .rich_rendering import build_rich_docx
+        return build_rich_docx(content, version_number, renderer=renderer, render_chart_callable=render_chart_callable,
+            default_layout=default_layout, check_cancelled=check_cancelled, load_image_callable=load_image_callable)
     defaults = DEFAULT_REPORT_LAYOUT if default_layout is None else default_layout
     layout = {**deepcopy(defaults), **content.get("layout", {})}
     margins = {**defaults["margins_inches"], **layout["margins_inches"]}

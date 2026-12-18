@@ -7,6 +7,8 @@ description: 由宿主模型逐条抽取专利基础要素、技术方法和应�
 
 专业推理由当前 Agent 完成。使用 `start_semantic_analysis` 等外部工具，不使用后端 `classify_patents` 代替推理。
 
+原系统内置宿主提供受控执行适配：一次 `start_semantic_analysis` 使用同一宿主模型、以下抽取及归并规则，在短上下文批次中并发完成，返回已完成状态；不通过主对话逐批往返。外部平台仍按下面的手动协议提交。普通探索或检索问答无需全量分类，先按证据问答交付初步线索。
+
 1. `get_agent_context` 取得确认范围、数据版本和 revision。以 project_id、可选 research_id、expected_revision、agent_model（实际宿主模型声明）、skill_version=`1` 开始分析。记录 run_id / batch_count。未确认范围或未绑定数据时先完成研究规划。
 2. 对每个 batch_index 从 `get_semantic_batch` 读取冻结标题、摘要和本批短 ID。已有 completed_batches 时只继续缺少的批次。以回执中的 next_batch_index 选择下一批；batch_status=completed 的批次不再提取或改写提交。固定 run_id 和范围不变时无需逐批重复读取项目上下文。
 3. 按 [extraction.md](references/extraction.md) 分析全部记录。`submit_semantic_batch` 的 request 为 `{run_id,batch_index,records}`；每条为 `{id,elements,methods,scenarios}`，标签为 `{label,field,quote,confidence}`。每个短 ID 恰好一次，三维度都提供；无依据用空数组。短 ID 仅在本批有效，不跨批复用结果。

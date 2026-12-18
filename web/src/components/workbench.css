@@ -1,0 +1,74 @@
+.pc-work { min-width:0; grid-template-columns:minmax(0,1fr); }
+.pc-work .workbench-panel {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;}
+.pc-work .pc-context select {background:#fff;min-width:0;}
+.pc-work .workbench-analysis-tabs {margin:3px 0 0;}
+.pc-work .wb-patent summary::after {content:" ＋";color:#087464;font-size:12px;}
+.pc-work .wb-patent[open] summary::after {content:" －";}
+.pc-work .pc-context label {min-width:0;}
+.pc-work .pc-box>p {margin:6px 0;line-height:1.8;}
+.pc-work .pc-box h3 {font-size:15px;font-weight:650;}
+.pc-work .wb-kinds,.pc-work .pc-tabs {width:fit-content;max-width:100%;flex-wrap:wrap;}
+.pc-work .wb-kinds {background:transparent;padding:0;gap:6px;}
+.pc-work .wb-kinds button {background:white;border:1px solid #d3e3e1;}
+.pc-work .wb-kinds button[aria-pressed=true] {background:#e3f4ef;color:#045e55;border-color:#82c7b6;}
+.pc-work .wb-run {position:relative;margin:0;}
+.wb-run summary {padding:7px 11px;border:1px solid #c6dbd8;background:#fff;border-radius:7px;}
+.wb-run[open] .pc-box {position:absolute;z-index:6;top:42px;right:0;width:min(245px,75vw);box-shadow:0 8px 26px #1939381c;display:grid;gap:12px;}
+.wb-chart .pc-bars button {grid-template-columns:minmax(0,1.4fr) minmax(0,1.6fr) 58px;}
+.wb-chart .pc-bars button span {overflow-wrap:anywhere;white-space:normal;line-height:1.45;}
+.wb-chart .pc-bars button[aria-pressed=true] {background:#ecf8f5;box-shadow:inset 3px 0 #087467;}
+.wb-years {display:flex;gap:5px;align-items:stretch;overflow-x:auto;margin:22px 0 8px;min-height:257px;background:repeating-linear-gradient(0deg,#fff 0 43px,#edf3f2 43px 44px);border-bottom:1px solid #dae7e6;}
+.wb-years button {min-width:42px;display:flex;flex:1;align-items:center;justify-content:flex-end;flex-direction:column;gap:8px;padding:8px 2px;color:#425963;font-size:12px;}
+.wb-years button i {width:68%;max-width:58px;background:#95d1c3;border-radius:5px 5px 0 0;}
+.wb-years button:hover,.wb-years button[aria-pressed=true] {color:#065f55;background:#e9f7f380;font-weight:650;}
+.wb-years button:hover i,.wb-years button[aria-pressed=true] i {background:#087366;}
+.pc-work .wb-patent {border-top:1px solid #e4ebeb;margin:0;padding:11px 0;}
+.pc-work .wb-patent summary {color:#172f3d;font-weight:600;overflow-wrap:anywhere;line-height:1.55;list-style:none;}
+.pc-work .wb-patent summary:hover {color:#007468;}
+.pc-work .wb-patent summary small {display:block;font:12px/1.7 Consolas,monospace;color:#087464;}
+.wb-patent p {margin-top:6px;line-height:1.8;}
+.wb-plan,.wb-datasets {display:grid;grid-template-columns:minmax(244px,31%) minmax(0,1fr);gap:16px;align-items:start;}
+.pc-work .wb-picks {display:grid;min-width:0;grid-template-columns:minmax(0,1fr);gap:6px;padding:14px;max-height:600px;overflow:auto;}
+.wb-picks h2 {padding:4px 8px 8px;}
+.wb-picks button {text-align:left;display:grid;gap:4px;line-height:1.55;padding:12px;border-radius:8px;background:#f7f9fa;overflow-wrap:anywhere;border:1px solid transparent;}
+.wb-picks button b {font-size:14px;font-weight:600;}
+.pc-work .wb-picks small {font-size:12px;}
+.wb-picks button[aria-pressed=true],.wb-picks button:hover {background:#ecf8f4;border-color:#8fcabd;}
+.wb-picks button[aria-pressed=true] :is(b,small) {color:#056357;}
+.pc-work .wb-brief,.pc-work .wb-info {padding:clamp(17px,2vw,30px);overflow-wrap:anywhere;}
+.pc-work :is(.wb-brief,.wb-info) h2 {font-size:20px;margin:12px 0 6px;}
+.pc-work :is(.wb-brief,.wb-info) h3 {margin:20px 0 12px;padding-top:18px;border-top:1px solid #e1eceb;}
+.wb-brief .direction-evidence,.wb-brief .btn {margin-top:14px;}
+.wb-phases {list-style:none;margin:0;padding:0;display:grid;gap:12px;}
+.wb-phases li {display:flex;gap:14px;padding:14px;border-radius:8px;background:#f4f8f8;}
+.wb-phases li>span {font-size:19px;font-weight:600;color:#097368;}
+.wb-phases h4 {font-size:15px;margin:0;}
+.pc-work .wb-phases li p {margin:5px 0;line-height:1.7;}
+.wb-brief blockquote {background:#eff7f5;padding:12px 16px;font-size:13px;border-left:3px solid #8cc9b7;margin:12px 0;}
+.wb-totals {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-radius:10px;background:#f3f8f7;padding:18px 12px;margin:20px 0;}
+.wb-totals div {text-align:center;color:#536e78;font-size:12px;}
+.wb-totals b {display:block;color:#103c42;font-size:clamp(17px,2vw,25px);font-variant-numeric:tabular-nums;}
+.wb-totals div+div {border-left:1px solid #d8e6e5;}
+.wb-meter {display:grid;grid-template-columns:68px minmax(32px,1fr) max-content;align-items:center;gap:13px;margin:14px 0;font-size:13px;}
+.wb-meter progress {display:block;width:100%;height:10px;accent-color:#057768;border:0;border-radius:5px;overflow:hidden;}
+.wb-meter progress::-webkit-progress-bar {background:#edf4f4;}
+.wb-meter progress::-webkit-progress-value {background:#249887;}
+.wb-info .btn {margin-top:15px;}
+.wb-import .import-panel {display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;margin:12px 0;}
+.pc-work .compact-details {min-width:0;overflow-wrap:anywhere;}
+.pc-work .pc-box {overflow-wrap:anywhere;}
+@media(max-width:1020px) {
+  .wb-plan,.wb-datasets {grid-template-columns:minmax(0,1fr);}
+  .pc-work .wb-picks {max-height:245px;}
+  .wb-chart .pc-proof {position:static;}
+}
+@media(max-width:600px) {
+  .wb-years {gap:3px;}
+  .wb-years button {min-width:35px;font-size:11px;}
+  .pc-work .workbench-panel {gap:12px;}
+  .pc-work .wb-picks {max-height:208px;}
+  .pc-work .wb-kinds {gap:3px;}
+  .wb-meter {gap:6px;font-size:12px;}
+  .pc-work .wb-picks button {padding:8px 10px;}
+  .pc-work .wb-phases li {gap:9px;padding:10px;}
+}

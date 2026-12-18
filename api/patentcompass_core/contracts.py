@@ -80,9 +80,16 @@ class ReportDocument(BaseModel):
     layout: dict = Field(default_factory=dict)
     blocks: list[dict] = Field(default_factory=list)
     source: dict = Field(default_factory=dict)
+    schema_version: int = 1
+    document: dict | None = None
+    assets: dict = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def valid_blocks(self):
+        if self.schema_version == 2:
+            from .report_document import canonical_content
+            value = canonical_content(self.document, assets=self.assets)
+            self.title, self.document, self.blocks = value["title"], value["document"], value["blocks"]
         identifiers = []
         for block in self.blocks:
             if not isinstance(block.get("id"), str) or not block["id"]:
@@ -103,6 +110,9 @@ class ReportDocument(BaseModel):
             elif kind == "chart":
                 if not isinstance(block.get("chart"), dict) or not isinstance(block["chart"].get("option"), dict):
                     raise ValueError("报告图表需要冻结的 chart.option")
+            elif kind in {"diagram", "image"} and self.schema_version == 2:
+                if not isinstance(block.get("asset"), dict) or not block["asset"].get("file_id"):
+                    raise ValueError("报告结构图或图片需要冻结的文件资产")
             else:
                 raise ValueError("不支持的报告正文块类型")
         if len(set(identifiers)) != len(identifiers):

@@ -1,110 +1,161 @@
 .workspace-business { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 .workspace-view-chat .workspace-business { flex: 1 1 0; overflow: hidden; }
 .workspace-business[hidden] { display: none; }
-.sidebar-account { position: relative; flex: 0 0 auto; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
-.account-trigger { display: flex; align-items: center; gap: 11px; width: 100%; border: 0; padding: 10px 8px; border-radius: 10px; background: transparent; text-align: left; color: var(--ink); cursor: pointer; }
-.account-trigger:hover, .account-trigger[aria-expanded="true"] { background: #e6f3ef; }
-.account-avatar { display: grid; place-items: center; width: 36px; height: 36px; flex-shrink: 0; border: 1px solid #c7e0d8; border-radius: 50%; background: #e3f2ed; color: #29755f; }
-.account-label { display: grid; gap: 3px; min-width: 0; }
-.account-label strong { font-size: 13px; font-weight: 600; }
-.account-label small, .account-identity small { color: var(--muted); font-size: 11px; }
-.account-chevron { margin-left: auto; color: var(--muted); }
-.account-menu { position: absolute; bottom: calc(100% + 8px); left: 0; width: 232px; padding: 7px; border: 1px solid var(--line); border-radius: 12px; background: white; box-shadow: 0 10px 35px #18344820; z-index: 35; }
-.account-identity { display: grid; gap: 5px; padding: 10px; border-bottom: 1px solid var(--line); margin-bottom: 5px; overflow-wrap: anywhere; }
-.account-identity strong { font-size: 13px; }
-.account-menu > button { display: flex; justify-content: space-between; width: 100%; padding: 11px 10px; border: 0; border-radius: 7px; text-align: left; background: transparent; color: var(--ink); cursor: pointer; }
-.account-menu > button:hover { background: #eef7f3; }
-.sidebar-is-collapsed .account-label, .sidebar-is-collapsed .account-chevron { display: none; }
-.sidebar-is-collapsed .account-trigger { padding: 7px 0; justify-content: center; }
-.management-page { width: 100%; max-width: 1440px; margin: 0 auto; padding: 36px; color: var(--ink); min-width: 0; }
-.management-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
-.management-eyebrow { color: #5e8b7b; letter-spacing: .13em; font-size: 10px; font-weight: 650; }
-.management-heading h1 { margin: 9px 0 7px; font-size: 28px; letter-spacing: -.02em; }
-.management-heading p { color: var(--muted); font-size: 13px; margin: 0; }
-.management-tabs { display: flex; gap: 6px; padding-bottom: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--line); overflow-x: auto; }
-.management-tabs button { padding: 9px 18px; flex-shrink: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; }
-.management-tabs button:hover { background: #f0f6f3; }
-.management-tabs button[aria-current="page"] { background: #dfefe7; color: #176749; font-weight: 650; }
-.management-content { display: grid; gap: 18px; min-width: 0; }
-.management-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 21px 23px; min-width: 0; }
-.management-card h3, .management-card-heading h3 { margin: 0; font-size: 15px; }
-.management-card > p { line-height: 1.8; margin-bottom: 0; }
-.management-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
-.management-card-heading > button { flex-shrink: 0; }
-.management-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
-.management-metrics .management-card { display: grid; gap: 15px; }
-.management-metrics span { font-size: 12px; color: var(--muted); }
-.management-metrics strong { font-size: 31px; color: #196d50; font-weight: 600; }
-.management-source, .management-hash { overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
-.management-hash { font-family: ui-monospace, monospace; line-height: 1.7; }
-.management-code { max-width: 100%; max-height: 560px; overflow: auto; padding: 17px; margin: 15px 0 0; background: #f6f9f8; border: 1px solid #e7eeeb; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.85 ui-monospace, SFMono-Regular, Consolas, monospace; tab-size: 2; }
-.management-badge { display: inline-block; flex-shrink: 0; white-space: nowrap; padding: 4px 8px; border-radius: 5px; color: #3d7460; background: #edf5f0; font-size: 11px; font-weight: 500; }
-.management-tool-list { display: grid; gap: 10px; }
-.management-search { max-width: 460px; }
-.tool-card { padding: 17px 21px; }
-.management-page summary { cursor: pointer; font-size: 13px; }
-.tool-card summary { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
-.tool-card summary > span:first-child { min-width: 0; display: grid; gap: 7px; }
-.tool-card summary strong { font: 600 12px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; }
-.tool-card summary small { color: var(--muted); font-size: 12px; line-height: 1.7; }
-.management-split { display: grid; grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); gap: 20px; align-items: start; }
-.management-selection { display: grid; gap: 8px; }
-.management-selection > button { display: grid; gap: 8px; padding: 15px; border: 1px solid var(--line); border-radius: 9px; background: white; text-align: left; cursor: pointer; min-width: 0; }
-.management-selection > button[aria-current] { border-color: #a2cdbb; background: #edf6f1; }
-.management-selection strong { font: 600 12px/1.6 ui-monospace, monospace; overflow-wrap: anywhere; color: #26674d; }
-.management-selection small { color: var(--muted); font-size: 12px; line-height: 1.8; }
-.management-detail { min-width: 0; }
-.management-reference-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
-.management-reference-nav .btn { font-size: 11px; }
-.management-filters { display: grid; grid-template-columns: minmax(180px, 360px) minmax(140px, 200px); gap: 15px; }
-.management-runs { display: grid; gap: 8px; }
-.management-runs > button { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 18px; border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 17px 20px; cursor: pointer; text-align: left; }
-.management-runs > button:hover, .management-runs > button.selected { border-color: #a4cdbb; background: #f3f9f5; }
-.management-runs > button > span { display: grid; gap: 7px; min-width: 0; }
-.management-runs > button > span:last-child { text-align: right; flex-shrink: 0; justify-items: end; }
-.management-runs strong { font-size: 13px; overflow-wrap: anywhere; }
-.management-runs small { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
-.management-run-detail { display: grid; gap: 18px; min-width: 0; margin-top: 6px; }
-.management-run-detail .document-card { margin-top: 15px; }
-.management-child { display: grid; gap: 7px; border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; }
-.management-child > button { text-align: left; }
-.management-artifacts { display: flex; flex-wrap: wrap; gap: 15px; margin: 16px 0; }
-.management-timeline { list-style: none; padding: 0; margin: 22px 0 0; }
-.management-timeline li { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 22px; padding: 0 0 22px; }
-.management-timeline time { font-size: 10px; color: var(--muted); padding-top: 3px; line-height: 1.7; }
-.management-timeline li > div { border-left: 2px solid #d4e8dd; padding-left: 18px; min-width: 0; }
-.management-timeline strong { font-size: 12px; display: block; }
-.management-timeline small { font-size: 11px; color: var(--muted); display: block; margin: 6px 0; }
-.management-event-name { display: block; font: 11px/1.7 ui-monospace, monospace; overflow-wrap: anywhere; margin: 6px 0; }
-.management-timeline summary { color: var(--muted); font-size: 10px; }
-.management-page button:focus-visible, .account-trigger:focus-visible, .account-menu button:focus-visible { outline: 2px solid #008776; outline-offset: 3px; }
-@media (max-width: 900px) {
-  .management-page { padding: 28px 22px; }
-  .management-split { grid-template-columns: minmax(190px, 230px) minmax(0, 1fr); }
+.sidebar-account { position: relative; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
+.account-control { flex: 1; min-width: 0; }
+.account-trigger { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px; border-radius: 10px; color: var(--ink); }
+.account-trigger:hover, .account-trigger[aria-expanded=true], .workspace-notice-button:hover { background: #e6f3ef; color: #006f63; }
+.account-avatar { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border: 1px solid #c1e1dc; border-radius: 50%; background: #ddf2ed; color: #00796b; }
+.account-label { font-size: 14px; font-weight: 600; }
+.account-chevron { margin-left: auto; color: #597276; transform: rotate(-90deg); }
+.account-trigger[aria-expanded=true] .account-chevron { transform: rotate(90deg); }
+.account-menu { position: absolute; bottom: calc(100% + 6px); left: 0; width: max(100%, 208px); padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: white; box-shadow: 0 6px 25px #173f4920; z-index: 35; }
+.account-menu > button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 11px; border-radius: 7px; color: var(--ink); font-size: 14px; }
+.account-menu svg:first-child { color: #007565; }
+.account-menu svg:last-child { margin-left: auto; }
+.account-menu > button:is(:hover, :focus-visible) { background: #eef7f3; }
+.workspace-notice-button { position: relative; display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 10px; color: #435d66; }
+.workspace-notice-button .conversation-unread { position: absolute; right: 7px; top: 7px; box-shadow: 0 0 0 2px #f8fafb; }
+@media (min-width: 721px) {
+  .sidebar-is-collapsed .sidebar-account { flex-direction: column-reverse; gap: 4px; }
+  .sidebar-is-collapsed .account-control { width: 40px; }
 }
-@media (max-width: 760px) {
-  .management-page { padding: 65px 16px 30px; }
-  .management-heading { align-items: start; flex-direction: column; gap: 17px; margin-bottom: 20px; }
-  .management-heading h1 { font-size: 25px; }
-  .management-heading .actions { width: 100%; }
-  .management-tabs { gap: 2px; }
-  .management-tabs button { padding: 9px 15px; }
-  .management-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .management-card { padding: 17px; }
-  .management-metrics strong { font-size: 27px; }
-  .management-split { grid-template-columns: minmax(0, 1fr); }
-  .management-selection { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .management-selection > button { padding: 11px; }
+.management-page.pc { max-width: 1540px; padding-top: 30px; gap: 20px; }
+.management-tabs { position: sticky; top: 0; z-index: 3; background: #f7fbfc; display: flex; gap: 24px; border-bottom: 1px solid var(--pc-line); }
+.management-tabs button { display: inline-flex; align-items: center; gap: 7px; color: var(--pc-secondary); padding: 10px 0 12px; font-size: 14px; white-space: nowrap; border-bottom: 3px solid transparent; }
+.management-tabs button:is(:hover,[aria-current]) { color: var(--pc-green); }
+.management-tabs button[aria-current] { border-color: var(--accent); font-weight: 650; }
+.management-card { background: white; border: 1px solid var(--pc-line); border-radius: 13px; padding: 20px 22px; min-width: 0; overflow-wrap: anywhere; }
+.management-card h3 { font-size: 16px; }
+.management-page .management-card > p { line-height: 1.65; margin-top: 5px; }
+.management-page .management-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+.management-card-heading .pc-link { display: inline-flex; align-items: center; gap: 5px; }
+.management-card-heading .pc-actions { gap: 15px; }
+.management-page small { font-size: 12px; color: var(--pc-secondary); }
+.management-overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.14fr); gap: 16px; }
+.run-summary { display: flex; flex-direction: column; }
+.run-strip { display: flex; margin: auto 0; padding: 24px 0 18px; gap: 3px; }
+.run-strip span { background: var(--state); height: 13px; border-radius: 3px; }
+.management-page [data-status] { --state: #66787f; --badge: #eef2f4; --text: #516971; }
+.management-page [data-status=succeeded] { --state: #169783; --badge: #e6f6f1; --text: #006a59; }
+.management-page [data-status=failed] { --state: #d76658; --badge: #fff0ec; --text: #aa382f; }
+.management-page [data-status=waiting_input], .management-page [data-status=cancelling] { --state: #d59321; --badge: #fff6df; --text: #8d5211; }
+.management-page [data-status=running], .management-page [data-status=queued] { --state: #548ad1; --badge: #eaf3ff; --text: #295e9d; }
+.management-status, .management-badge { display: inline-flex; gap: 6px; align-items: center; justify-self: start; width: fit-content; color: var(--text, #31655d); background: var(--badge, #eaf5f2); border-radius: 6px; font-size: 12px; padding: 4px 9px; white-space: nowrap; }
+.management-status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--state); }
+.run-summary-links { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; margin-bottom: auto; }
+.run-summary-links button { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 7px; padding: 12px; background: #f6fafa; border-radius: 8px; text-align: left; }
+.run-summary-links button:hover, .config-links button:hover { background: #edf7f4; }
+.run-summary-links .management-status { padding: 0; background: none; font-size: 13px; }
+.run-summary-links strong { font-size: 24px; font-weight: 600; }
+.run-summary-links svg, .management-runs svg, .tool-card svg { color: #638385; }
+.runtime-models { display: flex; gap: 8px 24px; flex-wrap: wrap; margin-top: 12px; }
+.runtime-models > div { display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; }
+.runtime-models span { font-size: 11px; color: var(--pc-secondary); }
+.config-links { display: flex; flex-wrap: wrap; gap: 5px 12px; margin: 12px 0; border-top: 1px solid var(--line); padding-top: 10px; }
+.config-links button { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; font-size: 13px; color: var(--pc-secondary); }
+.config-links strong { font-size: 17px; color: var(--pc-green); }
+.management-filters { display: flex; gap: 10px 20px; flex-wrap: wrap; align-items: center; margin-top: 16px; }
+.management-filters label { display: flex; gap: 8px; align-items: center; white-space: nowrap; }
+.management-filters label:first-child { flex: 0 1 330px; min-width: 0; }
+.management-filters select { flex: 1; min-width: 0; }
+.management-runs { margin-top: 16px; }
+.management-runs > * { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, .56fr) minmax(100px,.4fr) 156px 16px; gap: 14px; align-items: center; padding: 12px 14px; width: 100%; text-align: left; }
+.management-runs .run-columns { padding-block: 9px; background: #f1f7f7; border-radius: 7px; font-size: 12px; color: #506970; }
+.management-runs > button { border-bottom: 1px solid var(--line); font-size: 13px; }
+.management-runs > button:last-child { border-bottom: none; padding-bottom: 8px; }
+.management-runs > button:is(:hover,.selected) { background: #f0f9f7; }
+.run-project { display: grid; gap: 2px; min-width: 0; }
+.run-project strong { font-weight: 600; font-size: 14px; }
+.management-runs time { color: var(--pc-secondary); font-size: 12px; }
+.run-paging { margin-top: 14px; justify-content: flex-end; }
+.app-modal:has(.management-run-detail) { width: min(810px, calc(100vw - 28px)); background: #f5faf9; }
+.management-run-detail { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; font-size: 14px; }
+.management-run-detail .document-card { margin-top: 15px; }
+.management-child { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; }
+.management-child > button { text-align: left; }
+.management-artifacts { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0; }
+.management-timeline { list-style: none; padding: 0; margin: 20px 0 0; }
+.management-timeline li { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 16px; }
+.management-timeline time { font-size: 12px; color: var(--pc-secondary); }
+.management-timeline li > div { position: relative; border-left: 2px solid #d4e8e4; padding: 0 0 17px 18px; min-width: 0; }
+.management-timeline li > div::before { content: ""; position: absolute; left: -5px; top: 5px; width: 8px; height: 8px; background: #219784; border-radius: 50%; }
+.management-timeline li:last-child > div { padding-bottom: 0; }
+.management-timeline strong { font-size: 14px; display: block; }
+.management-timeline small { display: block; margin: 4px 0; }
+.management-event-name { display: block; font: 12px/1.7 ui-monospace, monospace; overflow-wrap: anywhere; margin: 4px 0; }
+.management-event-name:empty, .management-timeline small:empty { display: none; }
+.management-page summary { cursor: pointer; color: var(--pc-green); font-size: 13px; }
+.management-page summary:hover { color: #005249; }
+.document-origin { margin-top: 8px; }
+.management-page .management-hash, .management-page .management-source { overflow-wrap: anywhere; color: var(--pc-secondary); font-size: 12px; margin-top: 6px; }
+.management-hash { font-family: ui-monospace, monospace; }
+.management-code { max-width: 100%; max-height: min(620px, 60dvh); overflow: auto; padding: 16px; margin: 12px 0 0; background: #f6f9f9; border: 1px solid #e7eeeb; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.8 ui-monospace, SFMono-Regular, Consolas, monospace; tab-size: 2; }
+.management-split { display: grid; grid-template-columns: minmax(200px, 28%) minmax(0,1fr); gap: 16px; align-items: start; }
+.management-selection { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; }
+.management-selection > button { display: grid; gap: 5px; padding: 13px 15px; border: 1px solid var(--pc-line); border-radius: 9px; background: white; text-align: left; min-width: 0; }
+.management-selection > button:is([aria-current],:hover) { border-color: #80c7b4; background: #ecf8f4; }
+.management-selection strong, .tool-card strong { overflow-wrap: anywhere; color: var(--pc-green); }
+.tool-card strong { font: 600 13px/1.55 ui-monospace, monospace; }
+.management-detail { min-width: 0; }
+.management-reference-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.management-page .management-reference-nav button.btn { font-size: 12px; }
+.management-page .management-search { justify-content: flex-start; }
+.management-search label { position: relative; min-width: 0; flex: 1 1 220px; max-width: 420px; }
+.management-search small { margin-left: auto; }
+.management-search svg { position: absolute; left: 12px; top: 10px; }
+.management-page .management-search input[type=search] { width: 100%; padding-left: 38px; }
+.management-tool-list { display: grid; grid-template-columns: minmax(0,1fr); gap: 9px; }
+.tool-card { padding: 14px 18px; }
+.tool-card summary { display: flex; align-items: center; gap: 14px; }
+.tool-card summary > span:first-child { min-width: 0; flex: 1; display: grid; gap: 4px; }
+.tool-card[open] svg { transform: rotate(90deg); }
+.management-page pre:focus-visible { outline: 2px solid var(--accent); }
+.management-page :is(.management-card, .tool-card summary, .management-runs > button) { scroll-margin-top: 60px; }
+@media (max-width: 1150px) {
+  .management-overview { grid-template-columns: minmax(0,1fr); }
+  .management-tabs { gap: 16px; }
+  .management-card { padding: 16px; }
+  .management-runs > * { gap: 8px; padding-inline: 8px; }
+}
+@media (max-width: 980px) {
+  .management-tabs { gap: 5px; justify-content: space-between; }
+  .management-tabs button { font-size: 13px; }
+  .management-tabs button svg { display: none; }
+  .run-columns, .management-runs .run-columns { display: none; }
+  .management-runs > button { grid-template-columns: minmax(0,1fr) auto; gap: 5px; padding-inline: 0; }
+  .management-runs > button > svg { display: none; }
+  .management-runs time { text-align: right; }
+  .management-runs .management-status { grid-column: 2; grid-row: 1; justify-self: end; }
+  .management-split { grid-template-columns: minmax(0,1fr); }
+  .management-selection { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .management-selection small { display: none; }
-  .management-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .management-runs > button { align-items: start; padding: 14px; gap: 12px; }
-  .management-runs > button > span:last-child { max-width: 105px; }
-  .tool-card summary { align-items: start; flex-direction: column; gap: 10px; }
-  .management-timeline li { grid-template-columns: minmax(0, 1fr); gap: 7px; }
-  .management-code { padding: 13px; font-size: 11px; }
-  .sidebar-is-collapsed .account-label { display: grid; }
-  .sidebar-is-collapsed .account-chevron { display: initial; }
-  .sidebar-is-collapsed .account-trigger { padding: 10px 8px; justify-content: start; }
+}
+@media (max-width: 720px) {
+  .management-page.pc { padding: 14px 12px 32px; gap: 14px; }
+  .management-page.pc .management-heading { padding-top: 2px; }
+  .management-page.pc .management-heading h1 { margin-left: 46px; }
+  .management-page .management-heading p { margin-top: 8px; }
+  .workspace-view-management .mobile-nav-toggle.icon-button { position: absolute; }
+  .management-page .management-tabs button { font-size: 12px; }
+  .management-card { padding: 14px; }
+  .management-overview { gap: 12px; }
+  .management-filters { gap: 8px; }
+  .management-filters label:first-child { flex-basis: 100%; }
+  .runtime-models { gap: 4px; flex-direction: column; }
+  .config-links { gap: 4px; justify-content: space-between; }
+  .config-links button { gap: 4px; padding: 2px; font-size: 12px; }
+  .config-links strong { font-size: 15px; }
+  .run-strip { padding: 15px 0; }
+  .run-summary-links button { padding: 7px; gap: 4px; }
+  .run-summary-links strong { font-size: 20px; }
+  .management-selection > button { padding: 9px; }
+  .management-selection strong { font-size: 13px; }
+  .tool-card summary { display: grid; grid-template-columns: minmax(0,1fr) 16px; gap: 8px; }
+  .tool-card summary svg { grid-area: 1 / 2; }
+  .management-timeline li { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .management-code { padding: 11px; font-size: 12px; }
+  .management-page .modal-body { padding: 10px; }
 }
 
 .strategy-phases { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px; margin: 20px 0; }

@@ -37,7 +37,7 @@ export function normalizeReport(content: ReportValue): NormalizedReport {
   const layoutFields: [string, string, string][] = [["paper_size", "纸张", ""], ["page_width_inches", "页面宽度", " 英寸"], ["page_height_inches", "页面高度", " 英寸"], ["font_family", "正文字体", ""], ["body_font_pt", "正文字号", " 磅"], ["chart_width_inches", "图表最大宽度", " 英寸"]];
   for (const [key, label, unit] of layoutFields) if (layout[key] !== undefined) append(`${label}：${text(layout[key])}${unit}`, "layout");
   for (const [key, label] of Object.entries({ top: "上", bottom: "下", left: "左", right: "右" })) if (layout.margins_inches?.[key] !== undefined) append(`${label}页边距：${text(layout.margins_inches[key])} 英寸`, "layout");
-  for (const block of content.blocks || []) {
+  for (const block of content.comparison_blocks || content.blocks || []) {
     append("", "separator", block.id);
     if (block.type === "heading") append(`${block.level || 1} 级标题：${text(block.text)}`, "heading", block.id);
     else if (block.type === "paragraph") append(block.text || "（空段落）", "paragraph", block.id);
@@ -59,13 +59,32 @@ export function normalizeReport(content: ReportValue): NormalizedReport {
       if (block.caption) append(`图表说明：${text(block.caption)}`, "chart", block.id);
       append(`图表排版：宽度 ${block.layout?.width_percent || 100}%；${alignment[block.layout?.alignment || "center"] || "居中"}`, "chart", block.id);
       if (chart.interpretation?.text) append(`图表解读：${text(chart.interpretation.text)}`, "chart", block.id);
+    } else if (block.type === "diagram") {
+      append(`结构图：${block.caption || block.spec?.title || "研究结构图"}`, "diagram", block.id);
+      for (const node of block.spec?.nodes || []) append(`${node.label}：${node.text || ""}`, "diagram", block.id);
+      const names = new Map((block.spec?.nodes || []).map((node: ReportValue) => [node.id, node.label]));
+      for (const edge of block.spec?.edges || []) append(`${names.get(edge.source) || edge.source} → ${names.get(edge.target) || edge.target}${edge.label ? `：${edge.label}` : ""}`, "diagram", block.id);
+    } else if (block.type === "image") {
+      append(`插画：${block.caption || "AI 生成示意图"}`, "image", block.id);
+      append(`图片内容：${block.asset?.sha256 || "未记录"}`, "image", block.id);
+      if (block.asset?.generation?.prompt) append(`图片描述：${block.asset.generation.prompt}`, "image", block.id);
     } else append(block.text || block.title || "其它报告内容", "content", block.id);
+    const formats: string[] = [];
+    const inspect = (node: ReportValue) => {
+      for (const mark of node.marks || []) if (mark.type === "underline" || block.type === "table") {
+        const label: Record<string, string> = { bold: "加粗", italic: "斜体", underline: "下划线", strike: "删除线", code: "代码", link: "链接" };
+        formats.push(`${label[mark.type] || mark.type}“${node.text || ""}”`);
+      }
+      for (const child of node.content || []) inspect(child);
+    };
+    if (block.rich_text) inspect(block.rich_text);
+    if (formats.length) append(`文字格式：${formats.join("；")}`, "format", block.id);
   }
   return { text: lines.map(line => line.text).join("\n") + "\n", lines };
 }
 
 export function reportChangeSummary(before: ReportValue, after: ReportValue): ReportChangeSummary {
-  const oldBlocks: ReportValue[] = before.blocks || [], newBlocks: ReportValue[] = after.blocks || [];
+  const oldBlocks: ReportValue[] = before.comparison_blocks || before.blocks || [], newBlocks: ReportValue[] = after.comparison_blocks || after.blocks || [];
   const oldById = new Map(oldBlocks.map(block => [block.id, block])), newById = new Map(newBlocks.map(block => [block.id, block]));
   return {
     title: Number(before.title !== after.title),
@@ -104,7 +123,7 @@ export function buildReportComparison(previous: ReportValue, current: ReportValu
   const summary = reportChangeSummary(previous.content || {}, current.content || {});
   const changes = hunks.flatMap(hunk => hunk.changes);
   const oldBlocks: ReportValue[] = previous.content?.blocks || [], newBlocks: ReportValue[] = current.content?.blocks || [];
-  const chartIds = new Set([...oldBlocks, ...newBlocks].filter(block => block.type === "chart").map(block => block.id));
+  const chartIds = new Set([...oldBlocks, ...newBlocks].filter(block => ["chart", "diagram", "image"].includes(block.type)).map(block => block.id));
   const charts = [...chartIds].map(id => ({ id, previous: oldBlocks.find(block => block.id === id), current: newBlocks.find(block => block.id === id) })).filter(pair => !sameReportValue(pair.previous, pair.current));
   return { before, after, hunks, summary, changeCount: Object.values(summary).reduce((sum, count) => sum + count, 0), insertedLines: changes.filter(change => change.type === "insert").length, deletedLines: changes.filter(change => change.type === "delete").length, charts, ...inlineReportRanges(hunks, before, after) };
 }

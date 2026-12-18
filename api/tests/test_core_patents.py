@@ -13,8 +13,8 @@ from patentcompass_core.contracts import CapabilityError
 from patentcompass_core.documents import parse_docx
 from patentcompass_core.parsing import HEADERS, parse_supplement, parse_workbook
 from patentcompass_core.retrieval import keyword_groups, search_patents
-from patentcompass_core.semantics import classify_patents, validate_extraction
-from patentcompass_core.statistics import compute_statistics
+from patentcompass_core.semantics import classify_patents, extract_records, group_dimension, validate_extraction
+from patentcompass_core.statistics import compute_statistics, geography_view
 
 
 def patent(record_id="a", **changes):
@@ -44,6 +44,17 @@ print(json.dumps(result))
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["summary"]["yearly"] == [{"year": 2024, "count": 1}]
+
+
+def test_geography_distinguishes_office_from_origin_and_counts_coverage_once():
+    geo = {"provinces": ["美国 · CA", "美国 · CA", "美国 · MI"], "cities": [], "offices": ["US"]}
+    records = [patent(raw_record={"_geo": geo}, countries=["美国", "日本"]), patent("b", countries=[])]
+    view = geography_view(compute_statistics(records)["summary"])
+    assert view["provinces_coverage"] == 1 and view["cities_coverage"] == 0
+    assert view["provinces"] == [{"name": "美国 · CA", "count": 1}, {"name": "美国 · MI", "count": 1}]
+    assert view["offices"] == [{"name": "US", "count": 1}]
+    assert len(view["country"]) == 2 and set(view["unavailable"]) == {"protection", "family"}
+    assert "province" in geography_view(compute_statistics(records[1:])["summary"])["unavailable"]
 
 
 def test_statistics_count_applications_and_distinct_labels_with_original_sources():
@@ -130,6 +141,8 @@ def test_invalid_vector_inputs_fail_explicitly(embeddings, query, code):
 
 def semantic_model(messages):
     payload = json.loads(messages[-1]["content"])
+    if "0" in payload:
+        return {"content": json.dumps({"labels": {k: "相机" for k,v in payload.items() if v["label"] == "Camera"}})}
     if "records" in payload:
         labels = {"elements": ("Camera", "camera"), "methods": ("Landing", "autonomous landing"),
                   "scenarios": ("Moving platform", "moving platform")}
@@ -145,6 +158,7 @@ def test_classification_reuses_evidence_rules_and_reports_local_direction_bounda
     assert result["coverage"]["classified_count"] == 2
     assert result["coverage"]["review_count"] == 0
     assert result["assignments"]["a"]["assignment"]["evidence"][0]["quote"] == "camera"
+    assert result["assignments"]["a"]["assignment"]["evidence"][0]["label"] == "相机"
     assert result["directions"][0]["support_count"] == 2
     assert result["directions"][0]["external_validation"]["status"] == "not_performed"
     json.dumps(result)
@@ -157,6 +171,85 @@ def test_unverified_or_low_confidence_quotes_do_not_enter_theme_counts():
     assert extraction["elements"] == [] and extraction["methods"] == []
     assert "elements:unverified_evidence" in extraction["review_reasons"]
     assert "methods:low_confidence" in extraction["review_reasons"]
+
+
+@pytest.mark.parametrize("source,anchor,confidence,accepted", [
+    ("a1", "camera", .88, True), ("a1", "fabricated", .88, False),
+    ("a1", "camera", .4, False), ("a9", "camera", .9, False)])
+def test_recheck_uses_only_verified_spans_and_does_not_rewrite_other_dimensions(source, anchor, confidence, accepted):
+    calls = []
+    def generate(messages):
+        payload = json.loads(messages[-1]["content"])
+        if "0" in payload:
+            return {"content": '{"labels":{}}'}
+        row = payload["records"][0]
+        calls.append(row)
+        tag = {"label": "camera", "field": "abstract", "quote": "camera", "confidence": .95}
+        if "snippets" in row:
+            assert row["requested_dimensions"] == ["methods"]
+            result = {"id": row["id"], "elements": [], "methods": [{"label": "autonomous landing",
+                      "source_id": source, "anchor": anchor, "confidence": confidence}]}
+        else:
+            result = {"id": row["id"], "elements": [tag], "scenarios": [tag], "methods": []}
+        return {"content": json.dumps({"records": [result]})}
+
+    result = validate_extraction(patent(), extract_records([patent()], generate)["a"])
+    assert len(calls) == 2 and result["elements"][0]["label"] == "camera"
+    assert bool(result["methods"]) == accepted
+    if accepted:
+        assert result["methods"][0]["quote"] == patent()["abstract"]
+
+
+def test_large_taxonomy_checks_members_per_chunk_and_leaves_ambiguous_labels_for_review():
+    sizes = []
+
+    def generate(messages):
+        req = json.loads(messages[-1]["content"])
+        if req.get("mode") == "design":
+            assert '"groups"' not in messages[0]["content"] and '"members"' not in messages[0]["content"]
+            return {"content": json.dumps({"themes": ["controls", "switches"]})}
+        if req.get("mode") == "assign":
+            assert '"groups"' in messages[0]["content"] and '"matches"' not in messages[0]["content"]
+            sizes.append(len(req["labels"]))
+            return {"content": json.dumps({"groups": [
+                {"theme": "t0", "members": list(req["labels"])},
+                {"theme": "t1", "members": ["m0", "m999"]}]})}
+        assert req["missing"] == {"m0": "member 0"}
+        return {"content": json.dumps({"matches": []})}
+
+    labels = {"methods": [f"member {i}" for i in range(54)]}
+    result = group_dimension("methods", labels, generate)
+    assert sizes == [50, 4] and len(result["mapping"]) == 53
+    assert result["unmapped_labels"] == ["member 0"]
+
+
+def test_bad_taxonomy_retries_once_and_still_rejects_duplicates():
+    calls = []
+
+    def generate(messages):
+        calls.append(messages)
+        return {"content": json.dumps({"methods": [{"label": "group", "members": ["m0", "m0"]}]})}
+
+    with pytest.raises(CapabilityError) as error:
+        group_dimension("methods", {"methods": ["first"]}, generate)
+    assert error.value.code == "TAXONOMY_INVALID" and len(calls) == 2
+
+
+def test_missing_theme_recheck_cannot_modify_assigned_labels_or_force_ambiguous_matches():
+    def generate(messages):
+        request = json.loads(messages[-1]["content"])
+        if "missing" in request:
+            assert request["missing"] == {"m1": "second", "m2": "unknown"}
+            return {"content": json.dumps({"matches": [
+                {"id": "m0", "theme": "fake", "confidence": .95},
+                {"id": "m1", "theme": "t0", "confidence": .9},
+                {"id": "m2", "theme": "t0", "confidence": .5}]})}
+        return {"content": json.dumps({"methods": [{"label": "group", "members": ["m0"]}]})}
+
+    result = group_dimension("methods", {"methods": ["first", "second", "unknown"]}, generate)
+    assert result["themes"][0]["members"] == ["first", "second"]
+    assert result["unmapped_labels"] == ["unknown"]
+    assert result["mapping"]["methods:first"] == result["mapping"]["methods:second"]
 
 
 def test_classification_repairs_only_missing_records_and_preserves_completed_work():
@@ -174,3 +267,42 @@ def test_classification_repairs_only_missing_records_and_preserves_completed_wor
     result = classify_patents([patent(), patent("b")], partial)
     assert calls == [["p0", "p1"], ["p1"]]
     assert result["coverage"]["classified_count"] == 2
+
+
+def test_audit_moves_only_unique_original_members_confirmed_against_quotes():
+    from patentcompass_core.semantics import audit_groups, validate_taxonomy_dimension
+
+    labels = {"elements": ["cell", "board", "sensor", "pack"]}
+    original = validate_taxonomy_dimension("elements", labels, {"elements": [
+        {"label": "storage", "members": ["cell"]}, {"label": "control", "members": ["board", "sensor", "pack"]}]})
+    def generate(messages):
+        request = json.loads(messages[-1]["content"])
+        if "items" in request:
+            assert request["items"] == [{"member": "pack", "source": "control", "target": "storage",
+                                         "quotes": ["battery pack"]}]
+            return {"content": json.dumps({"accepted": ["pack", "sensor", "invented"]})}
+        assert {"member": "pack", "quotes": ["battery pack"]} in request["groups"]["control"]
+        return {"content": json.dumps({"changes": [
+            {"member": name, "source": "control", "target": "storage", "confidence": .95}
+            for name in ["pack", "sensor", "sensor", "invented"]]})}
+
+    final = audit_groups("elements", labels, original, generate, {"pack": ["battery pack"]})
+    assert final["themes"][0]["members"] == ["cell", "pack"]
+    assert original["themes"][0]["members"] == ["cell"]
+
+
+def test_method_context_is_local_and_preserves_verbatim_quote():
+    from patentcompass_core.semantics import taxonomy_examples
+
+    row = {"elements": [], "methods": [{"label": "取热", "quote": "extract heat"}],
+           "scenarios": [{"label": "洗涤液加热", "quote": "wash water"}]}
+    examples = taxonomy_examples({"a": row})
+    assert examples["methods"]["取热"] == ["场景线索：洗涤液加热。原文：extract heat"]
+    assert row["methods"][0]["quote"] == "extract heat"
+
+
+def test_generic_method_does_not_count_as_a_verified_mechanism():
+    result = validate_extraction(patent(), {"methods": [
+        {"label": "控制", "quote": "autonomous landing", "confidence": .98}]})
+    assert not result["methods"]
+    assert "methods:insufficient_evidence" in result["review_reasons"]

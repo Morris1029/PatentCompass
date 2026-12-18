@@ -10,8 +10,9 @@ import "./report-diff.css";
 
 const summaryLabels: Record<keyof ReportChangeSummary, string> = { title: "标题", added: "新增内容", removed: "移除内容", modified: "内容修改", order: "顺序调整", layout: "页面排版" };
 function ChartSnapshot({ block, version, projectId, navigate }: { block?: Json; version: Json; projectId: string; navigate: Navigate }) {
-  if (!block || block.type !== "chart") return <p className="comparison-chart-empty">此版本未包含该图表。</p>;
+  if (!block || !["chart", "diagram", "image"].includes(block.type)) return <p className="comparison-chart-empty">此版本未包含该图形。</p>;
   const chart = block.chart;
+  if (block.type !== "chart") return <figure><div className="comparison-chart-version"><strong>{revisionLabel(version)}</strong><button type="button" className="text-button" onClick={() => navigate({ view: "report", research: version.research_id || null, version: version.id, diff: null, anchor: block.id, message: null })}>定位图形</button></div>{block.asset?.file_id ? <img src={block.asset.download_url || `/api/files/${block.asset.file_id}`} alt={block.caption || block.spec?.title || "报告图形"} style={{ maxWidth: "100%", height: "auto" }} /> : <p className="comparison-chart-empty">此版本未保存可预览的图形快照。</p>}<figcaption>{block.caption || block.spec?.title}</figcaption></figure>;
   return <div><div className="comparison-chart-version"><strong>{revisionLabel(version)}</strong><button type="button" className="text-button" onClick={() => navigate({ view: "report", research: version.research_id || null, version: version.id, diff: null, anchor: block.id, message: null })}>定位图表</button></div>{chart?.option ? <ChartCard id={chart.id || block.chart_id} projectId={projectId} frozen={{ ...chart, number: chart.number || chart.version_number || "未标明" }} /> : <p className="comparison-chart-empty">此版本未保存可预览的图表快照。</p>}</div>;
 }
 

@@ -63,5 +63,17 @@ test("strategy completion uses the original research conversation without reques
   assert.equal(calls[0][1].semantic_mode, "off");
   assert.match(calls[0][1].content, /交付物和验收条件/);
   assert.match(calls[0][1].content, /不伪造/);
+  assert.match(calls[0][1].content, /当前检索.*研究目标.*范围/);
+  assert.match(calls[0][1].content, /没有分析.*统计底稿/);
   assert.equal(result.conversation_id, "main");
+});
+
+test("strategy generation before a research exists keeps the current search conversation", async () => {
+  const calls = [];
+  const result = await startAnalysisConversation({ id: "project", conversation_id: "current-search" }, "strategy", "key", async (...args) => {
+    calls.push(args); return { run_id: "strategy" };
+  });
+  assert.equal(calls[0][0], "/api/conversations/current-search/messages");
+  assert.equal(calls[0][1].semantic_mode, "off");
+  assert.equal(result.conversation_id, "current-search");
 });

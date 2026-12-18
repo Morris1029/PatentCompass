@@ -31,7 +31,17 @@ def client(db_session, monkeypatch):
     for key, value in {"llm_model": "controlled-host", "llm_base_url": "https://controlled.invalid", "llm_api_key": "test"}.items():
         monkeypatch.setattr(settings, key, value)
     monkeypatch.setattr(jobs, "_heartbeat", lambda *args: None)
-    monkeypatch.setattr(model_provider, "chat", lambda *args, **kwargs: pytest.fail("New conversation called a legacy generation path"))
+    def semantic_chat(messages, tools=None):
+        assert len(messages) == 2 and tools is None
+        payload = json.loads(messages[-1]["content"])
+        if payload.get("routing") == "conversation-turn-v1":
+            return {"content": '{"mode":"execute","action":"chat"}'}
+        if "records" in payload:
+            return {"content": json.dumps({"records": extraction(payload)})}
+        assert set(payload) <= {"elements", "methods", "scenarios"}
+        return {"content": json.dumps({dimension: [{"label": row["label"], "members": [row["id"]]} for row in labels]
+                                       for dimension, labels in payload.items()})}
+    monkeypatch.setattr(model_provider, "chat", semantic_chat)
     with TestClient(create_app(start_dispatcher=False)) as value:
         yield value
 
@@ -39,8 +49,15 @@ def client(db_session, monkeypatch):
 class Director:
     def __init__(self, script):
         self.script, self.started, self.calls = script, False, []
+        self.answer, self.answer_calls = None, 0
 
     def __call__(self, messages, tools=None, on_delta=None):
+        if tools is None:
+            assert self.answer is not None
+            self.answer_calls += 1
+            if on_delta:
+                on_delta(self.answer)
+            return {"content": self.answer}
         self.calls.append(json.loads(json.dumps(messages)))
         assert messages[0]["content"] == read_system_prompt()
         assert {tool["function"]["name"] for tool in tools} >= {"prepare_agent_action", "load_agent_skill", "start_agent_task"}
@@ -49,9 +66,9 @@ class Director:
             step = next(self.script) if not self.started else self.script.send(previous)
             self.started = True
         except StopIteration as done:
-            if on_delta:
-                on_delta(done.value)
-            return {"content": done.value}
+            self.answer = done.value
+            return {"content": None, "tool_calls": [{"id": f"finish-{len(self.calls)}", "function": {
+                "name": "finish_execution", "arguments": "{}"}}]}
         name, arguments = step
         return {"content": None, "tool_calls": [{"id": f"call-{len(self.calls)}", "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments)}}]}
@@ -68,16 +85,8 @@ def _analysis(project):
     value = yield "get_agent_context", {"request": {"project_id": project.id}}
     task = yield "start_semantic_analysis", {"request": {"project_id": project.id, "expected_revision": value["context"]["revision"],
         "agent_model": "controlled-host", "skill_version": "1"}, "idempotency_key": "start"}
-    assert "error" not in task, task
-    for index in range(task["batch_count"]):
-        batch = yield "get_semantic_batch", {"request": {"run_id": task["run_id"], "batch_index": index}}
-        yield "submit_semantic_batch", {"request": {"run_id": task["run_id"], "batch_index": index,
-            "records": extraction(batch)}, "idempotency_key": "batch" + str(index)}
-    for dimension in ("elements", "methods", "scenarios"):
-        value = yield "get_semantic_taxonomy", {"request": {"run_id": task["run_id"], "dimension": dimension}}
-        yield "submit_semantic_taxonomy", {"request": {"run_id": task["run_id"], "dimension": dimension,
-            "themes": [{"label": dimension, "members": [row["id"] for row in value["labels"]]}]}, "idempotency_key": dimension}
-    yield "finish_semantic_analysis", {"request": {"run_id": task["run_id"]}, "idempotency_key": "finish"}
+    assert not task.get("error"), task
+    assert task["status"] == "succeeded", task
     value = yield "get_run", {"run_id": task["run_id"]}
     assert value["status"] == "succeeded", value
     return str(task["total_count"]) + "条样本已完成全量语义分析，结果与原文证据已保存。"
@@ -173,7 +182,7 @@ def _run_message(client, project, conversation, text, monkeypatch, script, choic
             "expected_scope_version_id": state["scope_version_id"], "values": values})
         assert result.status_code == 202, result.text
         confirmed += 1
-    assert state["status"] == "succeeded", state
+    assert state["status"] == "succeeded", state.get("error") or state
     return sent, state, director, confirmed
 
 
@@ -192,7 +201,7 @@ def test_original_conversation_runs_analysis_qa_report_revision_and_export(clien
         states.append(state)
         if state["result"].get("research_id"):
             research_ref["id"] = state["result"]["research_id"]
-        assert confirmed >= 1
+        assert confirmed == 0
         events = list(db_session.scalars(select(RunEvent).where(RunEvent.run_id == sent["run_id"])))
         started = next(row for row in events if row.event_type == "agent.started")
         assert started.payload["system_prompt_sha256"] == hashlib.sha256(read_system_prompt().encode()).hexdigest()
@@ -230,6 +239,9 @@ def test_confirmation_resumes_pending_tool_without_repeating_model(client, db_se
     monkeypatch.setattr(model_provider, "stream_chat", director)
     response = client.post(f"/api/projects/{source.id}/conversations", json={"initial_message": {
         "content": "请检索摄像头原文", "action": "auto"}}).json()
+    run = db_session.get(ResearchRun, response["run_id"])
+    run.payload = {**run.payload, "execution_authorization": {"context": "changed"}}
+    db_session.flush()
     jobs.execute_run(response["run_id"])
     state = client.get(f"/api/runs/{response['run_id']}").json()
     assert state["status"] == "waiting_input"
@@ -246,6 +258,9 @@ def test_cancelling_pending_search_never_executes_it(client, db_session, source,
     monkeypatch.setattr(model_provider, "stream_chat", director)
     response = client.post(f"/api/projects/{source.id}/conversations", json={"initial_message": {
         "content": "请检索摄像头原文", "action": "auto"}}).json()
+    run = db_session.get(ResearchRun, response["run_id"])
+    run.payload = {**run.payload, "execution_authorization": {"context": "changed"}}
+    db_session.flush()
     jobs.execute_run(response["run_id"])
     assert client.get(f"/api/runs/{response['run_id']}").json()["status"] == "waiting_input"
     client.post(f"/api/runs/{response['run_id']}/cancel")
@@ -307,13 +322,14 @@ def test_completed_tool_checkpoint_resumes_without_reloading_or_replaying_model(
     crashed = []
     def save(ctx, state):
         original(ctx, state)
-        if not crashed and state.get("pending", {}).get("index") == 1:
+        if not crashed and (state.get("pending") or {}).get("index") == 1:
             crashed.append(True)
             raise RuntimeError("interrupted after tool checkpoint")
     monkeypatch.setattr(agent_runtime, "_save", save)
     sent = client.post(f"/api/projects/{source.id}/conversations", json={"initial_message": {
-        "content": "你能做什么", "action": "auto"}}).json()
+        "content": "如何核对我选择的专利证据？", "action": "auto"}}).json()
     jobs.execute_run(sent["run_id"])
+    assert crashed == [True] and len(director.calls) == 1
     assert client.get(f"/api/runs/{sent['run_id']}").json()["status"] == "failed"
     retry = client.post(f"/api/runs/{sent['run_id']}/retry").json()
     monkeypatch.setattr(agent_runtime, "_save", original)
@@ -463,7 +479,8 @@ def test_missing_report_base_has_actionable_feedback_without_relaxing_target(db_
 def test_semantic_checkpoints_publish_visible_parent_progress(client, db_session, source, monkeypatch):
     sent, state, director, _ = _run_message(client, source, None, "完整语义分析", monkeypatch, _analysis(source))
     progress = list(db_session.scalars(select(RunEvent).where(RunEvent.run_id == sent["run_id"], RunEvent.event_type == "analysis.progress")))
-    assert progress[-1].payload["processed_count"] == progress[-1].payload["total_count"] == 2
+    extracted = [row for row in progress if row.payload.get("stage") == "extract"]
+    assert extracted[-1].payload["processed_count"] == extracted[-1].payload["total_count"] == 2
     assert any(item["kind"] == "analyze" and item.get("processed_count") == 2 for item in state["activities"])
     result = next(json.loads(item["content"]) for item in reversed(director.calls[-1]) if item["role"] == "tool")
     assert result["semantic_progress"]["processed_count"] == 2

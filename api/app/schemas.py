@@ -16,6 +16,11 @@ class ProjectCreate(RequestModel):
     scope: dict[str, Any] = Field(default_factory=dict)
 
 
+class ProjectDeleteResponse(BaseModel):
+    id: UUID
+    deleted: bool
+
+
 class ScopeUpdate(RequestModel):
     research_id: UUID | None = None
     expected_scope_version_id: UUID
@@ -36,6 +41,13 @@ class MessageReference(RequestModel):
     text: str = Field(default="", max_length=20000)
 
 
+class PatentReference(RequestModel):
+    application_id: UUID
+    source_kind: Literal["project", "research", "analysis", "message"]
+    source_id: UUID
+    direction_id: str | None = Field(default=None, max_length=200)
+
+
 class MessageCreate(RequestModel):
     research_id: UUID | None = None
     content: str = Field(default="", max_length=40000)
@@ -43,17 +55,37 @@ class MessageCreate(RequestModel):
     action: Literal["chat", "analyze", "generate_report", "auto"] = "chat"
     attachments: list[UUID] = Field(default_factory=list, max_length=10)
     report_mode: Literal["statistical", "ai"] = "statistical"
-    semantic_mode: Literal["off", "full"] = "off"
+    semantic_mode: Literal["auto", "off", "full"] = "auto"
+    expected_turn_revision: int | None = Field(default=None, ge=0)
+    patent_references: list[PatentReference] = Field(default_factory=list, max_length=10)
+    selection_id: UUID | None = None
 
     @model_validator(mode="after")
     def meaningful(self):
-        if not self.content and not self.attachments:
-            raise ValueError("请输入文字或添加资料")
+        if not self.content and not self.attachments and not self.patent_references:
+            raise ValueError("请输入文字或添加资料、专利证据")
         return self
 
 
 class ConversationCreate(RequestModel):
     initial_message: MessageCreate
+
+
+class ConversationStart(ConversationCreate):
+    project_name: str = Field(min_length=1, max_length=300)
+
+
+class AnswerVersionCreate(RequestModel):
+    expected_turn_revision: int = Field(ge=0)
+    message_id: UUID
+    content: str | None = Field(default=None, max_length=40000)
+    attachments: list[UUID] | None = Field(default=None, max_length=10)
+    keep_reference: bool = True
+
+
+class AnswerVersionSelect(RequestModel):
+    expected_turn_revision: int = Field(ge=0)
+    message_id: UUID
 
 
 class RunCreate(RequestModel):
@@ -80,10 +112,15 @@ class ReportRevision(RequestModel):
     replacement_text: str | None = Field(default=None, max_length=40000)
     instruction: str | None = Field(default=None, min_length=1, max_length=10000)
     operations: list[ReportOperation] | None = Field(default=None, min_length=1, max_length=100)
+    document: dict[str, Any] | None = None
     conversation_id: UUID | None = None
 
     @model_validator(mode="after")
     def one_edit(self):
+        if self.document is not None:
+            if self.operations is not None or self.block_id or self.replacement_text is not None or self.instruction:
+                raise ValueError("document 与其他修改形式互斥")
+            return self
         if self.operations is not None:
             if self.block_id or self.replacement_text is not None or self.instruction:
                 raise ValueError("operations 与旧单块修改形式互斥")
@@ -195,6 +232,7 @@ class RunResponse(Resource):
     project_id: UUID | None
     kind: str
     status: str
+    phase: Literal["routing", "executing", "answering", "completed"] | None = None
     result: dict[str, Any]
     error: dict[str, Any] | None
     input_request: dict[str, Any] | None
@@ -224,6 +262,7 @@ class MessageResponse(Resource):
     reference: dict[str, Any] | None
     attachments: list[str] = Field(default_factory=list)
     cards: list[dict[str, Any]] = Field(default_factory=list)
+    patent_references: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PatentResponse(Resource):
@@ -318,8 +357,15 @@ class Page(BaseModel, Generic[T]):
     returned_count: int = 0
 
 
+class MessageContextPage(Page[MessageResponse]):
+    target_message_id: UUID
+
+
 class PatentPage(Page[PatentResponse]):
     mode: str
+    requested_mode: str | None = None
+    fallback_reason: str | None = None
+    index_run_id: UUID | None = None
     candidate_count: int
     scope_application_count: int
 

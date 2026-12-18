@@ -1,14 +1,16 @@
 from copy import deepcopy
+import json
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 
-from app import agent_contracts, chart_service, data_service, strategy_service
+from app import agent_contracts, agent_runtime, chart_service, data_service, model_provider, research_service, strategy_service
 from app.errors import AppError
-from app.models import AnalysisResult, Chart, Evidence, PatentApplication
+from app.models import AnalysisResult, Chart, DatasetVersion, Evidence, PatentApplication, Report, ResearchRun, ScopeVersion
 from patentcompass_core.reports import build_report_content
 from test_portable_agent import source, call, complete, context, start, submit_all
-from test_agent_runtime import client, _plan, _run_message
+from test_agent_runtime import client, _plan, _qa, _run_message
 
 
 def proposal(patent):
@@ -41,7 +43,7 @@ def test_original_agent_saves_strategy_without_reclassifying_or_changing_statist
         return "候选方向和阶段路线已保存，真实统计保持不变。"
 
     sent, state, director, confirmations = _run_message(client, source, None, "完善候选和路线图，不重新分类", monkeypatch, script())
-    assert confirmations >= 1
+    assert confirmations == 0
     revised = db_session.get(AnalysisResult, state["result"]["analysis_id"])
     assert revised.id != base.id and revised.revision_of_id == base.id
     assert revised.summary == old_summary and base.views == old_views
@@ -55,6 +57,8 @@ def test_original_agent_saves_strategy_without_reclassifying_or_changing_statist
     assert len(copies) == len(originals) > 0
     assert {row.kind: row.data for row in copies} == {row.kind: row.data for row in originals}
     evidence = [{"id": row.id, "application_id": row.application_id, "content": row.content} for row in db_session.scalars(select(Evidence).where(Evidence.analysis_id == revised.id))]
+    cited = next(row["content"] for row in evidence if row["content"].get("direction_id") == item["id"])
+    assert cited["abstract"] == patent.abstract and cited["applicants"] == patent.applicants
     content = build_report_content({"project_name": source.name, "analysis_id": revised.id, "scope": {}, "summary": revised.summary,
         "views": revised.views, "sources": [], "charts": [], "evidence": evidence, "representatives": []})
     text = "\n".join(block.get("text", "") for block in content["blocks"])
@@ -98,3 +102,150 @@ def test_strategy_preserves_semantic_memberships_for_chart_data_edits(db_session
     recomputed = chart_service._recount(db_session, chart, snapshot, {})
     assert recomputed["data"]["rows"] == snapshot["data"]["rows"]
     assert recomputed["data"]["rows"][0]["count"] == 2
+
+
+@pytest.mark.parametrize("existing_analysis", [False, True])
+@pytest.mark.parametrize("bound_research", [False, True])
+def test_generate_strategy_uses_recent_patents_and_goal_without_full_classification(
+        client, db_session, source, context_factory, monkeypatch, existing_analysis, bound_research):
+    scope = db_session.get(ScopeVersion, source.scope_version_id)
+    scope.content = {**scope.content, "goal": "进入无人机行业", "focus": "移动平台着陆"}
+    db_session.flush()
+    if existing_analysis:
+        data_service.analyze(context_factory(source))
+        db_session.expire(source)
+    research = None
+    if bound_research:
+        report = Report(project_id=source.id)
+        db_session.add(report)
+        db_session.flush()
+        research = research_service.create_draft(db_session, report, None)
+        db_session.flush()
+    _, searched, _, _ = _run_message(client, source, research.main_conversation_id if research else None,
+        "检索移动平台着陆专利", monkeypatch, _qa(source))
+
+    def route(messages, tools=None):
+        assert json.loads(messages[-1]["content"])["routing"] == "conversation-turn-v1"
+        return {"content": json.dumps({"mode": "execute", "action": "analyze", "analysis_mode": "strategy"})}
+
+    monkeypatch.setattr(model_provider, "chat", route)
+    selected = []
+
+    def script():
+        yield "load_agent_skill", {"name": "patent-research-strategy"}
+        prepared = yield "prepare_agent_action", _plan("analyze", semantic_mode="full")
+        assert "error" not in prepared, prepared
+        assert prepared["plan"]["analysis_mode"] == "strategy"
+        assert prepared["plan"]["semantic_mode"] == "off"
+        assert prepared["context"]["scope"]["goal"] == "进入无人机行业"
+        patents = prepared["context"]["recent_patents"]
+        assert patents and all(p["dataset_version_id"] == source.dataset_version_id for p in patents)
+        selected.append(patents[0]["id"])
+        target = {"project_id": source.id, **({"research_id": research.id} if research else {})}
+        value = yield "get_agent_context", {"request": target}
+        assert "error" not in value, value
+        if not existing_analysis:
+            assert value["context"]["analysis_id"] is None
+            task = yield "start_agent_task", {"request": {**target,
+                "expected_revision": value["context"]["revision"], "action": "analyze"}, "idempotency_key": "statistics"}
+            done = yield "get_run", {"run_id": task["run_id"]}
+            assert done["status"] == "succeeded", done
+            incomplete = yield "finish_execution", {}
+            assert incomplete["error"]["code"] == "AGENT_RESULT_INCOMPLETE"
+            value = yield "get_agent_context", {"request": target}
+        patent = db_session.get(PatentApplication, patents[0]["id"])
+        yield "load_agent_skill", {"name": "patent-evidence-qa"}
+        original = yield "get_patent", {"request": {"patent_id": patent.id}}
+        assert "error" not in original and original["abstract"] == patent.abstract, original
+        task = yield "save_research_strategy", {"request": {**target,
+            "expected_revision": value["context"]["revision"], "analysis_id": value["context"]["analysis_id"],
+            "agent_model": "controlled-host", "directions": [proposal(patent)]}, "idempotency_key": "strategy"}
+        done = yield "get_run", {"run_id": task["run_id"]}
+        assert done["status"] == "succeeded", done
+        return "已根据检索专利、行业进入目标和范围保存候选方向与路线图。"
+
+    sent, state, director, confirmations = _run_message(client, source, searched["result"]["conversation_id"],
+        "根据刚检索的专利和研究目标生成候选方向、布局与路线图，保存到页面", monkeypatch, script())
+    assert confirmations == 0
+    parent = db_session.get(ResearchRun, sent["run_id"])
+    assert parent.payload["semantic_mode"] == "off"
+    assert not list(db_session.scalars(select(ResearchRun).where(ResearchRun.kind == "agent_analysis",
+        ResearchRun.payload["parent_run_id"].astext == parent.id)))
+    for view in ("opportunities", "roadmap"):
+        saved = client.get(f"/api/projects/{source.id}/analysis?view={view}" +
+            (f"&research_id={research.id}" if research else "")).json()
+        assert saved["analysis_id"] == state["result"]["analysis_id"]
+        assert saved["data"]["status"] == "ready" and saved["data"]["data"]["items"]
+        assert saved["data"]["data"]["items"][0]["evidence"][0]["application_id"] == selected[0]
+
+
+def test_strategy_cannot_finish_with_only_a_statistics_artifact():
+    ctx = SimpleNamespace(payload={"plan": {"action": "analyze", "analysis_mode": "strategy"}})
+    with pytest.raises(AppError) as error:
+        agent_runtime._check_ready(ctx, {"artifacts": {"analysis_id": "statistics"}, "progress": {}})
+    assert error.value.code == "AGENT_RESULT_INCOMPLETE"
+
+
+def test_strategy_patent_reads_reject_other_dataset_versions(db_session, source, context_factory):
+    version = db_session.get(DatasetVersion, source.dataset_version_id)
+    other = DatasetVersion(dataset_id=version.dataset_id, source_file_id=version.source_file_id, status="ready")
+    db_session.add(other)
+    db_session.flush()
+    original = db_session.scalar(select(PatentApplication).where(PatentApplication.dataset_version_id == version.id))
+    patent = PatentApplication(dataset_version_id=other.id, application_number="OTHER", application_date=original.application_date,
+        title="Other patent", abstract="Other evidence", source_sheet="Other", source_row=2)
+    db_session.add(patent)
+    db_session.flush()
+    ctx = context_factory(source, "auto", {"plan": {"action": "analyze", "analysis_mode": "strategy"}})
+    with pytest.raises(AppError) as error:
+        agent_runtime._scope_tool(ctx, {"skills": {"patent-evidence-qa": {}}, "children": []},
+            "get_patent", {"request": {"patent_id": patent.id}})
+    assert error.value.code == "PATENT_NOT_FOUND"
+
+
+def test_grounded_comparison_is_separate_and_cited_in_layout(db_session, source, context_factory):
+    from app.navigation_writer import layout_nodes
+    from app.agent_contracts import StrategyDirection
+
+    base = db_session.get(AnalysisResult, data_service.analyze(context_factory(source))["analysis_id"])
+    a, b = db_session.scalars(select(PatentApplication).where(PatentApplication.id.in_(base.patent_ids))).all()
+    value = StrategyDirection.model_validate({**proposal(a), "goal_fit": "对比移动平台着陆",
+        "technical_difference": f"{a.application_number} 与 {b.application_number} 的摘要不足以区分两种控制方式", "evidence_gaps": ["缺少定位误差"],
+        "comparisons": [{"application_id": b.id, "quote": b.abstract}]})
+    item = strategy_service.build_directions(db_session, base, [value], "controlled")[0]
+    assert item["supporting_application_ids"] == [a.id]
+    item["counterexample_search"]["results"] *= 2
+    nodes = layout_nodes({"views": {"roadmap": {"data": {"items": [item]}}},
+        "evidence": [{"kind": "patent", "id": p.id, "application_id": p.id,
+                      "content": {"application_number": p.application_number, "abstract": p.abstract}} for p in (a, b)]})
+    assert nodes[0]["content"][-1]["attrs"]["source_id"] == a.id
+    assert nodes[2]["content"][-1]["attrs"]["source_id"] == b.id
+    assert nodes[2]["content"][0]["text"].count("摘要摘录") == 1
+    assert b.abstract in nodes[2]["content"][0]["text"]
+    assert "核对原文和申请主体" in nodes[3]["content"][0]["text"]
+    assert "核对原文和完整权利要求" in nodes[-2]["content"][0]["text"]
+    assert "缺少定位误差" in nodes[-1]["content"][0]["text"]
+    with pytest.raises(AppError) as error:
+        strategy_service.build_directions(db_session, base, [value], "controlled", brief="请删除“控制方式”")
+    assert error.value.code == "STRATEGY_EXCLUDED_TEXT"
+    with pytest.raises(AppError) as error:
+        strategy_service.build_directions(db_session, base, [value.model_copy(update={"technical_difference": a.application_number})], "controlled")
+    assert error.value.code == "STRATEGY_COMPARISON_REQUIRED"
+    value.phases[0].acceptance = "切换延迟小于10ms才通过"
+    with pytest.raises(AppError) as error:
+        strategy_service.build_directions(db_session, base, [value], "controlled")
+    assert error.value.code == "STRATEGY_METRIC_UNVERIFIED"
+    assert strategy_service.build_directions(db_session, base, [value], "controlled", brief="目标为10 ms")
+    value.phases[0].acceptance = "核实切换延迟"
+    ref, original = next(iter(strategy_service.strategy_quotes(b).items()))
+    value.comparisons[0].quote = ref
+    checked = strategy_service.build_directions(db_session, base, [value], "controlled")[0]
+    assert checked["counterexample_search"]["results"][0]["quote"] == original
+    value.comparisons[0].quote = next(iter(strategy_service.strategy_quotes(a)))
+    with pytest.raises(AppError) as error:
+        strategy_service.build_directions(db_session, base, [value], "controlled")
+    assert error.value.code == "STRATEGY_EVIDENCE_MISMATCH"
+    value.comparisons[0].quote = "fabricated quote"
+    with pytest.raises(AppError) as error:
+        strategy_service.build_directions(db_session, base, [value], "controlled")
+    assert error.value.code == "STRATEGY_EVIDENCE_MISMATCH"

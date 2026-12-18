@@ -140,6 +140,46 @@ def reciprocal_rank_fusion(rankings, limit=500):
     return ordered, {record_id: fused[record_id] for record_id in ordered}
 
 
+def resolve_search(filters):
+    """Resolve exact identifiers before using semantic retrieval for a question."""
+    active = dict(filters)
+    requested = active.pop("mode", "keywords" if active.get("q") else "field")
+    if requested not in {"auto", "field", "keywords", "semantic", "hybrid"}:
+        raise CapabilityError(422, "INVALID_SEARCH_MODE", "无效检索模式")
+    mode = requested
+    if mode == "auto":
+        query = active.get("q", "").strip()
+        compact = re.sub(r"\s+", "", query).upper()
+        if re.fullmatch(r"(?:CN)?\d{7,}\.X", compact):
+            active["application_number"] = compact
+            active.pop("q", None)
+            mode = "field"
+        elif re.fullmatch(r"(?:[A-Z]{2})?\d{7,}(?:\.\d)?[A-Z]?\d?", compact):
+            active["publication_number" if re.search(r"[A-Z]\d?$", compact) else "application_number"] = compact
+            active.pop("q", None)
+            mode = "field"
+        elif re.fullmatch(r"[A-HY]\d{2}[A-Z](?:\d+(?:/\d+)?)?", compact):
+            active["ipc"] = compact
+            active.pop("q", None)
+            mode = "field"
+        else:
+            mode = "hybrid" if query else "field"
+    return requested, mode, active
+
+
+def fallback_query(query):
+    """Remove question framing without changing explicit keyword AND semantics."""
+    cleaned = re.sub(r"哪些|什么|如何|怎样|请问|查找|检索|有关|相关|涉及|专利|有没有|帮我|[？?。，]", " ", query)
+    cleaned = re.sub(r"\b(which|what|patents?|about|related|please|find|search)\b", " ", cleaned, flags=re.I)
+    return " ".join(cleaned.split()) or query
+
+
+def combine_search_results(results, limit=500):
+    rows = {item["id"]: item for result in results for item in result["items"]}
+    ordered, scores = reciprocal_rank_fusion([[item["id"] for item in result["items"]] for result in results], limit)
+    return [rows[key] for key in ordered], scores
+
+
 def semantic_ranking(records, embeddings, query_vector, limit=500):
     patents = [PatentRecord.model_validate(row) for row in records]
     if not query_vector or not any(query_vector) or any(not math.isfinite(value) for value in query_vector):
@@ -165,9 +205,11 @@ def search_patents(records, filters=None, *, scope_filters=None, publications=No
     filters = dict(filters or {})
     scoped = filter_records(records, scope_filters, publications)
     total = len(scoped)
-    mode = filters.pop("mode", "keywords" if filters.get("q") else "field")
-    if mode not in {"field", "keywords", "semantic", "hybrid"}:
-        raise CapabilityError(422, "INVALID_SEARCH_MODE", "无效检索模式")
+    requested, mode, filters = resolve_search(filters)
+    fallback = None
+    if requested == "auto" and mode == "hybrid" and (not embeddings or query_vector is None):
+        fallback, mode = "EMBEDDING_INDEX_NOT_READY", "keywords"
+        filters["q"] = fallback_query(filters.get("q", ""))
     query = filters.get("q", "")
     active = {key: value for key, value in filters.items() if key != "q"} if mode in {"semantic", "hybrid"} else filters
     candidates = filter_records(scoped, active, publications)
@@ -186,4 +228,5 @@ def search_patents(records, filters=None, *, scope_filters=None, publications=No
     else:
         items = sorted(candidates, key=lambda patent: (-(patent.application_date or date.min).toordinal(), patent.id))
     return {"items": [patent.model_dump(mode="json") for patent in items], "scores": scores, "mode": mode,
+            "requested_mode": requested, "fallback_reason": fallback,
             "candidate_count": len(items), "scope_application_count": total}

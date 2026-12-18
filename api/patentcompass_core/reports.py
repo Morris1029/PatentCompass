@@ -147,18 +147,25 @@ def build_report_content(snapshot, *, default_layout=None):
     blocks.extend(_roadmap_blocks({"source": snapshot}, snapshot["analysis_id"], allow_unavailable=True))
     geography = snapshot.get("views", {}).get("geography", {}).get("data") or {}
     if geography.get("country"):
-        add("source-country-heading", "heading", text="申请人来源国家", level=1)
-        add("source-country-table", "table", columns=["来源国家", "申请数"],
+        origin = "来源国家或地区" if "offices" in geography else "来源国家"
+        add("source-country-heading", "heading", text="申请人" + origin, level=1)
+        add("source-country-table", "table", columns=[origin, "申请数"],
             rows=[[item["country"], str(item["count"])] for item in geography["country"]],
-            caption="共同来源国家全计数；不等于保护地")
-        add("source-country-limit", "paragraph", text="省市、有效保护地与同族视角缺少必要字段，当前不能生成对应结论。")
+            caption="同一申请在每个来源地计一次，来源地不等于保护地")
+        for field, label in (("provinces", "省或州"), ("cities", "城市或地区")):
+            if geography.get(field):
+                add("source-" + field, "table", columns=[label, "申请数"],
+                    rows=[[item["name"], str(item["count"])] for item in geography[field][:15]],
+                    caption=f"{label}有记录 {geography[field + '_coverage']} 件，按申请数最多列出前 15 项")
+        add("source-country-limit", "paragraph", text=(summary.get("source_metadata") or {}).get("geography_note")
+            or "各地样本规模及收录年份可能不同，来源分布不能推算全球市场份额。")
     add("limits-heading", "heading", text="可用结论与待补充资料", level=1)
     add("limits", "paragraph", text=(
         "本次提供年度、申请人和 IPC 描述性统计，以及原文摘要定位。"
         + ("语义分类覆盖全部入选记录；候选方向与阶段行动仅用于后续核查，不表示已证明的技术空白。" if semantic_ready else
            "候选方向与阶段行动基于核验原文提出，属于待验证研究建议，不代表全量语义分类或已证明的技术空白。" if strategy_ready else
            "IPC 分类不能直接替代语义技术路线。当前固定分析未形成语义分类和候选路线结论。")
-        + "省市、有效保护地和同族视角缺少必要字段；仍需权利要求、法律状态及外部补检证据。"))
+        + "有效保护地及完整同族布局仍需核查权利要求、法律状态和同族记录。"))
     add("representatives-heading", "heading", text="样本记录与原文证据附录", level=1)
     add("representatives-method", "paragraph", text=(
         "以下按申请日期从新到旧列出最多五条样本记录，仅用于追溯原文，不代表技术重要性排名。"
@@ -189,6 +196,9 @@ def _response_text(response):
 
 
 def replace_block(content, block_id, replacement):
+    from .report_document import content_for_targets
+    content = content_for_targets(content, [block_id])
+    original = content
     content = deepcopy(content)
     block = next((block for block in content["blocks"] if block["id"] == block_id), None)
     if not block:
@@ -196,6 +206,9 @@ def replace_block(content, block_id, replacement):
     if block["type"] not in {"paragraph", "heading"}:
         raise CapabilityError(422, "BLOCK_TYPE_UNSUPPORTED", "首轮仅支持替换段落或标题文字")
     block["text"] = replacement
+    if original.get("schema_version") == 2:
+        from .report_document import sync_projection
+        return sync_projection(original, content, "replace:" + block_id)
     return content
 
 
@@ -219,6 +232,16 @@ def _roadmap_blocks(content, namespace, allow_unavailable=False):
             direction_id=direction_id)
         if item.get("provenance"):
             add(direction_id + "-basis", "paragraph", text=item["provenance"]["label"], direction_id=direction_id)
+        for name in ("goal_fit", "technical_difference"):
+            if item.get(name):
+                add(direction_id + "-" + name, "paragraph", text=item[name], direction_id=direction_id)
+        for i, row in enumerate(item.get("counterexample_search", {}).get("results", [])[:2]):
+            add(f"{direction_id}-comparison-{i}", "paragraph",
+                text=f"技术对照 · {row.get('application_number', '')} {row['title']}（单列核查）",
+                direction_id=direction_id, application_ids=[row["application_id"]])
+        if item.get("evidence_gaps"):
+            add(direction_id + "-gaps", "paragraph", text="待补证事项 · " + "、".join(item["evidence_gaps"]),
+                direction_id=direction_id)
         add(direction_id + "-conditions", "paragraph", text="推进条件：" + "；".join(item.get("conditions", [])),
             direction_id=direction_id)
         for phase in item.get("phases", []):
@@ -298,6 +321,9 @@ def revise_report_content(content, operations=None, *, namespace="revision", cha
     returning a message with content. Chart snapshots can include an optional
     evidence_snapshot list, which is merged into the report's frozen evidence.
     """
+    from .report_document import content_for_targets
+    targets = [value for operation in operations or [] for key, value in operation.items() if key in {"block_id", "after_id", "before_id"} and value]
+    content = content_for_targets(content, targets + ([block_id] if block_id else []))
     result = deepcopy(content)
     if instruction is not None:
         block = next((item for item in result["blocks"] if item["id"] == block_id), None)
@@ -404,4 +430,7 @@ def revise_report_content(content, operations=None, *, namespace="revision", cha
             raise CapabilityError(422, "INVALID_REPORT_OPERATION", "不支持的报告操作")
     if not blocks:
         raise CapabilityError(422, "EMPTY_REPORT", "报告至少需要保留一个正文块")
+    if content.get("schema_version") == 2:
+        from .report_document import sync_projection
+        result = sync_projection(content, result, namespace)
     return result

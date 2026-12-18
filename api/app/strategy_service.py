@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import hashlib
+import re
 import unicodedata
 
 from sqlalchemy import select
@@ -17,25 +18,62 @@ def _text(value):
     return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
-def build_directions(session, analysis, proposals, agent_model, allow_mock=False):
+def _metrics(text):
+    matches = re.findall(r"\d+(?:\.\d+)?\s*(?:%|°c|毫秒|秒|伏|安培|次|小时|循环|(?:m|k|μ)?(?:s|v|a|w|hz)(?![a-z]))", _text(text))
+    return {match.replace(" ", "") for match in matches}
+
+
+def strategy_quotes(row):
+    from patentcompass_core.semantics import _source_spans
+    return {"ref-" + hashlib.sha256(f"{row.id}:{quote}".encode()).hexdigest()[:12]: quote
+            for _, quote in _source_spans(row).values()}
+
+
+def build_directions(session, analysis, proposals, agent_model, allow_mock=False, *, brief=""):
     rows = session.scalars(select(PatentApplication).where(PatentApplication.id.in_(analysis.patent_ids))).all()
     patents = {row.id: row for row in rows}
     result = []
     for index, proposal in enumerate(proposals):
+        for term in re.findall(r'(?:删除|去掉|禁止使用|不要使用)\s*[“"]([^”"\n]+)[”"]', brief):
+            if term in proposal.model_dump_json(exclude={"evidence", "comparisons"}):
+                raise AppError(422, "STRATEGY_EXCLUDED_TEXT", f"方向 {index + 1} 仍包含要求删除的“{term}”，请按原文修正。")
         if proposal.basis == "mock" and not allow_mock:
             raise AppError(422, "MOCK_NOT_AUTHORIZED", "模拟方案需要明确允许，并且不能计入真实专利证据")
         if proposal.basis == "evidence" and not proposal.evidence:
             raise AppError(422, "STRATEGY_EVIDENCE_REQUIRED", "真实候选方向至少需要一条原文证据")
-        if proposal.basis == "mock" and proposal.evidence:
+        if proposal.basis == "mock" and (proposal.evidence or proposal.comparisons):
             raise AppError(422, "MOCK_EVIDENCE_CONFLICT", "模拟方案不能附带伪装为真实支持的证据")
-        evidence = []
-        for evidence_index, item in enumerate(proposal.evidence):
+        evidence, comparisons = [], []
+        support_ids = {item.application_id for item in proposal.evidence}
+        if any(item.application_id in support_ids for item in proposal.comparisons):
+            raise AppError(422, "STRATEGY_COMPARISON_OVERLAP", "同一方向的对照申请和支持申请需分开选取")
+        for evidence_index, item in enumerate(proposal.evidence + proposal.comparisons):
             row = patents.get(str(item.application_id))
-            if not row or _text(item.quote) not in _text(f"{row.title}\n{row.abstract}"):
+            quote = item.quote
+            if row and quote.startswith("ref-"):
+                quote = strategy_quotes(row).get(quote, "")
+            if not row or not quote or _text(quote) not in _text(f"{row.title}\n{row.abstract}"):
                 label = row.application_number if row else str(item.application_id)
                 raise AppError(422, "STRATEGY_EVIDENCE_MISMATCH",
-                    f"方向 {index + 1} 的证据 {evidence_index + 1}（{label}）未匹配原文。请读取该申请，复制标题或摘要连续原文，保留括号、部件编号和标点。")
-            evidence.append({"application_id": row.id, "application_number": row.application_number, "quote": item.quote})
+                    f"方向 {index + 1} 的证据 {evidence_index + 1}（{label}）未匹配原文。请读取该申请，优先选用该申请 quotes 中的片段编号，或复制标题或摘要连续原文。")
+            entry = {"application_id": row.id, "application_number": row.application_number, "quote": quote}
+            if item.application_id in support_ids:
+                evidence.append(entry)
+            else:
+                comparisons.append({**entry, "title": row.title, "applicants": row.applicants})
+        if comparisons and not all(any(row["application_number"] in proposal.technical_difference for row in group)
+                                   for group in (evidence, comparisons)):
+            left, right = evidence[0]["application_number"], comparisons[0]["application_number"]
+            raise AppError(422, "STRATEGY_COMPARISON_REQUIRED",
+                           f"方向 {index + 1} 的 technical_difference 需使用双方完整申请号。"
+                           f"保留证据不变，对比支持申请 {left} 与对照申请 {right} 的具体技术特征，两个申请号都要原样写入。")
+        if proposal.basis == "evidence":
+            sources = _metrics(brief + " " + " ".join(row["quote"] for row in evidence + comparisons))
+            for phase in proposal.phases:
+                if extra := _metrics(phase.acceptance) - sources:
+                    raise AppError(422, "STRATEGY_METRIC_UNVERIFIED",
+                                   f"阶段“{phase.title}”的 {'、'.join(sorted(extra))} 缺少依据。删除所有无来源数字，"
+                                   "用相同工况下相对基线的改善或退化作为验收条件。仅添加待测字样仍不合格。")
         supported = sorted({item["application_id"] for item in evidence})
         identifier = "strategy-" + hashlib.sha256((proposal.title + str(index)).encode()).hexdigest()[:16]
         phases = [{"id": f"{identifier}-phase-{i + 1}", "title": phase.title,
@@ -48,10 +86,12 @@ def build_directions(session, analysis, proposals, agent_model, allow_mock=False
             "basis": proposal.basis, "provenance": {"kind": proposal.basis, "agent_model": agent_model,
                 "source_analysis_id": analysis.id, "label": "模拟方案（不计入真实专利证据）" if proposal.basis == "mock" else "原文支持的研究建议"},
             "support_count": len(supported), "supporting_application_ids": supported, "evidence": evidence,
-            "conditions": proposal.conditions,
+            "goal_fit": proposal.goal_fit, "technical_difference": proposal.technical_difference,
+            "evidence_gaps": proposal.evidence_gaps, "conditions": proposal.conditions,
             "risks": [{"id": f"{identifier}-risk-{i}", "title": text, "status": "pending_validation"} for i, text in enumerate(proposal.risks)],
             "phases": phases, "actions": [action for phase in phases for action in phase["actions"]],
-            "counterexample_search": {"status": "not_performed", "results": [], "interpretation": "尚未执行针对本方案的反例检索。"},
+            "counterexample_search": {"status": "completed" if comparisons else "not_performed",
+                "results": comparisons, "interpretation": "仅供技术对照，竞争关系待核实。" if comparisons else "尚未核实对照申请。"},
             "external_validation": {"status": "not_performed", "reason": "待补充权利要求、法律状态、同族和外部检索；当前为研究建议。"}})
     return result
 
@@ -67,7 +107,12 @@ def persist_strategy(ctx):
             if base.project_id != ctx.project_id or base.scope_version_id != ctx.scope_version_id or base.dataset_version_ids != ctx.dataset_version_ids:
                 raise AppError(409, "STRATEGY_CONTEXT_CHANGED", "方案的分析、范围和数据必须一致")
             proposals = [agent_contracts.StrategyDirection.model_validate(value) for value in ctx.payload["directions"]]
-            items = build_directions(session, base, proposals, ctx.payload["agent_model"], ctx.payload.get("allow_mock", False))
+            from app.models import Message, ScopeVersion
+            scope = session.get(ScopeVersion, base.scope_version_id)
+            message = session.get(Message, ctx.payload["source_message_id"]) if ctx.payload.get("source_message_id") else None
+            brief = " ".join(str(scope.content.get(k, "")) for k in ("goal", "need", "focus"))
+            items = build_directions(session, base, proposals, ctx.payload["agent_model"],
+                                     ctx.payload.get("allow_mock", False), brief=brief + (message.content if message else ""))
             views = deepcopy(base.views)
             revised = AnalysisResult(id=new_id(), project_id=ctx.project_id, run_id=ctx.run_id,
                 scope_version_id=base.scope_version_id, dataset_version_ids=list(base.dataset_version_ids),
@@ -103,7 +148,7 @@ def persist_strategy(ctx):
                     patent = session.get(PatentApplication, original["application_id"])
                     row = Evidence(id=new_id(), project_id=ctx.project_id, analysis_id=revised.id,
                         application_id=patent.id, kind="patent", content={**original, "direction_id": item["id"], "title": patent.title,
-                        "abstract": original["quote"], "source_sheet": patent.source_sheet, "source_row": patent.source_row,
+                        "abstract": patent.abstract, "applicants": patent.applicants, "source_sheet": patent.source_sheet, "source_row": patent.source_row,
                         "dataset_version_id": patent.dataset_version_id})
                     session.add(row)
                     strategy_evidence.append(row.id)

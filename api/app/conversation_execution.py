@@ -256,6 +256,86 @@ def scope_editable_for_run(run):
     return action in {"chat", "analyze", "generate_report"} and (not run.payload.get("reference_version_id") or bool(run.payload.get("research_id")) or bool(run.payload.get("research_proposal")))
 
 
+
+def accept_execution(session, run, project, values, expected_scope_version_id=None, *, source="user_confirmation"):
+    """Apply the same frozen target and scope decision for explicit requests and cards."""
+    from app.data_service import validate_scope
+    from app.models import Conversation
+    from app.resource_service import owned
+
+    submitted_scope = values.get("scope")
+    research = session.get(ResearchVersion, run.payload["research_id"]) if run.payload.get("research_id") else None
+    forwarded = {}
+    destination = None
+    if run.input_request.get("research_assignment"):
+        from app.research_service import confirm_assignment
+        research, destination = confirm_assignment(session, run, values.get("research_choice"))
+        if run.payload["research_decision"]["choice"] == "existing" and run.input_request.get("report_base_version_id"):
+            version = owned(session, ReportVersion, run.input_request["report_base_version_id"])
+            expected_head = run.input_request["target_expected_current_version_id"]
+            if version.research_id != research.id or research.current_revision_id != expected_head or version.id != expected_head:
+                raise AppError(409, "REPORT_VERSION_CONFLICT", "目标研究的报告已变化，请重新核对")
+            targets = values.get("block_ids", run.input_request.get("block_ids", []))
+            valid_ids = {block["id"] for block in version.content["blocks"]}
+            if not isinstance(targets, list) or any(target not in valid_ids for target in targets) or (
+                    run.input_request.get("select_blocks") and not targets):
+                raise AppError(422, "BLOCK_TARGET_REQUIRED", "请选择目标报告内需要修改的正文块")
+            run.payload = {**run.payload, "target_version_id": version.id,
+                           "target_current_id": expected_head, "target_block_ids": targets}
+        if run.payload.get("plan", {}).get("action", run.kind) == "generate_report":
+            from app.research_service import set_context
+            set_context(session, research, scope_id=run.scope_version_id,
+                        dataset_ids=run.dataset_version_ids, analysis_id=run.payload.get("analysis_id"))
+    editable = scope_editable_for_run(run)
+    if submitted_scope is not None or (run.input_request.get("research_assignment") and editable):
+        existing_scope = session.get(ScopeVersion, run.scope_version_id)
+        proposed = run.input_request.get("scope", {}) if run.input_request.get("research_assignment") else {}
+        confirmed_scope = validate_scope({**existing_scope.content, **proposed, **(submitted_scope or {})}, inherited=existing_scope.content)
+        if confirmed_scope != existing_scope.content or not existing_scope.confirmed:
+            if not editable:
+                raise AppError(409, "SCOPE_SNAPSHOT_FIXED", "此操作采用报告的固定范围，请在生成新报告时调整范围")
+            expected_scope = expected_scope_version_id or run.scope_version_id
+            if str(expected_scope) != run.scope_version_id:
+                raise AppError(409, "SCOPE_VERSION_CONFLICT", "确认范围已变化，请重新核对")
+            from app.main import update_scope
+            scope = update_scope(session, project, expected_scope, confirmed_scope, True, research)
+            run.scope_version_id = scope.id
+            run.payload = {key: value for key, value in run.payload.items()
+                           if key not in {"analysis_id", "execution_authorization"}}
+    allowed = set(run.input_request["allowed_actions"])
+    if run.payload.get("research_decision", {}).get("choice") == "new":
+        allowed |= {"analyze", "generate_report"}
+    run.payload = {**run.payload, "execution_authorization": {
+        "context": execution_context(session, run), "allowed_actions": sorted(allowed)}}
+    target_conversation = destination.id if destination else run.input_request.get("target_conversation_id")
+    if target_conversation and target_conversation != run.conversation_id:
+        destination = owned(session, Conversation, target_conversation, lock=True)
+        if not research or destination.id != research.main_conversation_id or destination.project_id != project.id:
+            raise AppError(409, "RESEARCH_CONVERSATION_CHANGED", "报告主对话已变化，请重新核对")
+        origin = owned(session, Message, run.payload["message_id"])
+        from app.conversation_versions import check_send
+        check_send(session, destination, None)
+        linked = Message(conversation_id=destination.id, run_id=run.id, role="user", content=origin.content,
+                         reference=origin.reference, attachments=list(origin.attachments),
+                         patent_references=list(origin.patent_references), cards=[])
+        session.add(linked)
+        session.flush()
+        origin.run_id = None
+        origin.cards = [card for card in origin.cards if card.get("type") != "task"] + [{
+            "type": "forward", "title": "已转交报告主对话", "conversation_id": destination.id, "message_id": linked.id}]
+        run.conversation_id = destination.id
+        run.payload = {**run.payload, "source_message_id": origin.id, "source_conversation_id": origin.conversation_id,
+                       "message_id": linked.id, "forwarding": {"conversation_id": destination.id, "message_id": linked.id}}
+        run.payload = {**run.payload, "execution_authorization": {
+            **run.payload["execution_authorization"], "context": execution_context(session, run)}}
+        forwarded = {"conversation_id": destination.id, "message_id": linked.id, "research_id": research.id}
+    elif destination:
+        forwarded = {"conversation_id": destination.id, "message_id": run.payload.get("message_id"), "research_id": research.id}
+    run.payload = {**run.payload, "execution_authorization": {
+        **run.payload["execution_authorization"], "source": source}}
+    return forwarded
+
+
 def require_execution(ctx, kinds):
     if not ctx.conversation_id or not ctx.payload.get("message_id"):
         return
@@ -275,6 +355,24 @@ def require_execution(ctx, kinds):
             return
         actions = [{"kind": kind, "label": LABELS[kind]} for kind in dict.fromkeys(kinds)]
         request = execution_request(session, run, actions, changed=bool(authorization))
+        assignment = request.get("research_assignment", {})
+        plan = run.payload.get("plan", {})
+        direct = (run.payload.get("agent_runtime_version") and not authorization
+                  and assignment.get("intent") != "choose" and not request.get("select_blocks")
+                  and not plan.get("select_report_target")
+                  and not (plan.get("chart_mode") == "data" and not plan.get("chart_filters")))
+        if direct:
+            run.input_request = request
+            accept_execution(session, run, session.get(Project, ctx.project_id),
+                {"confirmed": True, "research_choice": assignment.get("recommended")},
+                source="explicit_user_request")
+            run.input_request = None
+            ctx.payload = dict(run.payload)
+            ctx.scope_version_id, ctx.dataset_version_ids = run.scope_version_id, list(run.dataset_version_ids)
+            ctx.conversation_id = run.conversation_id
+            emit_event(session, run.id, "execution.authorized", {
+                "source": "explicit_user_request", "actions": kinds})
+            return
         run.status, run.input_request = "waiting_input", request
         run.lease_token, run.lease_expires_at = None, None
         emit_event(session, run.id, "input.required", request)
@@ -311,8 +409,19 @@ def run_activity(ctx, activity_id, kind, callback, *, details=None):
 
 
 def report_change_summary(content, parent_content):
-    before = {block["id"]: block for block in parent_content.get("blocks", [])}
-    after = {block["id"]: block for block in content.get("blocks", [])}
+    def blocks(value):
+        rows = value.get("blocks", [])
+        if content.get("schema_version") == 2 or parent_content.get("schema_version") == 2:
+            from patentcompass_core.report_document import comparison_blocks
+            rows = comparison_blocks(value)
+        def comparable(item):
+            if isinstance(item, list):
+                return [comparable(value) for value in item]
+            if isinstance(item, dict):
+                return {key: comparable(value) for key, value in item.items() if key != "id"}
+            return item
+        return {block["id"]: comparable(block) for block in rows}
+    before, after = blocks(parent_content), blocks(content)
     common = before.keys() & after.keys()
     return {"title": int(content.get("title") != parent_content.get("title")),
             "added": len(after.keys() - before.keys()), "removed": len(before.keys() - after.keys()),
@@ -398,4 +507,12 @@ def activities_for_run(session, run):
         if activity["status"] == "running" and run.status in {"failed", "cancelled"}:
             activity["status"] = run.status
         _artifact_details(session, activity)
-    return list(activities.values())
+        # Follow only the strategy revision derived from this turn’s original analysis.
+        if (activity["kind"] == "analyze" and run.result and run.result.get("report_version_id")
+                and run.result.get("analysis_id") and activity.get("analysis_id")):
+            from app.models import AnalysisResult
+            final = session.get(AnalysisResult, run.result["analysis_id"])
+            if final and final.revision_of_id == activity["analysis_id"]:
+                activity["analysis_id"] = final.id
+    # A combined run publishes a version before its download is available.
+    return sorted(activities.values(), key=lambda item: bool(item.get("file_id")) or item["kind"] == "export")

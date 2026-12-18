@@ -13,7 +13,7 @@ from app.errors import AppError
 from app.files import resolve_file
 from app.jobs import WaitingForInput, emit_event
 from app.models import (DatasetSource, DatasetVersion, ImportConflict, PatentApplication,
-                        PatentPublication, StoredFile, new_id)
+                        PatentPublication, Project, StoredFile, new_id)
 
 def _json_value(value):
     return value.isoformat() if isinstance(value, (date, datetime)) else copy.deepcopy(value)
@@ -227,4 +227,11 @@ def merge_dataset(ctx) -> dict:
 
     result = ctx.step("finalize_merge", finalize)
     ctx.emit("dataset.ready", result)
+    from app.config import get_settings
+    if get_settings().embedding_enabled:
+        from app.data_service import schedule_embedding_index
+        with session_scope() as session:
+            ctx.guard(session)
+            schedule_embedding_index(session, session.get(Project, ctx.project_id) if ctx.project_id else None,
+                                     [result["dataset_version_id"]])
     return result

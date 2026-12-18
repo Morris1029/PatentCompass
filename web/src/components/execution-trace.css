@@ -1,0 +1,9 @@
+.execution-trace { margin: 0 0 18px; padding: 10px 14px; border-left: 2px solid #c9dfda; color: #496d72; }
+.execution-trace > summary { cursor: pointer; font-size: 13px; color: #637f80; }
+.execution-trace > ol { list-style: none; padding: 8px 0 0; margin: 0; max-height: 480px; overflow-y: auto; }
+.execution-trace li + li { margin-top: 10px; }
+.execution-tool { display: flex; gap: 9px; align-items: baseline; font-size: 13px; }
+.execution-tool > :last-child { margin-left: auto; white-space: nowrap; }
+.execution-tool.succeeded > :first-child { color: var(--accent); }
+.execution-phase .message-markdown { font-size: 13px; line-height: 1.8; }
+.execution-phase .message-markdown p { margin: 5px 0; }

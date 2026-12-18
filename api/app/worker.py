@@ -4,7 +4,11 @@ from celery.signals import worker_process_init
 from app.config import get_settings
 
 celery_app = Celery("patentcompass", broker=get_settings().redis_url)
+# Load the shared runtime once before prefork, so the first five requests don't
+# all pay for importing the model client, spreadsheet and document libraries.
 celery_app.conf.update(task_serializer="json", accept_content=["json"], task_ignore_result=True,
+                       imports=("app.jobs", "app.agent_runtime", "app.orchestration", "app.data_service",
+                                "app.report_service", "app.materials_service"),
                        task_acks_late=True, task_reject_on_worker_lost=True, worker_prefetch_multiplier=1,
                        broker_connection_retry_on_startup=True, broker_connection_timeout=2,
                        broker_transport_options={"socket_connect_timeout": 2, "socket_timeout": 2,

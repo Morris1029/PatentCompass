@@ -10,7 +10,7 @@ from patentcompass_core.semantics import (
     TAXONOMY_PROMPT_VERSION, _digest, analysis_draft, assemble_taxonomy, assign_themes as _assign,
     classification_source,
     candidate_directions as _directions, decode_response as _json_message, extract_records,
-    group_dimension, taxonomy_labels, validate_extraction as _valid_extraction,
+    group_dimension, taxonomy_examples, taxonomy_labels, validate_extraction as _valid_extraction,
 )
 from patentcompass_core.statistics import compute_statistics
 
@@ -59,13 +59,14 @@ def _extract_batch(ctx, patents, model):
             "cached_count": len(patents) - len(pending)}
 
 
-def _taxonomy(ctx, extractions):
+def _taxonomy(ctx, extractions, generate_callable=None):
     version = prompt_version("semantic-taxonomy", TAXONOMY_PROMPT_VERSION)
     labels = taxonomy_labels(extractions)
     if not any(labels.values()):
         return {"version": _digest(labels), "themes": {dimension: [] for dimension in DIMENSIONS}, "mapping": {}}
     model = get_settings().llm_model
-    labels_hash = _digest(labels)
+    examples = taxonomy_examples(extractions)
+    labels_hash = _digest([labels, examples])
     cache_key = _digest({"labels_hash": labels_hash, "model": model,
                         "model_options": getattr(get_settings(), "llm_extra_body", {}),
                         "prompt_version": version, "schema_version": SCHEMA_VERSION})
@@ -73,7 +74,7 @@ def _taxonomy(ctx, extractions):
         cached = session.scalar(select(SemanticCache).where(SemanticCache.cache_key == cache_key))
         if cached:
             return cached.extraction
-    dimension_keys = {dimension: _digest({"labels": values, "model": model, "dimension": dimension,
+    dimension_keys = {dimension: _digest({"labels": values, "quotes": examples[dimension], "model": model, "dimension": dimension,
         "model_options": getattr(get_settings(), "llm_extra_body", {}), "prompt_version": version,
         "schema_version": SCHEMA_VERSION}) for dimension, values in labels.items()}
     with session_scope() as session:
@@ -82,7 +83,7 @@ def _taxonomy(ctx, extractions):
     results = {dimension: dimension_cache[key] for dimension, key in dimension_keys.items() if key in dimension_cache}
 
     def request(dimension):
-        return group_dimension(dimension, labels, model_provider.chat)
+        return group_dimension(dimension, labels, generate_callable or model_provider.chat, examples[dimension])
 
     errors = []
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -173,8 +174,9 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
         for view in analysis.views.values():
             view["chart_ids"] = [identifiers[value] for value in view["chart_ids"]]
             view["evidence_ids"] = [identifiers[value] for value in view["evidence_ids"]]
-        _update_analysis_context(session, ctx, analysis,
-                                 ctx.payload["expected_current_analysis_id"] if revision_of_id else None)
+        if not ctx.payload.get("explore_set_id"):
+            _update_analysis_context(session, ctx, analysis,
+                                     ctx.payload["expected_current_analysis_id"] if revision_of_id else None)
         ctx.guard(session)
         session.flush()
         return {**_analysis_result(session, analysis), **coverage}
@@ -186,8 +188,8 @@ def analyze(ctx):
         raise AppError(503, "MODEL_NOT_CONFIGURED", "全量语义分析需要配置对话模型，可先运行统计分析")
     with session_scope() as session:
         project = session.get(Project, ctx.project_id)
-        patents = search_patents(session, project, {"scope_version_id": ctx.scope_version_id,
-                                                  "dataset_version_ids": ctx.dataset_version_ids})["items"]
+        from app.exploration import task_filters
+        patents = search_patents(session, project, task_filters(session, ctx))["items"]
     if not patents:
         raise AppError(422, "NO_SELECTED_PATENTS", "当前范围没有可分析的申请，请调整范围")
     extractions, cached_count = {}, 0
@@ -238,6 +240,9 @@ def revise_analysis(ctx):
         if not correction["theme_ids"]:
             row["assignment"]["review_reasons"].append(dimension + ":user_unclassified")
         row["assignment"]["evidence"] = [evidence for evidence in row["assignment"]["evidence"] if evidence["dimension"] != dimension]
+        if "unmapped_evidence" in row["assignment"]:
+            row["assignment"]["unmapped_evidence"] = [item for item in row["assignment"]["unmapped_evidence"]
+                                                       if item["dimension"] != dimension]
         row["assignment"].setdefault("corrections", []).append({"dimension": dimension, "theme_ids": correction["theme_ids"],
                                                                 "source": "user", "base_analysis_id": base.id})
         row["status"] = "review" if row["assignment"]["review_reasons"] else "classified"

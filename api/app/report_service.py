@@ -64,53 +64,91 @@ def _project(session, project_id):
 
 def _load_snapshot(ctx):
     with session_scope() as session:
-        project = session.get(Project, ctx.project_id)
-        if not project:
-            raise AppError(404, "PROJECT_NOT_FOUND", "项目不存在")
-        report = session.scalar(select(Report).where(Report.project_id == project.id))
-        research = research_for_context(session, ctx, report) if report else None
-        analysis_id = ctx.payload.get("analysis_id") or (
-            context_for(session, research)["analysis_id"] if research else project.current_analysis_id)
-        analysis = session.get(AnalysisResult, analysis_id) if analysis_id else None
-        if not analysis or analysis.project_id != ctx.project_id:
-            raise AppError(409, "ANALYSIS_REQUIRED", "请先完成本项目的数据分析")
-        if (analysis.scope_version_id != ctx.scope_version_id
-                or sorted(analysis.dataset_version_ids) != sorted(ctx.dataset_version_ids)):
-            raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "分析结果与任务的数据或范围版本不一致")
-        scope = session.get(ScopeVersion, analysis.scope_version_id)
-        sources = []
-        for version_id in analysis.dataset_version_ids:
-            dataset = session.get(DatasetVersion, version_id)
-            source_file = session.get(StoredFile, dataset.source_file_id)
-            sources.append({"dataset_version_id": version_id,
-                            "source_file_id": dataset.source_file_id,
-                            "file_name": source_file.original_name, "sha256": source_file.sha256,
-                            "rule_version": dataset.rule_version, "quality": dataset.quality,
-                            "source_metadata": dataset.source_metadata})
-        from app.chart_service import snapshot as chart_snapshot
-        charts = [chart_snapshot(session, chart) for chart in session.scalars(select(Chart).where(
-            Chart.analysis_id == analysis.id).order_by(Chart.kind, Chart.id))]
-        evidence = [{"id": row.id, "kind": row.kind, "application_id": row.application_id,
-                     "content": row.content}
-                    for row in session.scalars(select(Evidence).where(
-                        Evidence.analysis_id == analysis.id).order_by(Evidence.id))]
-        records = list(session.scalars(select(PatentApplication).where(
-            PatentApplication.id.in_(analysis.patent_ids)).order_by(
-                PatentApplication.application_date.desc(), PatentApplication.application_number).limit(5)))
-        representatives = []
-        for row in records:
-            publications = list(session.scalars(select(PatentPublication.publication_number).where(
-                PatentPublication.application_id == row.id).order_by(PatentPublication.publication_number)))
-            representatives.append({"application_id": row.id, "application_number": row.application_number,
-                                    "publication_numbers": publications, "title": row.title,
-                                    "abstract": row.abstract, "applicants": row.applicants,
-                                    "source_sheet": row.source_sheet, "source_row": row.source_row,
-                                    "dataset_version_id": row.dataset_version_id})
-        return deepcopy({"project_name": project.name, "analysis_id": analysis.id,
-                         "analysis_run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
-                         "scope": scope.content, "dataset_version_ids": analysis.dataset_version_ids,
-                         "summary": analysis.summary, "views": analysis.views, "sources": sources,
-                         "charts": charts, "evidence": evidence, "representatives": representatives})
+        return load_snapshot(session, ctx)
+
+
+def load_snapshot(session, ctx):
+    project = session.get(Project, ctx.project_id)
+    if not project:
+        raise AppError(404, "PROJECT_NOT_FOUND", "项目不存在")
+    report = session.scalar(select(Report).where(Report.project_id == project.id))
+    research = research_for_context(session, ctx, report) if report else None
+    analysis_id = ctx.payload.get("analysis_id") or (
+        context_for(session, research)["analysis_id"] if research else project.current_analysis_id)
+    analysis = session.get(AnalysisResult, analysis_id) if analysis_id else None
+    if not analysis or analysis.project_id != ctx.project_id:
+        raise AppError(409, "ANALYSIS_REQUIRED", "请先完成本项目的数据分析")
+    if (analysis.scope_version_id != ctx.scope_version_id
+            or sorted(analysis.dataset_version_ids) != sorted(ctx.dataset_version_ids)):
+        raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "分析结果与任务的数据或范围版本不一致")
+    scope = session.get(ScopeVersion, analysis.scope_version_id)
+    sources = []
+    for version_id in analysis.dataset_version_ids:
+        dataset = session.get(DatasetVersion, version_id)
+        source_file = session.get(StoredFile, dataset.source_file_id)
+        sources.append({"dataset_version_id": version_id,
+                        "source_file_id": dataset.source_file_id,
+                        "file_name": source_file.original_name, "sha256": source_file.sha256,
+                        "rule_version": dataset.rule_version, "quality": dataset.quality,
+                        "source_metadata": dataset.source_metadata})
+    from app.chart_service import snapshot as chart_snapshot
+    charts = [chart_snapshot(session, chart) for chart in session.scalars(select(Chart).where(
+        Chart.analysis_id == analysis.id).order_by(Chart.kind, Chart.id))]
+    evidence = [{"id": row.id, "kind": row.kind, "application_id": row.application_id,
+                 "content": row.content}
+                for row in session.scalars(select(Evidence).where(
+                    Evidence.analysis_id == analysis.id).order_by(Evidence.id))]
+    # Older analysis snapshots may contain only a quote or omit applicant names.
+    patents = [r for r in evidence if r["kind"] == "patent" and r["application_id"] in analysis.patent_ids]
+    originals = {row.id: row for row in session.scalars(select(PatentApplication).where(
+        PatentApplication.id.in_({r["application_id"] for r in patents}))).all()}
+    for ref in patents:
+        if row := originals.get(ref["application_id"]):
+            ref["content"] = {**ref["content"], "applicants": row.applicants, "abstract": row.abstract,
+                              "application_date": row.application_date.isoformat()}
+    records = list(session.scalars(select(PatentApplication).where(
+        PatentApplication.id.in_(analysis.patent_ids)).order_by(
+            PatentApplication.application_date.desc(), PatentApplication.application_number).limit(5)))
+    representatives = []
+    for row in records:
+        publications = list(session.scalars(select(PatentPublication.publication_number).where(
+            PatentPublication.application_id == row.id).order_by(PatentPublication.publication_number)))
+        representatives.append({"application_id": row.id, "application_number": row.application_number,
+                                "publication_numbers": publications, "title": row.title,
+                                "abstract": row.abstract, "applicants": row.applicants,
+                                "source_sheet": row.source_sheet, "source_row": row.source_row,
+                                "dataset_version_id": row.dataset_version_id})
+    origin = {}
+    if fixed := scope.content.get("fixed_selection"):
+        from app.exploration import frozen
+        group = frozen(session, ctx.project_id, fixed["id"])
+        origin = {"label": group.get("label"), "filters": {k: v for k, v in group.get("filters", {}).items()
+                  if k != "application_ids" and v != "" and v is not None}}
+    offices = {}
+    countries, families = {}, set()
+    located = numbered = 0
+    for date, geo in session.execute(select(PatentApplication.application_date,
+            PatentApplication.raw_record["_geo"]).where(PatentApplication.id.in_(analysis.patent_ids))):
+        geo = geo or {}
+        origins = set(geo.get("countries") or [])
+        located += bool(origins)
+        for country in origins:
+            countries[country] = countries.get(country, 0) + 1
+        if family := geo.get("family_id"):
+            families.add(family)
+            numbered += 1
+        for code in set(geo.get("offices") or []):
+            years = offices.setdefault(code, {})
+            years[str(date.year)] = years.get(str(date.year), 0) + 1
+    from app.study_evidence import selection_hash
+    return deepcopy({"selection_sha256": selection_hash(analysis.patent_ids),
+                     "selection_origin": origin, "office_years": offices,
+                     "coverage": {"countries": countries, "located": located, "numbered": numbered, "families": len(families)},
+                     "project_name": project.name, "analysis_id": analysis.id,
+                     "analysis_run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
+                     "scope": scope.content, "dataset_version_ids": analysis.dataset_version_ids,
+                     "summary": analysis.summary, "views": analysis.views, "sources": sources,
+                     "charts": charts, "evidence": evidence, "representatives": representatives})
 
 
 def build_report_content(snapshot):
@@ -127,6 +165,8 @@ def _report_target(ctx):
             session.flush()
         research = research_for_context(session, ctx, report)
         ctx.guard(session)
+        if ctx.payload.get("explore_set_id") and research.current_revision_id != ctx.payload.get("expected_current_version_id"):
+            raise AppError(409, "REPORT_VERSION_CONFLICT", "报告已更新，请重新核对目标版本")
         if ctx.payload.get("external_agent"):
             from app.agent_service import check_context
             check_context(session, ctx)
@@ -156,6 +196,9 @@ def generate_report(ctx):
     target = ctx.step("report_target_snapshot", lambda: _report_target(ctx))
     snapshot = ctx.step("report_snapshot", lambda: _load_snapshot(ctx))
     content = build_report_content(snapshot)
+    if ctx.payload.get("explore_set_id"):
+        content["blocks"].insert(1, {"id": str(uuid5(NAMESPACE_URL, f"{ctx.run_id}:selection")),
+            "type": "paragraph", "text": ctx.payload["selection_text"], "origin": "user"})
     if ctx.payload.get("report_mode") == "ai":
         from app.model_provider import chat
 
@@ -238,10 +281,16 @@ def revise_report(ctx):
                     raise AppError(404, "CONVERSATION_NOT_FOUND", "来源对话不存在或不属于当前项目")
             block = None
             content = deepcopy(base.content)
-            if payload.get("operations"):
+            if payload.get("document") is not None:
+                from app.report_document_service import resolve_document
+                content = resolve_document(session, ctx.project_id, payload["document"], base=base.content,
+                                           analysis_id=base.analysis_id, namespace=ctx.run_id)
+            elif payload.get("operations"):
                 content = apply_operations(session, ctx.project_id, content, payload["operations"], ctx.run_id)
             else:
-                block = next((row for row in base.content["blocks"] if row["id"] == payload["block_id"]), None)
+                from patentcompass_core.report_document import content_for_targets
+                content = content_for_targets(content, [payload["block_id"]])
+                block = next((row for row in content["blocks"] if row["id"] == payload["block_id"]), None)
                 if not block:
                     raise AppError(404, "BLOCK_NOT_FOUND", "指定正文块不存在")
                 if block["type"] not in {"paragraph", "heading"}:
@@ -256,7 +305,7 @@ def revise_report(ctx):
                     "source_message_id": payload.get("source_message_id") or payload.get("message_id")}
 
     base = ctx.step("revision_snapshot", prepare)
-    if payload.get("operations"):
+    if payload.get("operations") or payload.get("document") is not None:
         content = base["content"]
     elif payload.get("replacement_text") is not None:
         replacement = payload["replacement_text"]
@@ -269,13 +318,14 @@ def revise_report(ctx):
             return {"text": next(block["text"] for block in revised["blocks"] if block["id"] == payload["block_id"])}
 
         replacement = ctx.step("revision_text", rewrite)["text"]
-    if not payload.get("operations"):
+    if not payload.get("operations") and payload.get("document") is None:
         content = replace_block(base["content"], payload["block_id"], replacement)
     ctx.check_cancelled()
     candidate = {key: value for key, value in base.items() if key not in {"block", "content", "chart_ids"}}
     candidate.update({"content": content, "change_kind": "edit",
         "instruction": payload.get("instruction") or ("按结构化操作修改报告" if payload.get("operations") else "替换指定文字块"),
-        "summary": f"完成 {len(payload['operations'])} 项报告修改" if payload.get("operations") else "修改所选报告文字"})
+        "summary": "保存整篇报告修改" if payload.get("document") is not None else
+                   f"完成 {len(payload['operations'])} 项报告修改" if payload.get("operations") else "修改所选报告文字"})
     return _complete_candidate(ctx, "revision_candidate", candidate)
 
 
@@ -322,7 +372,23 @@ def render_chart(option, output_path):
 
 def build_docx(content, version_number, *, check_cancelled=lambda: None):
     return core_rendering.build_docx(content, version_number, render_chart_callable=render_chart,
-                                    default_layout=DEFAULT_REPORT_LAYOUT, check_cancelled=check_cancelled)
+                                    default_layout=DEFAULT_REPORT_LAYOUT, check_cancelled=check_cancelled,
+                                    load_image_callable=load_report_image)
+
+
+def load_report_image(asset):
+    from app.resource_service import owned
+    from app.files import resolve_file
+    import hashlib
+    with session_scope() as session:
+        source = owned(session, StoredFile, asset["file_id"])
+        path = resolve_file(source.key)
+        if not path.is_file():
+            raise AppError(404, "REPORT_IMAGE_MISSING", "报告固定图片文件已不可用")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != asset["sha256"]:
+            raise AppError(409, "REPORT_IMAGE_CHANGED", "报告图片与冻结内容不一致")
+        return data
 
 
 def export_report(ctx):

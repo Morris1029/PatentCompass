@@ -118,6 +118,7 @@ class Conversation(Record, Base):
     __tablename__ = "conversations"
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
     title: Mapped[str] = mapped_column(String(300))
+    turn_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class Message(Record, Base):
@@ -129,13 +130,16 @@ class Message(Record, Base):
     reference: Mapped[dict | None] = mapped_column(JSONB)
     attachments: Mapped[list] = mapped_column(JSONB, default=list)
     cards: Mapped[list] = mapped_column(JSONB, default=list)
+    answer_group_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False), index=True)
+    answer_hidden: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    patent_references: Mapped[list] = mapped_column(JSONB, default=list, server_default="[]")
 
 
 class ResearchRun(Record, Base):
     __tablename__ = "research_runs"
     owner_id: Mapped[str] = mapped_column(String(100), index=True)
     project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), index=True)
-    conversation_id: Mapped[str | None] = mapped_column(ForeignKey("conversations.id"))
+    conversation_id: Mapped[str | None] = mapped_column(ForeignKey("conversations.id"), index=True)
     kind: Mapped[str] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(30), default="queued", index=True)
     payload: Mapped[dict] = mapped_column(JSONB, default=dict)
@@ -279,6 +283,7 @@ class Material(Record, Base):
     status: Mapped[str] = mapped_column(String(30), default="pending")
     run_id: Mapped[str | None] = mapped_column(ForeignKey("research_runs.id"), index=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    source_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
     error: Mapped[dict | None] = mapped_column(JSONB)
 
 

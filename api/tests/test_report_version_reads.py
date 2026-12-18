@@ -138,7 +138,10 @@ def test_display_detail_projects_only_rendered_content_and_preserves_all_metadat
         response = client.get(path, params={"view": "display"})
     assert response.status_code == 200, response.text
     display = response.json()
-    assert display["content"] == {key: complete["content"][key] for key in ("title", "layout", "blocks")}
+    assert {key: display["content"][key] for key in ("title", "layout", "blocks")} == {
+        key: complete["content"][key] for key in ("title", "layout", "blocks")}
+    assert display["content"]["document"]["type"] == "doc"
+    assert display["content"]["schema_version"] == 1
     assert {key: value for key, value in display.items() if key != "content"} == {
         key: value for key, value in complete.items() if key != "content"}
     assert "FROZEN_SOURCE" not in response.text and "source" in complete["content"]
@@ -146,7 +149,8 @@ def test_display_detail_projects_only_rendered_content_and_preserves_all_metadat
     sql, parameters = statements[0]
     selected = sql.split("FROM report_versions", 1)[0]
     assert not re.search(r"report_versions\.content\s*(?:,|AS\b|FROM\b)", selected)
-    assert {value for key, value in parameters.items() if key.startswith("content_")} == {"title", "layout", "blocks"}
+    assert {value for key, value in parameters.items() if key.startswith("content_")} == {
+        "title", "layout", "blocks", "schema_version", "document", "assets", "source_references"}
     assert client.get(path, params={"view": "full"}).json() == complete
     assert client.get(path, params={"view": "unsupported"}).status_code == 422
 

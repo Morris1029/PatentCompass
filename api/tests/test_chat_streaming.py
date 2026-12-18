@@ -185,7 +185,7 @@ def test_public_deltas_are_queryable_before_final_message_is_saved_with_unicode_
     assert cached.result["_stream_id"] == completed["stream"]["stream_id"]
 
 
-def test_tool_round_resets_transitional_draft_before_confirmation_and_keeps_final_answer_only(
+def test_tool_round_keeps_public_phase_before_confirmation_and_final_answer(
         db_session, project, monkeypatch, client, configured_chat):
     calls, searches = [], []
 
@@ -209,7 +209,7 @@ def test_tool_round_resets_transitional_draft_before_confirmation_and_keeps_fina
     waiting = _status(client, sent["run_id"])
     assert waiting["status"] == "waiting_input", waiting
     assert waiting["input_request"]["kind"] == "execution_confirmation"
-    assert waiting["stream"]["status"] == "reset" and waiting["stream"]["content"] == ""
+    assert waiting["stream"]["status"] == "phase_completed" and waiting["stream"]["content"] == "我先查找相关资料。"
     assert searches == [] and len(calls) == 1
     assert db_session.scalar(select(Message.id).where(
         Message.run_id == sent["run_id"], Message.role == "assistant")) is None
@@ -224,7 +224,7 @@ def test_tool_round_resets_transitional_draft_before_confirmation_and_keeps_fina
     assistant = db_session.get(Message, completed["result"]["message_id"])
     assert assistant.content == "检索完成🧭"
     events = _events(db_session, sent["run_id"])
-    assert len([event for event in events if event.event_type == "message.reset"]) == 1
+    assert len([event for event in events if event.event_type == "message.phase_completed"]) == 1
     assert len([event for event in events if event.event_type == "message.started"]) == 2
 
 
@@ -304,7 +304,7 @@ def test_stream_recovery_ignores_duplicate_offsets_and_superseded_streams(
     assert partial["content"] == "A🧭B" and partial["offset"] == 3
     jobs.emit_event(db_session, run.id, "message.reset", {"stream_id": "first"})
     reset = stream_for_run(db_session, run)
-    assert reset["content"] == "" and reset["offset"] == 0 and reset["status"] == "reset"
+    assert reset["content"] == "A🧭B" and reset["offset"] == 3 and reset["status"] == "phase_completed"
     jobs.emit_event(db_session, run.id, "message.started", {"stream_id": "second"})
     jobs.emit_event(db_session, run.id, "message.delta", {"stream_id": "first", "offset": 0, "delta": "stale"})
     jobs.emit_event(db_session, run.id, "message.delta", {"stream_id": "second", "offset": 0, "delta": "最终🧭"})

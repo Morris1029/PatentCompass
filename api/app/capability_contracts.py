@@ -31,7 +31,7 @@ class PatentInput(Input):
 class SearchInput(PatentInput):
     q: str = Field(default="", max_length=500)
     queries: list[str] | None = Field(default=None, min_length=1, max_length=5)
-    mode: Literal["field", "keywords", "semantic", "hybrid"] = "keywords"
+    mode: Literal["auto", "field", "keywords", "semantic", "hybrid"] = "auto"
     filters: dict = Field(default_factory=dict)
     limit: int = Field(default=50, ge=1, le=200)
     offset: int = Field(default=0, ge=0)
@@ -42,8 +42,6 @@ class SearchInput(PatentInput):
         self.filters = validate_filters(self.filters)
         if self.queries and self.q:
             raise ValueError("q 与 queries 互斥")
-        if self.queries and self.mode not in {"keywords", "field"}:
-            raise ValueError("queries 仅适用于关键词检索")
         return self
 
 
@@ -72,6 +70,12 @@ class ReportVersionInput(Input):
 
 class FileInput(Input):
     file_id: UUID
+
+
+class ImageInput(Input):
+    project_id: UUID
+    prompt: str = Field(min_length=1, max_length=16000)
+    size: str = Field(default="1536*1024", pattern=r"^\d{3,4}\*\d{3,4}$")
 
 
 class ReportBuildInput(PatentInput):

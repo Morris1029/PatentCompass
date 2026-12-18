@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -16,10 +16,11 @@ from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 
-from app import db, schemas, task_service
+from app import conversation_notices, conversation_versions, db, exploration, patent_evidence, schemas, task_service
 from app.resource_service import record, owned, idempotent, public_value
 from app.task_service import research_record
 from app.config import get_settings
+from app.data_service import validate_scope
 from app.errors import AppError
 from app.files import resolve_file, store_bytes
 from app.jobs import TERMINAL, create_run, dispatch_pending, emit_event
@@ -91,39 +92,6 @@ def task_result(run, **extra):
     return {"run_id": run.id, "status": run.status, **extra}
 
 
-def validate_scope(content):
-    allowed = {"industry", "goal", "need", "focus", "start", "end", "type", "patent_type", "q", "applicant", "ipc",
-               "application_start", "application_end", "source_region", "coverage"}
-    if set(content) - allowed:
-        raise AppError(422, "INVALID_SCOPE_FIELD", "研究范围含不支持的字段", sorted(set(content) - allowed))
-    if content.get("type") or content.get("patent_type"):
-        raise AppError(422, "PATENT_TYPE_UNAVAILABLE", "当前数据未提供可核验的专利类型字段，暂时不能按发明或实用新型筛选")
-    for key in ("q", "applicant", "ipc"):
-        value = content.get(key)
-        if value is not None and (not isinstance(value, str) or len(value) > 1000):
-            raise AppError(422, "INVALID_SCOPE_FILTER", "检索条件必须是长度不超过 1000 的文本", {"field": key})
-    for key in ("start", "end"):
-        value = content.get(key)
-        if value not in (None, ""):
-            try:
-                content[key] = int(value)
-            except (TypeError, ValueError):
-                raise AppError(422, "INVALID_YEAR", "年份必须为整数")
-            if not 1800 <= content[key] <= 2200:
-                raise AppError(422, "INVALID_YEAR", "年份超出支持范围")
-    if content.get("start") and content.get("end") and content["start"] > content["end"]:
-        raise AppError(422, "INVALID_DATE_RANGE", "开始年份不能晚于结束年份")
-    for key in ("application_start", "application_end"):
-        if content.get(key):
-            try:
-                content[key] = date.fromisoformat(str(content[key])).isoformat()
-            except ValueError:
-                raise AppError(422, "INVALID_DATE", "日期需要使用 YYYY-MM-DD")
-    if content.get("application_start") and content.get("application_end") and content["application_start"] > content["application_end"]:
-        raise AppError(422, "INVALID_DATE_RANGE", "申请开始日期不能晚于结束日期")
-    return content
-
-
 def research_for(session, project, research_id):
     if not research_id:
         return None
@@ -144,12 +112,14 @@ def revision_metadata(session, value):
             "source_conversation_id": source.conversation_id if source else result.get("conversation_id")}
 
 
-def update_scope(session, project, expected_id, changes, confirmed, research=None):
+def update_scope(session, project, expected_id, changes, confirmed, research=None, *, selection=None):
     current_id = research.scope_version_id if research else project.scope_version_id
     if current_id != str(expected_id):
         raise AppError(409, "SCOPE_VERSION_CONFLICT", "范围已被更新，请刷新后重试")
     old = session.get(ScopeVersion, current_id)
-    content = validate_scope({**old.content, **changes})
+    content = validate_scope({**old.content, **changes}, inherited=old.content)
+    if selection:
+        content["fixed_selection"] = selection
     number = session.scalar(select(func.max(ScopeVersion.number)).where(ScopeVersion.project_id == project.id)) or 0
     scope = ScopeVersion(project_id=project.id, number=number + 1, content=content, confirmed=confirmed)
     session.add(scope)
@@ -159,8 +129,30 @@ def update_scope(session, project, expected_id, changes, confirmed, research=Non
         set_context(session, research, scope_id=scope.id, analysis_id=None)
     else:
         project.scope_version_id = scope.id
+        if selection or old.content.get("fixed_selection"):
+            project.current_analysis_id = None
         project.revision += 1
     return scope
+
+
+def select_run_dataset(session, run, project, research, values):
+    current_revision = research.revision if research else project.revision
+    expected_revision = run.input_request.get("expected_research_revision" if research else "expected_project_revision", current_revision)
+    if current_revision != expected_revision:
+        if values.get("confirm_project_change") is not True or values.get("expected_revision") != current_revision:
+            raise AppError(409, "PROJECT_REVISION_CONFLICT", "项目数据或范围已变化，请核对最新状态后重新确认采用数据",
+                           {"revision": current_revision, "dataset_version_id": (research.dataset_version_ids or [None])[0] if research else project.dataset_version_id})
+    version = owned(session, DatasetVersion, values.get("dataset_version_id"))
+    if version.status != "ready":
+        raise AppError(409, "DATASET_NOT_READY", "所选数据版本尚未就绪")
+    if research:
+        from app.research_service import set_context
+        set_context(session, research, dataset_ids=[version.id], analysis_id=None)
+    else:
+        project.dataset_version_id = version.id
+        project.revision += 1
+    run.dataset_version_ids = [version.id]
+    run.payload = {key: value for key, value in run.payload.items() if key not in {"analysis_id", "execution_authorization"}}
 
 
 def check_reference(session, project, reference):
@@ -170,15 +162,20 @@ def check_reference(session, project, reference):
     version = owned(session, ReportVersion, reference["report_version_id"])
     if session.get(Report, version.report_id).project_id != project.id:
         raise AppError(404, "REFERENCE_NOT_FOUND", "引用不属于当前项目")
+    from patentcompass_core.report_document import comparison_blocks
+    blocks = version.content.get("blocks", [])
+    requested = reference.get("block_ids") or [reference.get("block_id")]
+    if any(identifier and identifier not in {item["id"] for item in blocks} for identifier in requested):
+        blocks = comparison_blocks(version.content)
     if reference.get("block_id"):
-        block = next((item for item in version.content.get("blocks", []) if item.get("id") == reference["block_id"]), None)
+        block = next((item for item in blocks if item.get("id") == reference["block_id"]), None)
         if not block:
             raise AppError(404, "BLOCK_NOT_FOUND", "引用段落不存在")
         if (reference.get("text") and reference["text"] not in str(block.get("text", ""))
                 and " ".join(reference["text"].split()) not in markdown_visible_text(str(block.get("text", "")))):
             raise AppError(409, "REFERENCE_TEXT_MISMATCH", "引用原文与报告版本不匹配")
     if reference.get("block_ids"):
-        selected = [item for item in version.content.get("blocks", []) if item.get("id") in reference["block_ids"]]
+        selected = [item for item in blocks if item.get("id") in reference["block_ids"]]
         if len(selected) != len(set(reference["block_ids"])):
             raise AppError(404, "BLOCK_NOT_FOUND", "引用正文块不存在")
         if (reference.get("text") and " ".join(reference["text"].split()) not in " ".join(
@@ -188,9 +185,33 @@ def check_reference(session, project, reference):
             raise AppError(409, "REFERENCE_TEXT_MISMATCH", "引用文字与报告快照不匹配")
 
 
+def create_project_record(session, name, scope):
+    project = Project(owner_id=get_settings().dev_owner_id, name=name)
+    session.add(project)
+    session.flush()
+    version = ScopeVersion(project_id=project.id, number=1, confirmed=False, content=validate_scope(scope))
+    session.add(version)
+    session.flush()
+    project.scope_version_id = version.id
+    return project
+
+
+def start_conversation(session, project, message):
+    title = message.content[:80] or ("专利证据核查" if message.patent_references else "资料研究")
+    conversation = Conversation(project_id=project.id, title=title)
+    session.add(conversation)
+    session.flush()
+    return make_message(session, project, conversation, message)
+
+
 def make_message(session, project, conversation, message):
     value = message.model_dump(mode="json")
     check_reference(session, project, value.get("reference"))
+    patent_refs = patent_evidence.snapshots(session, project, message.patent_references)
+    if message.selection_id:
+        if message.reference or patent_refs or message.action not in {"chat", "auto"}:
+            raise AppError(422, "CONFLICTING_REFERENCES", "整组提问请单独发送，不能同时指定其他证据")
+        patent_refs = exploration.message_selection(session, project, message.selection_id)
     for material_id in message.attachments:
         material = owned(session, Material, material_id)
         if material.project_id != project.id:
@@ -204,14 +225,29 @@ def make_message(session, project, conversation, message):
         report = session.get(Report, cited.report_id)
         ensure_for_report(session, report)
         research = session.get(ResearchVersion, cited.research_id)
+    # A temporary citation must never silently become the scope of later turns.
+    pin = message.selection_id and message.content.strip().rstrip("。") in {
+        "固定此集合为研究范围并生成态势分析", "固定此集合为研究范围并完成语义分类"}
+    if pin:
+        project = owned(session, Project, project.id, lock=True)
+        if research:
+            research = owned(session, ResearchVersion, research.id, lock=True)
+        group = exploration.frozen(session, project.id, message.selection_id)
+        exploration.require_current(group, *exploration.context(project, research))
+        if not session.get(ScopeVersion, group["scope"]).confirmed:
+            raise AppError(409, "SCOPE_REQUIRED", "请先确认研究范围")
+        update_scope(session, project, group["scope"], {}, True, research, selection={
+            "id": str(message.selection_id), "version": group["version"], "count": len(group["ids"])})
+        message = message.model_copy(update={"action": "analyze", "semantic_mode":
+            "full" if "语义分类" in message.content else "off"})
     if message.action in {"analyze", "generate_report"} and not (research.dataset_version_ids if research else project.dataset_version_id):
         raise AppError(409, "DATASET_REQUIRED", "请先绑定就绪的数据版本")
     row = Message(conversation_id=conversation.id, role="user", content=message.content,
-                  reference=value.get("reference"), attachments=value["attachments"])
+                  reference=value.get("reference"), attachments=value["attachments"], patent_references=patent_refs)
     session.add(row)
     session.flush()
     run = create_run(session, message.action, project, {"message_id": row.id, "report_mode": message.report_mode,
-                     "semantic_mode": message.semantic_mode, "attachments": value["attachments"],
+                     "semantic_mode": message.semantic_mode, "semantic_preference": message.semantic_mode, "attachments": value["attachments"],
                      **({"agent_runtime_version": 1} if get_settings().llm_enabled or message.action in {"auto", "chat"}
                         or message.semantic_mode == "full" or message.report_mode == "ai" else {}),
                      **({"research_id": research.id} if research else {})}, conversation.id)
@@ -227,18 +263,43 @@ def make_message(session, project, conversation, message):
         version = session.get(ReportVersion, str(message.reference.report_version_id) if message.reference else run.payload["reference_version_id"])
         run.scope_version_id, run.dataset_version_ids = version.scope_version_id, list(version.dataset_version_ids)
         run.payload = {**run.payload, "reference_version_id": version.id, "analysis_id": version.analysis_id}
+    if pin:
+        run.payload = {**run.payload, "fixed_set_id": str(message.selection_id), "reference_version_id": None}
+    if message.selection_id and not pin:
+        group = exploration.frozen(session, project.id, message.selection_id)
+        run.scope_version_id, run.dataset_version_ids = group["scope"], [group["version"]]
+        run.payload = {**run.payload, "explore_set_id": str(message.selection_id),
+                       "analysis_id": group.get("analysis_id"), "reference_version_id": None}
     row.run_id = run.id
     return task_result(run, conversation_id=conversation.id, message_id=row.id)
 
 
-async def _dispatcher(stop):
+def message_idempotency_payload(message):
+    value = message.model_dump(mode="json")
+    if value["expected_turn_revision"] is None:
+        del value["expected_turn_revision"]
+    if not value["patent_references"]:
+        del value["patent_references"]
+    if not value["selection_id"]:
+        del value["selection_id"]
+    return value
+
+
+def lock_conversation_and_project(session, conversation_id):
+    conversation = owned(session, Conversation, conversation_id)
+    project = owned(session, Project, conversation.project_id, lock=True)
+    return owned(session, Conversation, conversation_id, lock=True), project
+
+
+async def _dispatcher(stop, ready):
     while not stop.is_set():
+        ready.clear()
         try:
             await asyncio.to_thread(dispatch_pending)
         except Exception:
             logger.exception("Task dispatcher temporarily unavailable")
         try:
-            await asyncio.wait_for(stop.wait(), timeout=get_settings().dispatch_interval)
+            await asyncio.wait_for(ready.wait(), timeout=get_settings().dispatch_interval)
         except TimeoutError:
             pass
 
@@ -251,12 +312,14 @@ def create_app(start_dispatcher=True):
     async def lifespan(app):
         async with mcp_server.session_manager.run():
             stop = asyncio.Event()
-            task = asyncio.create_task(_dispatcher(stop)) if start_dispatcher else None
+            app.state.dispatch_ready = asyncio.Event()
+            task = asyncio.create_task(_dispatcher(stop, app.state.dispatch_ready)) if start_dispatcher else None
             try:
                 yield
             finally:
                 stop.set()
                 if task:
+                    app.state.dispatch_ready.set()
                     await task
 
     app = FastAPI(title="PatentCompass API", version="0.1.0", lifespan=lifespan,
@@ -270,6 +333,10 @@ def create_app(start_dispatcher=True):
     async def request_id(request, call_next):
         request.state.request_id = request.headers.get("X-Request-ID", "")[:100] or new_id()
         response = await call_next(request)
+        # Function-scoped sessions have committed by now. Keep the timer for
+        # lease recovery, MCP calls and tasks created by other processes.
+        if response.status_code == 202 and start_dispatcher and hasattr(app.state, "dispatch_ready"):
+            app.state.dispatch_ready.set()
         response.headers["X-Request-ID"] = request.state.request_id
         return response
 
@@ -321,15 +388,7 @@ def create_app(start_dispatcher=True):
     @app.post("/api/projects", response_model=schemas.ProjectResponse, status_code=201, tags=["projects"])
     def create_project(body: schemas.ProjectCreate, request: Request, response: Response, session: DB):
         def action():
-            scope_content = validate_scope(dict(body.scope))
-            project = Project(owner_id=get_settings().dev_owner_id, name=body.name)
-            session.add(project)
-            session.flush()
-            scope = ScopeVersion(project_id=project.id, number=1, confirmed=False, content=scope_content)
-            session.add(scope)
-            session.flush()
-            project.scope_version_id = scope.id
-            return record(project)
+            return record(create_project_record(session, body.name, dict(body.scope)))
         return mutate(session, request, response, body.model_dump(mode="json"), action, 201)
 
     @app.get("/api/projects", response_model=schemas.Page[schemas.ProjectResponse], tags=["projects"])
@@ -353,6 +412,15 @@ def create_app(start_dispatcher=True):
                 "current_research_id": report.current_research_id if report else None,
                 "active_runs": [{"id": item.id, "kind": item.kind, "status": item.status} for item in active],
                 "last_conversation_id": last.id if last else None}
+
+    @app.delete("/api/projects/{id}", response_model=schemas.ProjectDeleteResponse, tags=["projects"])
+    def delete_project(id: UUID, request: Request, response: Response, background: BackgroundTasks, session: DB):
+        from app.project_service import delete_project as remove_project, remove_project_files
+        def action():
+            result, keys = remove_project(session, str(id))
+            background.add_task(remove_project_files, keys)
+            return result
+        return mutate(session, request, response, {}, action)
 
     @app.patch("/api/projects/{id}/scope", response_model=schemas.ScopeResponse, tags=["projects"])
     def scope_update(id: UUID, body: schemas.ScopeUpdate, request: Request, response: Response, session: DB):
@@ -480,18 +548,51 @@ def create_app(start_dispatcher=True):
                 return {**record(project), "revision": research.revision, "dataset_version_id": version.id,
                         "scope_version_id": research.scope_version_id, "current_analysis_id": research.analysis_id}
             project.dataset_version_id = version.id
+            project.current_analysis_id = None
             project.revision += 1
             return record(project)
         return mutate(session, request, response, body.model_dump(mode="json"), action)
+
+    @app.get("/api/exploration/versions", tags=["patents"])
+    def explore_versions(session: DB, limit: int = Query(200, ge=1, le=500)):
+        return {"items": exploration.versions(session)[:limit]}
+
+    @app.get("/api/projects/{id}/explore", tags=["patents"])
+    def explore(id: UUID, session: DB, research_id: UUID | None = None, selection_id: UUID | None = None,
+                analysis_id: UUID | None = None, summary_only: bool = False):
+        project = owned(session, Project, id)
+        if summary_only:
+            return exploration.analysis_choices(session, project, research_for(session, project, research_id))
+        return exploration.explore(session, project, research_for(session, project, research_id), selection_id, analysis_id)
+
+    @app.get("/api/projects/{id}/explore/{patent_id}", tags=["patents"])
+    def explore_detail(id: UUID, patent_id: UUID, session: DB, research_id: UUID | None = None,
+                       selection_id: UUID | None = None, analysis_id: UUID | None = None):
+        project = owned(session, Project, id)
+        return exploration.detail(session, project, research_for(session, project, research_id), patent_id, selection_id, analysis_id)
+
+    @app.post("/api/projects/{id}/explore", tags=["patents"])
+    def select_patents(id: UUID, body: exploration.Selection, request: Request, response: Response, session: DB):
+        def action():
+            project = owned(session, Project, id)
+            return exploration.create_selection(session, project, research_for(session, project, body.research_id), body)
+        return mutate(session, request, response, body.model_dump(mode="json"), action)
+
+    @app.post("/api/projects/{id}/explore/actions", tags=["patents"])
+    def explore_action(id: UUID, body: exploration.Action, request: Request, response: Response, session: DB):
+        def action():
+            project = owned(session, Project, id, lock=True)
+            return exploration.execute(session, project, research_for(session, project, body.research_id), body)
+        return mutate(session, request, response, body.model_dump(mode="json"), action, 202)
 
     @app.get("/api/projects/{id}/patents", response_model=schemas.PatentPage, tags=["patents"])
     def patents(id: UUID, session: DB, q: str = "", applicant: str | None = None, ipc: str | None = None,
                 application_number: str | None = None, publication_number: str | None = None,
                 start: int | None = None, end: int | None = None, application_start: date | None = None,
-                application_end: date | None = None, mode: str = Query("field", pattern="^(field|keywords|semantic|hybrid)$"),
+                application_end: date | None = None, mode: str = Query("auto", pattern="^(auto|field|keywords|semantic|hybrid)$"),
                 limit: int = Query(50, ge=1, le=200), cursor: str | None = None, analysis_id: UUID | None = None,
                 chart_id: UUID | None = None, chart_version_id: UUID | None = None, dimension_value: str | None = None,
-                research_id: UUID | None = None):
+                research_id: UUID | None = None, ipc_exact: bool = False):
         from app.data_service import search_patents
         project = owned(session, Project, id)
         research = research_for(session, project, research_id)
@@ -501,7 +602,7 @@ def create_app(start_dispatcher=True):
                    "publication_number": publication_number, "start": start, "end": end,
                    "application_start": application_start.isoformat() if application_start else None,
                    "application_end": application_end.isoformat() if application_end else None,
-                   "mode": mode, "limit": limit}
+                   "mode": mode, "limit": limit, "ipc_exact": ipc_exact}
         if research:
             filters.update(scope_version_id=research.scope_version_id, dataset_version_ids=list(research.dataset_version_ids))
         analysis = None
@@ -531,7 +632,9 @@ def create_app(start_dispatcher=True):
         page = (ranked_page(found, limit, cursor) if found["mode"] in {"semantic", "hybrid"}
                 else paginate(found["items"], limit, cursor))
         page.update(mode=found["mode"], candidate_count=found["candidate_count"],
-                    scope_application_count=found["scope_application_count"])
+                    scope_application_count=found["scope_application_count"],
+                    requested_mode=found.get("requested_mode", mode), fallback_reason=found.get("fallback_reason"),
+                    index_run_id=found.get("index_run_id"))
         for item in page["items"]:
             item["score"] = found.get("scores", {}).get(item["id"])
         return page
@@ -554,15 +657,28 @@ def create_app(start_dispatcher=True):
         publications = session.scalars(select(PatentPublication).where(PatentPublication.application_id == application.id)).all()
         return {**record(application), "publications": [record(item) for item in publications]}
 
+    @app.get("/api/projects/{id}/patents/{patent_id}/evidence", tags=["patents"])
+    def patent_reference_detail(id: UUID, patent_id: UUID, session: DB,
+                                source_kind: Literal["project", "research", "analysis", "message"],
+                                source_id: UUID, direction_id: str | None = Query(None, max_length=200)):
+        project = owned(session, Project, id)
+        reference = schemas.PatentReference(application_id=patent_id, source_kind=source_kind,
+                                            source_id=source_id, direction_id=direction_id)
+        return patent_evidence.resolve(session, project, reference, detail=True)
+
+    @app.post("/api/conversations", response_model=schemas.TaskResponse, status_code=202, tags=["conversations"])
+    def welcome_conversation(body: schemas.ConversationStart, request: Request, response: Response, session: DB):
+        def action():
+            project = create_project_record(session, body.project_name, {})
+            return {**start_conversation(session, project, body.initial_message), "project_id": project.id}
+        return mutate(session, request, response, body.model_dump(mode="json"), action, 202)
+
     @app.post("/api/projects/{id}/conversations", response_model=schemas.TaskResponse, status_code=202, tags=["conversations"])
     def new_conversation(id: UUID, body: schemas.ConversationCreate, request: Request, response: Response, session: DB):
         def action():
             project = owned(session, Project, id)
-            conversation = Conversation(project_id=project.id, title=body.initial_message.content[:80] or "资料研究")
-            session.add(conversation)
-            session.flush()
-            return make_message(session, project, conversation, body.initial_message)
-        return mutate(session, request, response, body.model_dump(mode="json"), action, 202)
+            return start_conversation(session, project, body.initial_message)
+        return mutate(session, request, response, {"initial_message": message_idempotency_payload(body.initial_message)}, action, 202)
 
     @app.get("/api/projects/{id}/conversations", response_model=schemas.Page[schemas.ConversationResponse], tags=["conversations"])
     def conversations(id: UUID, session: DB, limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
@@ -585,31 +701,67 @@ def create_app(start_dispatcher=True):
         return {**record(conversation), "research_id": research.id if research else None,
                 "research": details, "context": details["context"] if details else None}
 
-    @app.get("/api/conversations/{id}/messages/{message}/context", response_model=schemas.Page[schemas.MessageResponse], tags=["conversations"])
+    @app.get("/api/conversations/{id}/messages/{message}/context", response_model=schemas.MessageContextPage, tags=["conversations"])
     def message_context(id: UUID, message: UUID, session: DB, limit: int = Query(50, ge=3, le=200)):
         conversation = owned(session, Conversation, id)
         target = owned(session, Message, message)
         if target.conversation_id != conversation.id:
             raise AppError(404, "MESSAGE_NOT_FOUND", "消息不属于此对话")
+        visible = conversation_versions.visible_messages(conversation.id)
+        if target.answer_hidden:
+            target = session.scalar(visible.where(Message.answer_group_id == target.answer_group_id, Message.role == target.role)
+                                    .order_by(Message.created_at.desc(), Message.id.desc()).limit(1))
+            if not target:
+                raise AppError(404, "MESSAGE_NOT_FOUND", "消息尚未发布")
         point = (target.created_at, target.id)
-        before = session.scalars(select(Message).where(Message.conversation_id == conversation.id,
+        before = session.scalars(visible.where(
             tuple_(Message.created_at, Message.id) <= point).order_by(Message.created_at.desc(), Message.id.desc()).limit(limit // 2 + 1)).all()
-        after = session.scalars(select(Message).where(Message.conversation_id == conversation.id,
+        after = session.scalars(visible.where(
             tuple_(Message.created_at, Message.id) > point).order_by(Message.created_at, Message.id).limit(limit - len(before))).all()
         items = [record(row) for row in [*reversed(before), *after]]
-        return {"items": items, "returned_count": len(items), "next_cursor": None}
+        return {"items": items, "returned_count": len(items), "next_cursor": None, "target_message_id": target.id}
 
     @app.get("/api/conversations/{id}/messages", response_model=schemas.Page[schemas.MessageResponse], tags=["conversations"])
-    def messages(id: UUID, session: DB, limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
+    def messages(id: UUID, session: DB, limit: int = Query(50, ge=1, le=200), cursor: str | None = None, latest: bool = False):
         conversation = owned(session, Conversation, id)
-        return paginate(session.scalars(select(Message).where(Message.conversation_id == conversation.id)).all(), limit, cursor)
+        page = paginate(session.scalars(conversation_versions.visible_messages(conversation.id)).all(), limit, cursor, latest)
+        if latest:
+            page["items"].reverse()
+        return page
 
     @app.post("/api/conversations/{id}/messages", response_model=schemas.TaskResponse, status_code=202, tags=["conversations"])
     def send_message(id: UUID, body: schemas.MessageCreate, request: Request, response: Response, session: DB):
         def action():
-            conversation = owned(session, Conversation, id)
-            return make_message(session, owned(session, Project, conversation.project_id), conversation, body)
+            conversation, project = lock_conversation_and_project(session, id)
+            conversation_versions.check_send(session, conversation, body.expected_turn_revision)
+            return make_message(session, project, conversation, body)
+        return mutate(session, request, response, message_idempotency_payload(body), action, 202)
+
+    @app.get("/api/conversations/{id}/answer-versions", tags=["conversations"])
+    def answer_versions(id: UUID, session: DB):
+        return conversation_versions.state(session, owned(session, Conversation, id))
+
+    @app.post("/api/conversations/{id}/answer-versions", response_model=schemas.TaskResponse, status_code=202, tags=["conversations"])
+    def new_answer_version(id: UUID, body: schemas.AnswerVersionCreate, request: Request, response: Response, session: DB):
+        def action():
+            conversation, project = lock_conversation_and_project(session, id)
+            return conversation_versions.create(session, conversation, project, body)
         return mutate(session, request, response, body.model_dump(mode="json"), action, 202)
+
+    @app.post("/api/conversations/{id}/answer-versions/select", tags=["conversations"])
+    def select_answer_version(id: UUID, body: schemas.AnswerVersionSelect, request: Request, response: Response, session: DB):
+        return mutate(session, request, response, body.model_dump(mode="json"),
+                      lambda: conversation_versions.select_version(session, owned(session, Conversation, id, lock=True), body))
+
+    @app.get("/api/conversation-notifications", tags=["conversations"])
+    def conversation_notifications(session: DB, request: Request, response: Response):
+        feed = conversation_notices.list_notices(session)
+        snapshot = json.dumps([feed["items"], feed["running_conversation_ids"]], default=str)
+        etag = 'W/"' + hashlib.sha256(snapshot.encode()).hexdigest() + '"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag})
+        response.headers["ETag"] = etag
+        return feed
 
     @app.post("/api/projects/{id}/runs", response_model=schemas.TaskResponse, status_code=202, tags=["runs"])
     def start_run(id: UUID, body: schemas.RunCreate, request: Request, response: Response, session: DB):
@@ -627,8 +779,8 @@ def create_app(start_dispatcher=True):
         return mutate(session, request, response, body.model_dump(mode="json"), action, 202)
 
     @app.get("/api/runs/{id}", response_model=schemas.RunResponse, tags=["runs"])
-    def run_status(id: UUID, session: DB):
-        return task_service.get_run(session, id)
+    def run_status(id: UUID, session: DB, view: Literal["full", "progress"] = "full"):
+        return task_service.get_run(session, id, view=view)
 
     @app.get("/api/runs/{id}/events", tags=["runs"], response_class=StreamingResponse,
              responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}})
@@ -650,7 +802,7 @@ def create_app(start_dispatcher=True):
                 with db.session_scope() as inner:
                     events = inner.scalars(select(RunEvent).where(RunEvent.run_id == run_id, RunEvent.seq > after)
                                            .order_by(RunEvent.seq).limit(200)).all()
-                    state = inner.get(ResearchRun, run_id).status
+                    state = inner.scalar(select(ResearchRun.status).where(ResearchRun.id == run_id))
                     return [public_value(record(event)) for event in events], state
             while True:
                 events, state = await asyncio.to_thread(batch)
@@ -692,89 +844,14 @@ def create_app(start_dispatcher=True):
                         run.input_request = {**run.input_request, "scope": {**run.input_request.get("scope", {}), **submitted_scope}}
                     emit_event(session, run.id, "input.required", run.input_request)
                     return task_result(run)
-                destination = None
-                if run.input_request.get("research_assignment"):
-                    from app.research_service import confirm_assignment
-                    research, destination = confirm_assignment(session, run, body.values.get("research_choice"))
-                    if run.payload["research_decision"]["choice"] == "existing" and run.input_request.get("report_base_version_id"):
-                        version = owned(session, ReportVersion, run.input_request["report_base_version_id"])
-                        expected_head = run.input_request["target_expected_current_version_id"]
-                        if version.research_id != research.id or research.current_revision_id != expected_head or version.id != expected_head:
-                            raise AppError(409, "REPORT_VERSION_CONFLICT", "目标研究的报告已变化，请重新核对")
-                        targets = body.values.get("block_ids", run.input_request.get("block_ids", []))
-                        valid_ids = {block["id"] for block in version.content["blocks"]}
-                        if not isinstance(targets, list) or any(target not in valid_ids for target in targets) or (
-                                run.input_request.get("select_blocks") and not targets):
-                            raise AppError(422, "BLOCK_TARGET_REQUIRED", "请选择目标报告内需要修改的正文块")
-                        run.payload = {**run.payload, "target_version_id": version.id,
-                                       "target_current_id": expected_head, "target_block_ids": targets}
-                    if run.payload.get("plan", {}).get("action", run.kind) == "generate_report":
-                        from app.research_service import set_context
-                        set_context(session, research, scope_id=run.scope_version_id,
-                                    dataset_ids=run.dataset_version_ids, analysis_id=run.payload.get("analysis_id"))
-                editable = scope_editable_for_run(run)
-                if submitted_scope is not None or (run.input_request.get("research_assignment") and editable):
-                    existing_scope = session.get(ScopeVersion, run.scope_version_id)
-                    proposed = run.input_request.get("scope", {}) if run.input_request.get("research_assignment") else {}
-                    confirmed_scope = validate_scope({**existing_scope.content, **proposed, **(submitted_scope or {})})
-                    if confirmed_scope != existing_scope.content or not existing_scope.confirmed:
-                        if not editable:
-                            raise AppError(409, "SCOPE_SNAPSHOT_FIXED", "此操作采用报告的固定范围，请在生成新报告时调整范围")
-                        expected_scope = body.expected_scope_version_id or run.scope_version_id
-                        if str(expected_scope) != run.scope_version_id:
-                            raise AppError(409, "SCOPE_VERSION_CONFLICT", "确认范围已变化，请重新核对")
-                        scope = update_scope(session, project, expected_scope, confirmed_scope, True, research)
-                        run.scope_version_id = scope.id
-                        run.payload = {key: value for key, value in run.payload.items()
-                                       if key not in {"analysis_id", "execution_authorization"}}
-                allowed = set(run.input_request["allowed_actions"])
-                if run.payload.get("research_decision", {}).get("choice") == "new":
-                    allowed |= {"analyze", "generate_report"}
-                run.payload = {**run.payload, "execution_authorization": {
-                    "context": execution_context(session, run), "allowed_actions": sorted(allowed)}}
-                target_conversation = destination.id if destination else run.input_request.get("target_conversation_id")
-                if target_conversation and target_conversation != run.conversation_id:
-                    destination = owned(session, Conversation, target_conversation)
-                    if not research or destination.id != research.main_conversation_id or destination.project_id != project.id:
-                        raise AppError(409, "RESEARCH_CONVERSATION_CHANGED", "报告主对话已变化，请重新核对")
-                    origin = owned(session, Message, run.payload["message_id"])
-                    linked = Message(conversation_id=destination.id, run_id=run.id, role="user", content=origin.content,
-                                     reference=origin.reference, attachments=list(origin.attachments), cards=[])
-                    session.add(linked)
-                    session.flush()
-                    origin.run_id = None
-                    origin.cards = [card for card in origin.cards if card.get("type") != "task"] + [{
-                        "type": "forward", "title": "已转交报告主对话", "conversation_id": destination.id, "message_id": linked.id}]
-                    run.conversation_id = destination.id
-                    run.payload = {**run.payload, "source_message_id": origin.id, "source_conversation_id": origin.conversation_id,
-                                   "message_id": linked.id, "forwarding": {"conversation_id": destination.id, "message_id": linked.id}}
-                    run.payload = {**run.payload, "execution_authorization": {
-                        **run.payload["execution_authorization"], "context": execution_context(session, run)}}
-                    forwarded = {"conversation_id": destination.id, "message_id": linked.id, "research_id": research.id}
-                elif destination:
-                    forwarded = {"conversation_id": destination.id, "message_id": run.payload.get("message_id"), "research_id": research.id}
+                from app.conversation_execution import accept_execution
+                forwarded = accept_execution(session, run, project, body.values, body.expected_scope_version_id)
             elif kind == "import_conflicts":
                 from app.merge_service import resolve_conflicts
                 version = owned(session, DatasetVersion, run.payload["dataset_version_id"])
                 resolve_conflicts(session, version.id, body.values.get("choices", []))
             elif kind == "dataset_selection":
-                current_revision = research.revision if research else project.revision
-                expected_revision = run.input_request.get("expected_research_revision" if research else "expected_project_revision", current_revision)
-                if current_revision != expected_revision:
-                    if body.values.get("confirm_project_change") is not True or body.values.get("expected_revision") != current_revision:
-                        raise AppError(409, "PROJECT_REVISION_CONFLICT", "项目数据或范围已变化，请核对最新状态后重新确认采用数据",
-                                       {"revision": current_revision, "dataset_version_id": (research.dataset_version_ids or [None])[0] if research else project.dataset_version_id})
-                version = owned(session, DatasetVersion, body.values.get("dataset_version_id"))
-                if version.status != "ready":
-                    raise AppError(409, "DATASET_NOT_READY", "所选数据版本尚未就绪")
-                if research:
-                    from app.research_service import set_context
-                    set_context(session, research, dataset_ids=[version.id], analysis_id=None)
-                else:
-                    project.dataset_version_id = version.id
-                    project.revision += 1
-                run.dataset_version_ids = [version.id]
-                run.payload = {key: value for key, value in run.payload.items() if key not in {"analysis_id", "execution_authorization"}}
+                select_run_dataset(session, run, project, research, body.values)
             elif kind in {"scope_confirmation", "plan_confirmation"}:
                 if body.values.get("confirmed") is not True:
                     raise AppError(422, "CONFIRMATION_REQUIRED", "需要明确确认研究范围")
@@ -784,8 +861,17 @@ def create_app(start_dispatcher=True):
                                    {"scope_version_id": current_scope})
                 proposed = run.input_request.get("changes", {}) if kind == "plan_confirmation" else run.input_request.get("scope", {})
                 changes = {**proposed, **(submitted_scope or {})}
+                if run.input_request.get("initial_scope"):
+                    confirmed_content = {**session.get(ScopeVersion, current_scope).content, **changes}
+                    if any(not isinstance(confirmed_content.get(field), str) or not confirmed_content[field].strip() for field in ("industry", "goal")):
+                        raise AppError(422, "SCOPE_GOAL_REQUIRED", "请填写研究领域和研究目标后确认")
+                    if run.input_request.get("require_dataset") or body.values.get("dataset_version_id"):
+                        select_run_dataset(session, run, project, research, body.values)
+                    run.payload = {**run.payload, "plan_confirmed": True}
                 scope = update_scope(session, project, body.expected_scope_version_id, changes, True, research)
                 run.scope_version_id = scope.id
+                if kind == "scope_confirmation":
+                    run.payload = {**run.payload, "plan_confirmed": True}
                 if kind == "plan_confirmation":
                     run.payload = {**run.payload, "plan_confirmed": True,
                                    "plan": {**run.payload.get("plan", {}), "scope_changes": changes}}
@@ -812,6 +898,11 @@ def create_app(start_dispatcher=True):
                 run.scope_version_id, run.dataset_version_ids = version.scope_version_id, list(version.dataset_version_ids)
                 run.payload = {**run.payload, "target_version_id": version.id, "target_current_id": version.id,
                                "target_block_ids": targets}
+            elif kind == "semantic_analysis_confirmation":
+                if body.values.get("confirmed") is not True or body.values.get("semantic_mode", "off") not in {"off", "full"}:
+                    raise AppError(422, "CONFIRMATION_REQUIRED", "请选择快速分析或全量语义分类")
+                basis = {"scope_version_id": run.scope_version_id, "dataset_version_ids": run.dataset_version_ids}
+                run.payload = {**run.payload, "semantic_decision": {"basis": basis, "mode": body.values.get("semantic_mode", "off")}}
             elif kind == "chart_data_confirmation":
                 if body.values.get("confirmed") is not True:
                     raise AppError(422, "CONFIRMATION_REQUIRED", "需要明确确认图表筛选")
@@ -852,6 +943,16 @@ def create_app(start_dispatcher=True):
         selected = analysis.views.get(view)
         if selected is None:
             raise AppError(422, "UNKNOWN_ANALYSIS_VIEW", "不支持的分析视角", list(analysis.views))
+        if view in {"landscape", "technology", "geography"} and selected.get("chart_ids"):
+            kinds = session.execute(select(Chart.kind, Chart.id).where(
+                Chart.analysis_id == analysis.id, Chart.id.in_(selected["chart_ids"])))
+            selected = {**selected, "charts_by_kind": dict(kinds.all())}
+        if view == "technology" and (reviews := (selected.get("data") or {}).get("review_records")):
+            numbers = dict(session.execute(select(PatentApplication.id, PatentApplication.application_number)
+                .where(PatentApplication.dataset_version_id.in_(analysis.dataset_version_ids),
+                       PatentApplication.id.in_([r["application_id"] for r in reviews]))).all())
+            selected = {**selected, "data": {**selected["data"], "review_records": [
+                {**r, "application_number": numbers.get(r["application_id"])} for r in reviews]}}
         stale = analysis.scope_version_id != (research.scope_version_id if research else project.scope_version_id) or analysis.dataset_version_ids != (research.dataset_version_ids if research else [project.dataset_version_id])
         return {"status": "stale" if stale else selected.get("status", "ready"), "analysis_id": analysis.id,
                 "run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
@@ -976,7 +1077,7 @@ def create_app(start_dispatcher=True):
         report = owned(session, Report, id)
         if view == "display":
             metadata = [column for column in ReportVersion.__table__.columns if column.key != "content"]
-            fields = ("title", "layout", "blocks")
+            fields = ("title", "layout", "blocks", "schema_version", "document", "assets", "source_references")
             row = session.execute(select(*metadata, *(ReportVersion.content[key].label(f"display_{key}") for key in fields))
                                   .join(Report, ReportVersion.report_id == Report.id)
                                   .join(Project, Report.project_id == Project.id)
@@ -988,11 +1089,21 @@ def create_app(start_dispatcher=True):
                 raise AppError(404, "REPORT_VERSION_NOT_FOUND", "报告版本不属于此报告")
             result = dict(row)
             result["content"] = {key: result.pop(f"display_{key}") for key in fields}
+            result["selection_id"] = session.scalar(select(ResearchRun.payload["explore_set_id"].astext)
+                .where(ResearchRun.id == result["run_id"], ResearchRun.project_id == report.project_id))
+            if not result["content"].get("document"):
+                from patentcompass_core.report_document import from_legacy
+                document, assets = from_legacy(result["content"])
+                result["content"].update(document=document, assets=assets, schema_version=1)
+            from patentcompass_core.report_document import comparison_blocks
+            result["content"]["comparison_blocks"] = comparison_blocks(result["content"])
             return revision_metadata(session, result)
         row = owned(session, ReportVersion, version)
         if row.report_id != report.id:
             raise AppError(404, "REPORT_VERSION_NOT_FOUND", "报告版本不属于此报告")
-        return revision_metadata(session, record(row))
+        return revision_metadata(session, {**record(row), "selection_id": session.scalar(
+            select(ResearchRun.payload["explore_set_id"].astext).where(
+                ResearchRun.id == row.run_id, ResearchRun.project_id == report.project_id))})
 
     @app.post("/api/reports/{id}/revisions", response_model=schemas.TaskResponse, status_code=202, tags=["reports"])
     def report_revision(id: UUID, body: schemas.ReportRevision, request: Request, response: Response, session: DB):
@@ -1016,6 +1127,8 @@ def create_app(start_dispatcher=True):
                 if conversation.project_id != project.id:
                     raise AppError(404, "CONVERSATION_NOT_FOUND", "对话不属于此项目")
                 conversation = ensure_conversation(session, research)
+                conversation = owned(session, Conversation, conversation.id, lock=True)
+                conversation_versions.check_send(session, conversation, None)
                 run.conversation_id = conversation.id
                 labels = {"set_title": "修改标题", "replace_text": "修改文字", "insert_block": "添加内容",
                           "remove_block": "移除内容", "move_block": "调整顺序", "append_roadmap": "追加布局与路线图",

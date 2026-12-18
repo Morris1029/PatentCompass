@@ -17,12 +17,16 @@ class Settings(BaseSettings):
     heartbeat_seconds: int = 15
     llm_base_url: str = ""
     llm_api_key: str = ""
-    llm_model: str = ""
+    llm_model: str = "deepseek-v4.1-flash-1214"
     llm_extra_body: dict = Field(default_factory=dict)
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_model: str = ""
     embedding_batch_size: int = Field(default=10, ge=1, le=256)
+    image_base_url: str = ""
+    image_api_key: str = ""
+    image_model: str = "qwen-image-3.0"
+    image_timeout: float = 300
     model_timeout: float = 60
 
     @property

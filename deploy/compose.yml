@@ -47,7 +47,7 @@ services:
       STORAGE_ROOT: /workspace/storage
       PYTHONUNBUFFERED: "1"
       PYTHONPATH: /workspace/api
-    command: ["celery", "-A", "app.worker:celery_app", "worker", "--loglevel=INFO", "--concurrency=2", "--prefetch-multiplier=1"]
+    command: ["celery", "-A", "app.worker:celery_app", "worker", "--loglevel=INFO", "--concurrency=${PATENTCOMPASS_WORKER_CONCURRENCY:-5}", "--prefetch-multiplier=1"]
     depends_on:
       postgres:
         condition: service_healthy

@@ -6,11 +6,12 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, ValidationError
-from sqlalchemy import select, tuple_
+from sqlalchemy import select
 
 from app import model_provider, schemas
 from app.db import session_scope
 from app.conversation_execution import REPORT_ACTIONS, prepare_assignment, require_execution, run_activity
+from app.data_service import validate_scope
 from app.errors import AppError
 from app.jobs import WaitingForInput, emit_event
 from app.models import (Chart, Dataset, DatasetVersion, MaterialBlock, Message, Project,
@@ -25,7 +26,10 @@ class Plan(schemas.RequestModel):
     research_reason: str = Field(default="", max_length=1000)
     research_topic: str = Field(default="", max_length=300)
     answer_context: Literal["report", "working"] = "report"
-    semantic_mode: Literal["off", "full"] | None = None
+    analysis_mode: Literal["statistics", "strategy"] = Field(default="statistics",
+        description="For action=analyze: strategy generates and saves candidate directions and a layout roadmap from retrieved patents, goals and scope; it does not require full semantic classification.")
+    semantic_mode: Literal["off", "full"] | None = Field(default=None,
+        description="Use off for quick statistics; full only for explicitly requested full-population semantic classification. Exploratory search/opportunity questions use action=chat without reclassification.")
     scope_changes: dict = Field(default_factory=dict)
     block_ids: list[str] = Field(default_factory=list, max_length=100)
     chart_id: UUID | None = None
@@ -85,7 +89,9 @@ def _research_chart_versions(session, research, current):
 
 def _prepare_plan(ctx, proposed_plan=None):
     if ctx.payload.get("plan"):
-        return Plan.model_validate(ctx.payload["plan"]).model_dump(mode="json")
+        current_plan = Plan.model_validate(ctx.payload["plan"]).model_dump(mode="json")
+        validate_scope(dict(current_plan["scope_changes"]))
+        return current_plan
     with session_scope() as session:
         project = session.get(Project, ctx.project_id)
         message = session.get(Message, ctx.payload["message_id"])
@@ -94,6 +100,17 @@ def _prepare_plan(ctx, proposed_plan=None):
         current_revision_id = current["current_revision_id"] if research else (report.current_version_id if report else None)
         version_id = ctx.payload.get("reference_version_id") or current_revision_id or (research.base_revision_id if research else None)
         version = session.get(ReportVersion, version_id) if version_id else None
+        route = ctx.payload.get("agent_runtime", {}).get("route", {})
+        revision = route.get("revision")
+        if version and not message.reference and revision in {"first", "previous"} and route.get("intent") in {"history", "export"}:
+            statement = select(ReportVersion).where(ReportVersion.report_id == version.report_id,
+                ReportVersion.research_id == version.research_id, ReportVersion.number <= version.number)
+            if revision == "previous":
+                statement = statement.where(ReportVersion.id == version.parent_id)
+            version = session.scalar(statement.order_by(ReportVersion.number).limit(1))
+            if not version:
+                raise AppError(409, "REPORT_VERSION_NOT_FOUND", "本研究还没有可回查的上一版报告")
+            version_id = version.id
         analysis_id = ctx.payload.get("analysis_id") or (current["analysis_id"] if research else project.current_analysis_id)
         chart_versions = _research_chart_versions(session, research, current) if research else None
         charts = session.scalars(select(Chart).where(Chart.project_id == project.id,
@@ -108,8 +125,8 @@ def _prepare_plan(ctx, proposed_plan=None):
                    "reference": message.reference,
                    "charts": [{"id": c.id, "kind": c.kind,
                                "version_id": chart_versions[c.id] if research else c.version_id} for c in charts]}
-        recent = session.scalars(select(Message).where(Message.conversation_id == ctx.conversation_id,
-            tuple_(Message.created_at, Message.id) < (message.created_at, message.id))
+        from app.conversation_versions import history_before
+        recent = session.scalars(history_before(message)
             .order_by(Message.created_at.desc(), Message.id.desc()).limit(8)).all()
         context["recent_messages"] = [{"role": item.role, "content": item.content[:1500],
                                        "reference": item.reference} for item in reversed(recent)]
@@ -143,6 +160,7 @@ def _prepare_plan(ctx, proposed_plan=None):
                 if not context["request"] else _decode(model_provider.chat([
                     {"role": "system", "content": instructions},
                     {"role": "user", "content": json.dumps(context, ensure_ascii=False)}])))
+        plan["scope_changes"] = validate_scope(dict(plan["scope_changes"]))
         if plan["action"] == "revise_chart" and plan.get("chart_id"):
             chart_versions = {chart["id"]: chart["version_id"] for chart in context["charts"]}
             if context["report"] and not research:
@@ -198,39 +216,104 @@ def _persist_payload(ctx, **values):
         ctx.payload = dict(run.payload)
 
 
+def ready_dataset_choices(session, project):
+    return [{"id": version.id, "name": dataset.name, "quality": version.quality}
+            for version, dataset in session.execute(select(DatasetVersion, Dataset).join(
+                Dataset, DatasetVersion.dataset_id == Dataset.id).where(
+                Dataset.owner_id == project.owner_id, DatasetVersion.status == "ready"))]
+
+
+def _require_scope_confirmation(ctx, changes=None, require_dataset=False):
+    with session_scope() as session:
+        scope = session.get(ScopeVersion, ctx.scope_version_id)
+        if scope and scope.confirmed and scope.content:
+            return
+        project = session.get(Project, ctx.project_id)
+        research, current = _research_context(session, ctx)
+        versions = ready_dataset_choices(session, project)
+        selected = [item for item in versions if item["id"] in ctx.dataset_version_ids]
+        details = {"scope_version_id": ctx.scope_version_id, "scope": {**(scope.content if scope else {}), **(changes or {})},
+                   "initial_scope": True, "require_dataset": require_dataset and not ctx.dataset_version_ids and bool(versions),
+                   "data_sources": selected,
+                   "versions": versions if not ctx.dataset_version_ids else [],
+                   "expected_research_revision" if research else "expected_project_revision": current["revision"] if research else project.revision}
+    wait_for_input(ctx, "scope_confirmation", "研究范围与目标", **details)
+
+
 def _require_data_scope(ctx):
+    _require_scope_confirmation(ctx, require_dataset=True)
     if not ctx.dataset_version_ids:
         with session_scope() as session:
             project = session.get(Project, ctx.project_id)
             research, current = _research_context(session, ctx)
             expected_revision = ({"expected_research_revision": current["revision"]} if research
                                  else {"expected_project_revision": project.revision})
-            versions = [{"id": row.id, "dataset_id": row.dataset_id, "quality": row.quality}
-                        for row in session.scalars(select(DatasetVersion).join(Dataset).where(
-                            Dataset.owner_id == session.get(Project, ctx.project_id).owner_id,
-                            DatasetVersion.status == "ready"))]
+            versions = ready_dataset_choices(session, project)
         wait_for_input(ctx, "dataset_selection", "请选择本次研究的数据版本", versions=versions,
                        **expected_revision)
+
+
+def confirm_study_scope(ctx, route):
+    """Propose a first scope or a persistent date change once, before any analysis."""
+    from app.data_service import _filtered_statement
+    from sqlalchemy import func
     with session_scope() as session:
+        ctx.guard(session)
         scope = session.get(ScopeVersion, ctx.scope_version_id)
-        confirmed = bool(scope and scope.confirmed)
-        content = scope.content if scope else {}
-    if not confirmed:
-        wait_for_input(ctx, "scope_confirmation", "请确认研究范围后继续", scope_version_id=ctx.scope_version_id, scope=content)
+        fixed = scope.content if scope else {}
+        first = not (scope and scope.confirmed and fixed)
+        proposal = {key: value for key, value in route.get("query", {}).items()
+                    if key in {"start", "end"} and route.get("persist_years") and value is not None}
+        if first:
+            for key in ("industry", "goal"):
+                if not fixed.get(key) and route.get(key):
+                    proposal[key] = route[key]
+        elif not ctx.payload.get("plan_confirmed") and any(fixed.get(k) != v for k, v in proposal.items()):
+            updated = validate_scope({**fixed, **proposal}, inherited=fixed)
+            def count(filters):
+                statement = _filtered_statement(ctx.dataset_version_ids, filters)
+                return session.scalar(select(func.count()).select_from(statement.subquery()))
+            preview = {"before": count(fixed), "after": count(updated)} if ctx.dataset_version_ids else {}
+        else:
+            return
+    if first:
+        _require_scope_confirmation(ctx, proposal, require_dataset=True)
+    else:
+        wait_for_input(ctx, "scope_confirmation", "按申请日调整后续研究范围，并按确认值重新统计",
+                       scope_version_id=ctx.scope_version_id, scope=proposal, count_preview=preview)
+
+
+def _confirm_explicit_scope(ctx, changes):
+    from app.main import update_scope
+    with session_scope() as session:
+        project = session.scalar(select(Project).where(Project.id == ctx.project_id).with_for_update())
+        run = ctx.guard(session)
+        research, _ = _research_context(session, ctx)
+        scope = update_scope(session, project, run.scope_version_id, changes, True, research)
+        run.scope_version_id = ctx.scope_version_id = scope.id
+        run.payload = {key: value for key, value in {**run.payload, "plan_confirmed": True}.items()
+                       if key not in {"analysis_id", "execution_authorization"}}
+        ctx.payload = dict(run.payload)
 
 
 def prepare_execution(ctx, proposed_plan=None):
-    from app.main import validate_scope
     plan = _prepare_plan(ctx, proposed_plan)
     validate_scope(dict(plan["scope_changes"]))
     action = plan["action"]
     if action in REPORT_ACTIONS and not ctx.payload.get("research_decision"):
         actions = ["analyze", "generate_report"] if action == "generate_report" and (
             plan["scope_changes"] or not ctx.payload.get("analysis_id") or plan.get("semantic_mode") == "full") else [action]
+        if action == "generate_report" and ctx.payload.get("agent_runtime", {}).get("route", {}).get("complete_study"):
+            actions.append("export")
+        if action == "revise_report" and ctx.payload.get("agent_runtime", {}).get("route", {}).get("export_after_edit"):
+            actions.append("export")
         require_execution(ctx, actions)
     if plan["scope_changes"] and action not in REPORT_ACTIONS and not ctx.payload.get("plan_confirmed"):
-        wait_for_input(ctx, "plan_confirmation", "识别到统计范围变更，请确认后重新计算", changes=plan["scope_changes"],
-                       scope_version_id=ctx.scope_version_id, plan=plan)
+        if ctx.payload.get("agent_runtime_version"):
+            _confirm_explicit_scope(ctx, plan["scope_changes"])
+        else:
+            wait_for_input(ctx, "plan_confirmation", "识别到统计范围变更，请确认后重新计算", changes=plan["scope_changes"],
+                           scope_version_id=ctx.scope_version_id, plan=plan)
     if plan.get("semantic_mode") is not None:
         if ctx.payload.get("agent_runtime_version"):
             _persist_payload(ctx, semantic_mode=plan["semantic_mode"])
@@ -238,6 +321,8 @@ def prepare_execution(ctx, proposed_plan=None):
             ctx.payload = {**ctx.payload, "semantic_mode": plan["semantic_mode"]}
     if ctx.payload.get("agent_runtime_version") and action in {"analyze", "export", "restore_report", "revise_chart"}:
         require_execution(ctx, [action])
+        if action == "revise_chart" and plan["chart_mode"] == "data" and plan["chart_filters"]:
+            _persist_payload(ctx, chart_data_confirmed=True)
     return plan
 
 
@@ -286,6 +371,9 @@ def execute(ctx):
             reference = message.reference or {}
             cited_targets = reference.get("block_ids") or ([reference["block_id"]] if reference.get("block_id") else [])
             targets = ctx.payload.get("target_block_ids", cited_targets or plan["block_ids"])
+            if any(target not in blocks for target in targets):
+                from patentcompass_core.report_document import comparison_blocks
+                blocks = {b["id"]: b for b in comparison_blocks(version.content)}
             if any(target not in blocks for target in targets):
                 raise AppError(422, "BLOCK_NOT_FOUND", "计划引用的正文块不存在")
             expected = ctx.payload.get("target_current_id") or ctx.payload.get("plan_report_current_id")

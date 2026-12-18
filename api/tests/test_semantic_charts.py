@@ -66,6 +66,50 @@ def semantic_model(monkeypatch):
     return calls
 
 
+def test_explorer_subset_correction_does_not_promote_or_mutate_original(db_session, project, semantic_data, semantic_model):
+    from app import exploration
+    from app.jobs import execute_run
+    source = dict(version=project.dataset_version_id, scope=project.scope_version_id, ids=[p.id for p in semantic_data])
+    first = exploration.create_selection(db_session, project, None, exploration.Selection(**source))
+    task = exploration.execute(db_session, project, None, exploration.Action(selection_id=first["id"], action="classify"))
+    execute_run(task["run_id"])
+    db_session.expire_all()
+    original = db_session.get(ResearchRun, task["run_id"])
+    assert original.status == "succeeded", original.error
+    analysis = original.result["analysis_id"]
+    history = exploration.analysis_choices(db_session, project, None)
+    assert history["scope_application_count"] == 2
+    assert history["choices"][0]["id"] == analysis
+    assert history["choices"][0]["selection_id"] == first["id"]
+    views = db_session.get(AnalysisResult, analysis).views
+    for key, view in [("plan_count", "roadmap"), ("direction_count", "opportunities")]:
+        assert history["choices"][0][key] == len((views[view]["data"] or {}).get("items", []))
+    same = exploration.explore(db_session, project, None, first["id"])["choices"][0]
+    assert same["same_set"] and same["review_count"] == original.result["review_count"]
+    payload = exploration.Selection(**source, analysis_id=analysis, parent=first["id"])
+    selection = exploration.create_selection(db_session, project, None, payload)
+    corrections = [{"dimension": "methods", "theme_ids": [], "application_id": p.id} for p in semantic_data]
+    subset = exploration.create_selection(db_session, project, None, payload.model_copy(update={"ids": payload.ids[:1]}))
+    partial = exploration.explore(db_session, project, None, subset["id"])["choices"][0]
+    assert not partial["same_set"] and partial["review_count"] is None
+    with pytest.raises(AppError) as error:
+        exploration.execute(db_session, project, None, exploration.Action(selection_id=subset["id"], action="correct",
+                                                                         corrections=corrections))
+    assert error.value.code == "INVALID_CORRECTION"
+    change = exploration.Action(selection_id=selection["id"], action="correct", corrections=corrections)
+    task = exploration.execute(db_session, project, None, change)
+    execute_run(task["run_id"])
+    db_session.expire_all()
+    result = db_session.get(ResearchRun, task["run_id"])
+    assert result.status == "succeeded", result.error
+    assert result.result["analysis_id"] != analysis and not project.current_analysis_id
+    previous = exploration.explore(db_session, project, None, selection["id"])
+    current = exploration.explore(db_session, project, None, selection["id"], result.result["analysis_id"])
+    assert len(previous["items"]) == len(current["items"]) == 2
+    assert all(x["labels"]["methods"] for x in previous["items"])
+    assert all(not x["labels"]["methods"] and x["status"] == "review" for x in current["items"])
+
+
 def test_full_classification_counts_every_application_and_reuses_cache(db_session, project, context_factory, semantic_data, semantic_model):
     result = semantic_service.analyze(context_factory(project, "analyze", {"semantic_mode": "full"}))
     assert (result["processed_count"], result["classified_count"], result["review_count"], result["cached_count"]) == (2, 2, 0, 0)

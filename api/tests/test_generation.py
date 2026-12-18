@@ -105,6 +105,26 @@ def test_legacy_controlled_tool_messages_are_converted_without_changing_call_id(
         "call_id": "call-legacy", "output": "result"}]
 
 
+@pytest.mark.parametrize("protocol", [False, True])
+@pytest.mark.parametrize("raw", ['{"nodes":[invalid}', '[]'])
+def test_rejected_arguments_can_be_replayed_as_data_without_poisoning_retries(monkeypatch, protocol, raw):
+    from copy import deepcopy
+    call = {"type": "function_call", "call_id": "rejected-call", "name": "submit_report_section",
+            "arguments": raw, "status": "completed"}
+    assistant = ({"role": "assistant", "_generation_protocol": PROTOCOL, "_response_items": [call]}
+                 if protocol else {"role": "assistant", "tool_calls": [{"id": "rejected-call", "function": {
+                     "name": call["name"], "arguments": raw}}]})
+    messages = [assistant, {"role": "tool", "tool_call_id": "rejected-call", "content":
+                '{"error":{"code":"INVALID_TOOL_REQUEST","message":"Invalid JSON; not executed"}}'}]
+    original = deepcopy(messages)
+    requests = _post(monkeypatch, [_completed(_answer("Will resubmit valid JSON."))])
+    _gateway().chat(messages)
+    replay = requests[0]["json"]["input"]
+    assert replay[0]["call_id"] == replay[1]["call_id"] == "rejected-call"
+    assert json.loads(replay[0]["arguments"]) == {"_invalid_json_arguments": raw}
+    assert messages == original  # Never turn a rejected pending call into an executable call.
+
+
 @pytest.mark.parametrize("response,code", [
     ({"status": "incomplete", "output": [_answer("partial")]}, "MODEL_RESPONSE_INCOMPLETE"),
     ({"status": "failed", "error": {"message": "PRIVATE"}}, "MODEL_RESPONSE_FAILED"),

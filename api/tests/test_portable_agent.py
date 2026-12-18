@@ -360,7 +360,8 @@ def test_prompt_edits_invalidate_semantic_cache_without_changing_python_versions
     row = PatentRecord(id="example", title="Camera", abstract="Camera landing")
     original = agent.read_prompt
     before = _cache_key(row, "host")
-    assert agent.prompt_version("semantic-extraction", "v1") == "v1"
+    version = agent.prompt_version("semantic-extraction", "v1")
+    assert version.startswith("v1-")
     monkeypatch.setattr(agent, "read_prompt", lambda name: original(name) + "\nChanged method.")
     assert _cache_key(row, "host") != before
-    assert agent.prompt_version("semantic-extraction", "v1").startswith("v1-")
+    assert agent.prompt_version("semantic-extraction", "v1") != version

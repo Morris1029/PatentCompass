@@ -27,6 +27,13 @@ class Tool:
 
 
 TOOLS = {
+    "start_report_draft": Tool(inputs.ReportDraftStart, "固定分析和图表，开始按动态大纲分节撰写完整报告"),
+    "submit_report_outline": Tool(inputs.ReportOutlineSubmit, "保存自由报告标题及有序章节大纲"),
+    "get_report_section": Tool(inputs.ReportSectionRead, "读取下一节要求、固定事实、图表版本和已完成章节摘要", True),
+    "submit_report_section": Tool(inputs.ReportSectionSubmit, "校验并持久化一节富文本正文、引用及图形，不发布半成品报告"),
+    "finish_report_draft": Tool(inputs.RunRef, "所有章节完成后校验并发布一个完整报告版本"),
+    "search_web_sources": Tool(inputs.WebSearch, "联网检索政策、产业和企业资料；摘要需读取正文后才能作为原文证据", True),
+    "read_web_source": Tool(inputs.WebRead, "读取并保存公开网页或 PDF 的原文、位置和来源快照"),
     "list_projects": Tool(inputs.Page, "分页列出当前身份的项目", True),
     "list_datasets": Tool(inputs.Page, "分页列出授权数据集及数据版本、质量和覆盖说明", True),
     "get_agent_context": Tool(inputs.ProjectRef, "读取项目或明确研究的范围、数据、分析、报告和研究目录", True),
@@ -162,7 +169,9 @@ def check_context(session, ctx):
 
 
 def _execute(session, name, request):
-    from app.main import update_scope, validate_scope
+    if name in {"submit_report_outline", "get_report_section", "submit_report_section", "finish_report_draft"}:
+        from app.report_draft_service import step
+        return step(session, name, request)
     if name in {"list_projects", "list_datasets"}:
         model = Project if name == "list_projects" else Dataset
         rows = session.scalars(select(model).where(model.owner_id == get_settings().dev_owner_id)
@@ -174,6 +183,7 @@ def _execute(session, name, request):
                     .where(DatasetVersion.dataset_id == item["id"]).order_by(DatasetVersion.created_at, DatasetVersion.id))]
         return {"items": items, "next_offset": request.offset + request.limit if len(rows) > request.limit else None}
     if name == "create_agent_project":
+        from app.data_service import validate_scope
         project = Project(owner_id=get_settings().dev_owner_id, name=request.name)
         session.add(project)
         session.flush()
@@ -199,6 +209,15 @@ def _execute(session, name, request):
     project, research, context = _context(session, request.project_id, getattr(request, "research_id", None),
                                           lock=name != "get_agent_context")
     report = session.scalar(select(Report).where(Report.project_id == project.id))
+    if name == "search_web_sources":
+        from app.web_source_service import search_sources
+        return search_sources(project.id, request.query, request.limit)
+    if name == "read_web_source":
+        from app.web_source_service import read_source
+        return read_source(session, request)
+    if name == "start_report_draft":
+        from app.report_draft_service import start
+        return start(session, project, research, context, request)
     if name == "get_agent_context":
         version_id = context.get("current_revision_id") if research else report.current_version_id if report else None
         return {**context_assets(session, project.id, context, version_id),
@@ -209,6 +228,7 @@ def _execute(session, name, request):
             "researches": [record(row) for row in session.scalars(select(ResearchVersion).where(
                 ResearchVersion.report_id == report.id).order_by(ResearchVersion.created_at, ResearchVersion.id))] if report else []}
     if name == "update_agent_scope":
+        from app.main import update_scope
         return record(update_scope(session, project, request.expected_scope_version_id,
                                    request.changes, request.confirmed, research))
     if name == "create_agent_research":
@@ -340,6 +360,9 @@ def _semantic_step(session, name, request):
 
 
 def execute_analysis(ctx):
+    if ctx.payload.get("semantic_execution") == "parallel":
+        from app.agent_semantics import analyze
+        return analyze(ctx)
     from app.db import session_scope
     from app.semantic_service import _persist
     with session_scope() as session:

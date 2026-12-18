@@ -8,6 +8,20 @@ const paragraph = (id, text) => ({ id, type: "paragraph", text });
 const tokenText = tokens => tokens.map(token => token.value || tokenText(token.children || [])).join("");
 const editedText = tokens => tokens.flatMap(token => token.type === "edit" ? [tokenText(token.children || [])] : token.children ? editedText(token.children) : []);
 
+test("diagram and illustration changes retain both frozen previews", () => {
+  const before = version([{ id: "d", type: "diagram", spec: { nodes: [{ id: "a", label: "验证" }] }, asset: { file_id: "old-diagram" } },
+    { id: "i", type: "image", asset: { file_id: "old-image", sha256: "old" } }]);
+  const after = structuredClone(before);
+  after.content.blocks[0].spec.nodes[0].label = "实施验证";
+  after.content.blocks[0].asset.file_id = "new-diagram";
+  after.content.blocks[1].asset = { file_id: "new-image", sha256: "new" };
+  const result = buildReportComparison(before, after);
+  assert.equal(result.charts.length, 2);
+  assert.equal(result.charts[0].previous.asset.file_id, "old-diagram");
+  assert.equal(result.charts[1].current.asset.file_id, "new-image");
+  assert.match(result.after.text, /实施验证/);
+});
+
 test("normalization exposes all table cells and readable layout while keeping metadata out of report lines", () => {
   const content = version([
     { id: "private-heading-id", type: "heading", level: 2, text: "年度情况" },

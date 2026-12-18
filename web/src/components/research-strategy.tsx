@@ -2,5 +2,41 @@ import type { ReactNode } from "react";
 import type { Json } from "@/lib/api";
 
 export default function ResearchStrategy({ item, children }: { item: Json; children?: ReactNode }) {
-  return <article className="analysis-surface research-strategy"><div className="section-head"><h3>{item.priority} · {item.title}</h3><span className="status-chip">{item.basis === "mock" ? "模拟方案" : "研究建议 · 待验证"}</span></div><p>{item.description}</p><p className="small muted">{item.provenance?.label || "基于样本的核查计划"} · 原文支持 {item.support_count ?? 0} 条 · 外部验证尚未完成</p><h4>推进条件</h4><ul>{(item.conditions || []).map((text: string, index: number) => <li key={index}>{text}</li>)}</ul><div className="strategy-phases">{(item.phases || []).map((phase: Json, index: number) => <section key={phase.id}><span className="label">阶段 {index + 1}</span><h4>{phase.title}</h4><ul>{(phase.actions || []).map((action: Json, i: number) => <li key={action.id || i}>{action.title || String(action)}</li>)}</ul>{phase.deliverable && <p><strong>交付物：</strong>{phase.deliverable}</p>}{(phase.acceptance || phase.conditions?.length) && <p><strong>验收条件：</strong>{phase.acceptance || phase.conditions.join("；")}</p>}</section>)}</div><h4>风险关注</h4><ul>{(item.risks || []).map((risk: Json, index: number) => <li key={risk.id || index}>{risk.title || String(risk)}</li>)}</ul>{children}</article>;
+  const mock = item.basis === "mock" || item.provenance?.kind === "mock";
+  const comparisons:Json[]=item.counterexample_search?.results||[];
+  const patents=new Map(comparisons.map(row=>[row.application_id,row]));
+  return <article className="pc-box wb-brief">
+    <div className="pc-between"><small>{item.priority} · {mock?"模拟方案":"研究建议 · 待验证"}</small>
+      <span className="pc-chip">原文支持 {mock?0:item.support_count??item.supporting_application_ids?.length??0} 条</span>
+    </div>
+    <h2>{item.title||item.direction}</h2><p>{item.description}</p>
+    {item.provenance?.label&&<p>{item.provenance.label}</p>}
+    {!mock&&<>
+      <h3>目标、结构对照与待验证假设</h3>
+      <p>{item.goal_fit||"尚未核实与研发目标的匹配程度。"}</p>
+      {item.technical_difference&&<p>{item.technical_difference}</p>}
+      {item.evidence_gaps?.map((gap:string,i:number)=><p key={i}><strong>待补证　</strong>{gap}</p>)}
+      {patents.size ? <details>
+        <summary>对照申请 · {patents.size} 件（不计入支持数）</summary>
+        <p>{item.counterexample_search.interpretation}</p>
+        {Array.from(patents.values()).map((row:Json)=><blockquote key={row.application_id}>
+          <strong>{row.title}</strong><p>{[row.application_number,...(row.applicants||[])].filter(Boolean).join(" · ")}</p>
+          {comparisons.filter(c=>c.application_id===row.application_id).map((c,i)=><p key={i}>{c.quote}</p>)}
+        </blockquote>)}
+      </details> : <p>尚无已核实的对照申请。</p>}
+    </>}
+    <h3>阶段任务与验收条件</h3>
+    <ol className="wb-phases">{(item.phases||[]).map((phase:Json,index:number)=><li key={phase.id||index}>
+      <span>{String(index+1).padStart(2,"0")}</span><div><h4>{phase.title}</h4>
+        {(phase.actions||[]).map((a:Json,i:number)=><p key={a.id||i}>{a.title||String(a)}</p>)}
+        {phase.deliverable&&<p><strong>交付物　</strong>{phase.deliverable}</p>}
+        {(phase.acceptance||phase.conditions?.length>0)&&<p><strong>验收条件　</strong>{phase.acceptance||phase.conditions.join("、")}</p>}
+      </div></li>)}</ol>
+    {!item.phases?.length&&(item.actions||[]).map((a:Json,i:number)=><p key={a.id||i}>{a.title||String(a)}</p>)}
+    {!!item.conditions?.length&&<details><summary>推进条件</summary>{item.conditions.map((text:string,i:number)=><p key={i}>{text}</p>)}</details>}
+    <h3>风险与核查依据</h3>
+    {(item.risks||[]).map((r:Json,i:number)=><p key={r.id||i}>{r.title||String(r)}{r.reason&&" · "+r.reason}</p>)}
+    {!mock&&item.evidence?.map((e:Json,i:number)=><blockquote key={i}>{e.quote} <small>{e.application_number}</small></blockquote>)}
+    {children}
+  </article>;
 }
