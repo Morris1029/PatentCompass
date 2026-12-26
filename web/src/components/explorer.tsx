@@ -12,14 +12,15 @@ import WorkspaceIcon from "./workspace-icon";
 import { AnnualTrend } from "./research-overview";
 
 const clear = { pg: null, within: null, group: null, year: null, focusId: null, sourceTab: null };
-const reset = { ...clear, dim: null, classId: null, set: null, job: null };
+const reset = { ...clear, dim: null, classId: null, set: null, job: null, searchScope: null, exploratory: null };
 const names: Record<string, string> = {search: "专利检索", topic: "主题分析", evolution: "技术演化", subjects: "竞争与地域"};
 const modes: Record<string, string> = { auto: "自动", field: "字段", keywords: "关键词", semantic: "语义", hybrid: "混合" };
 const semantics: Dimension[] = ["methods", "elements", "scenarios"];
 const empty: Applicant[] = [];
 const format = (n: number) => n.toLocaleString("zh-CN");
 type Correction = {application_id:string; dimension:Dimension; theme_ids:string[]};
-type Action = { kind: "classify" | "correct" | "report"; rows: Applicant[]; label: string; corrections?: Correction[]; version?:string };
+type Action = { kind: "classify" | "correct" | "report"; rows: Applicant[]; label: string; corrections?: Correction[]; version?:string; whole?:boolean };
+type ScopeAction = { operation: "add" | "replace" | "new"; selection_id: string; expected_scope_version_id:string; preview:Json };
 type Props = {project: Json; tab: string; navigate: Navigate; ask?: (conversationId: string | null) => void};
 type Library = {id: string; name: string; total: number; indexed: number; start: string; end: string; source?:string; license?:string};
 const pageSize = 25;
@@ -39,20 +40,33 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   const params = useSearchParams();
   const [pending, setPending] = useState<URLSearchParams>();
   const query = pending || params, selection = query.get("set"), analysis = query.get("classId"), job = query.get("job");
+  const within = query.get("within") === "1";
+  const paged = tab === "search" && !within;
+  const browseScope = tab!=="search" || within || query.get("searchScope")==="research" || (analysis&&!selection&&!query.get("searchScope"))
+    ? "research" : "dataset";
+  const requestedPage = Math.max(1, Number.parseInt(query.get("pg")||"1",10)||1);
   const base = "/api/projects/" + project.id;
   const context = new URLSearchParams();
   if (project.research_id) context.set("research_id", project.research_id);
   if (selection) context.set("selection_id", selection);
+  else if (tab==="search") context.set("search_scope",browseScope);
   if (analysis) context.set("analysis_id", analysis);
+  const pageContext = new URLSearchParams(context);
+  if(paged){
+    pageContext.set("offset",String((requestedPage-1)*pageSize));
+    pageContext.set("limit",String(pageSize));
+  }
   const {data: libraries, error: libraryError} = useApi<{items: Library[]}>("/api/exploration/versions");
-  const {data, error, mutate} = useApi(base + "/explore?" + context);
+  const {data, error, mutate} = useApi(base + "/explore?" + pageContext);
   const {data: task, error: taskError} = useApi(job ? "/api/runs/" + job + "?view=progress" : null, d => terminal(d?.status) ? 0 : 2500);
   const items: Applicant[] = data?.items || empty;
   const [busy, setBusy] = useState(false), [problem, setProblem] = useState<unknown>();
   const [library, setLibrary] = useState<Library>(), [menu, showMenu] = useState(false);
-  const [checked, setChecked] = useState<string[]>([]);
+  const [checked, setChecked] = useState<Applicant[]>([]);
+  const [allChecked, setAllChecked] = useState(false);
   const [drawer, setDrawer] = useState<string[]>([]);
   const [action, setAction] = useState<Action>(), [section, setSection] = useState("专题证据");
+  const [scopeAction,setScopeAction] = useState<ScopeAction>();
   const [share, setShare] = useState(false), [filter, setFilter] = useState("");
   const [offset, setOffset] = useState(0);
   const [advanced, setAdvanced] = useState(false);
@@ -61,10 +75,10 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   const lock = useRef(0);
   const focus = query.get("focusId");
   const current = drawer.at(-1) || focus;
-  const patent = items.find(d => d.id === current);
   const detailContext = new URLSearchParams(context);
   if (data?.analysis_id) detailContext.set("analysis_id",data.analysis_id);
-  const {data: detail, error: detailError} = useApi(patent ? base + "/explore/" + patent.id + "?" + detailContext : null);
+  const {data: detail, error: detailError} = useApi(data?.version&&current ? base + "/explore/" + current + "?" + detailContext : null);
+  const patent:Applicant|undefined = items.find(d=>d.id===current) || (detail?.item?.id===current?detail.item:undefined);
   const latestSameSet = data?.choices?.find((c:Json)=>c.same_set);
   const version = libraries?.items.find(v=>v.id === data?.version);
   const requestedDim = query.get("dim") as Dimension;
@@ -81,14 +95,24 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   const year = query.get("year") || "";
   const chosen = query.get("group");
   const selected = chosen === "*" ? undefined : chosen ? groups.get(chosen) : list[0];
-  const within = query.get("within") === "1";
   const segment = subset(chosen && chosen!=="*" && !groups.has(chosen) ? empty : selected?.rows || items, year);
   const label = [selected?.label || "全部分组", year && year + " 年"].filter(Boolean).join(" · ");
   const rows = within ? segment : items;
-  const page = Math.min(Math.max(Number(query.get("pg")) || 1, 1), Math.max(1, Math.ceil(rows.length/pageSize)));
-  const marked = rows.filter(d=>checked.includes(d.id));
+  const collectionCount = data?.total_count??items.length;
+  const resultCount = within?rows.length:collectionCount;
+  const datasetCount = data?.dataset_count??version?.total??0;
+  const researchCount = data?.research_count??data?.scope_application_count??0;
+  const overlapCount = data?.research_overlap_count??resultCount;
+  const page = Math.min(requestedPage,Math.max(1,Math.ceil(resultCount/pageSize)));
+  const visibleRows = paged?rows:rows.slice((page-1)*pageSize,page*pageSize);
+  const marked = allChecked?empty:checked;
   const target = marked.length ? marked : rows;
-  const scopeLabel = marked.length ? "手动选择" : within ? label : data?.label || "研究范围";
+  const wholeTarget = paged&&!marked.length;
+  const targetCount = marked.length?marked.length:resultCount;
+  const explicitTarget = !!targetCount && (!paged || !!selection || browseScope==="research" || !!marked.length || allChecked);
+  const targetInResearch = marked.length ? marked.every(d=>d.in_research!==false) : within
+    ? rows.every(d=>d.in_research!==false) : overlapCount===resultCount;
+  const scopeLabel = marked.length ? "手动选择" : within ? label : data?.label || (browseScope==="dataset"?"全部专利":"当前研究范围");
   const classified = items.filter(x=>x.status==="classified").length;
   const {gaps,candidates:toCheck} = reviewQueues(items);
   const reviews = gaps.length + toCheck.length;
@@ -108,14 +132,17 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   const {data: report} = useReportVersion(project.report_id, action?.kind==="report" ? latest : null);
   const invalidGroup = data && chosen && chosen!=="*" && !groups.has(chosen);
   const candidates = ["hybrid","semantic"].includes(data?.mode);
+  const groupContext = paged?"":[dim,chosen,year].join(":");
 
   useEffect(()=>{setPending(undefined);},[params]);
   const inProgress = !!job && !!task && !terminal(task.status);
   const batches = task?.steps?.filter((s:Json)=>s.key.startsWith("semantic_extract_")&&s.status==="succeeded").length;
 
-  useEffect(()=>{setChecked([]); setOffset(0);setFilter("");setDrawer([]);setProblem(undefined);setAfter("");},[selection,dim,tab,within,chosen,year,analysis]);
+  useEffect(()=>{setChecked([]);setAllChecked(false);setOffset(0);setFilter("");setDrawer([]);setProblem(undefined);setAfter("");setScopeAction(undefined);},
+    [selection,groupContext,tab,within,analysis,browseScope,project.dataset_version_id,project.scope_version_id]);
   useEffect(()=>{ if (completed) { void mutate(); void refresh(); } },[completed?.analysis_id,completed?.report_version_id,mutate]);
   useEffect(()=>{ ++lock.current; setBusy(false); },[query]);
+  useEffect(()=>{if(paged&&data&&requestedPage!==page) update({pg:String(page)});},[paged,data,requestedPage,page]);
   useEffect(()=>{
     const wrap=heat.current, cell=wrap?.querySelector<HTMLElement>(".pc-cell[aria-pressed=true]");
     if(!wrap || !cell) return;
@@ -146,16 +173,20 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   }
   const source = {version:data?.version,scope:data?.scope,research_id:project.research_id,analysis_id:data?.analysis_id};
   const fromOverview = query.get("sourceTab") === "overview";
-  const freeze = (members:Applicant[],name:string) => post(base+"/explore",{
-    ...source,parent:selection,ids:members.map(d=>d.id),label:name.slice(0,300),
-    chart: selection && name===label && (within||tab!=="search") ? {
+  const freeze = (members:Applicant[],name:string,whole=false) => whole&&selection
+    ? Promise.resolve({id:selection,count:resultCount}) : post(base+"/explore",{
+    ...source,parent:selection,search_scope:selection?"selection":browseScope,
+    ...(whole?{}:{ids:members.map(d=>d.id)}),label:name.slice(0,300),
+    chart: !whole && selection && name===label && (within||tab!=="search") ? {
       tab:fromOverview ? (year ? "evolution" : "topic") : within ? query.get("sourceTab") || "evolution" : tab,dimension:dim,group:selected?.key||"*",year,
     } : undefined,
   });
-  function analyze(members:Applicant[],name:string,next:string) {
+  function analyze(members:Applicant[],name:string,next:string,whole=false) {
     void run(async valid=>{
-      const fixed=await freeze(members,name);
-      if(valid())go({...clear,tab:next,set:fixed.id,dim:next==="subjects"?"countries":null,classId:data?.analysis_id||null,job:null});
+      const fixed=await freeze(members,name,whole);
+      const inResearch=whole?overlapCount===resultCount:members.every(d=>d.in_research!==false);
+      if(valid())go({...clear,tab:next,set:fixed.id,searchScope:null,exploratory:inResearch?null:"1",
+        dim:next==="subjects"?"countries":null,classId:data?.analysis_id||null,job:null});
     });
   }
   function submit(event:React.FormEvent<HTMLFormElement>) {
@@ -165,16 +196,19 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
     for (const key of ["start","end"]) values[key]=values[key]?Number(values[key]):null;
     values.ipc_exact=values.ipc_exact!=="contains";
     void run(async valid=>{
+      const search_scope=values.region||browseScope;
       let parent=null;
-      if(values.region==="current") parent=within?(await freeze(rows,label)).id:selection;
+      if(search_scope==="selection") parent=within?(await freeze(rows,label)).id:selection;
       delete values.region;
-      const fixed=await post(base+"/explore",{...source,...values,parent});
-      if(valid())go({...clear,tab:"search",set:fixed.id,dim:null,classId:data?.analysis_id||null,job:null});
+      const fixed=await post(base+"/explore",{...source,...values,parent,search_scope,
+        analysis_id:search_scope==="selection"||search_scope==="research"?data?.analysis_id||null:null});
+      if(valid())go({...clear,tab:"search",set:fixed.id,searchScope:null,dim:null,
+        classId:search_scope==="dataset"?null:data?.analysis_id||null,job:null});
     });
   }
-  function ask(members:Applicant[],name:string) {
+  function ask(members:Applicant[],name:string,whole=false) {
     void run(async valid=>{
-      const fixed=await freeze(members,name);
+      const fixed=await freeze(members,name,whole);
       if(!valid())return;
       const conversation = project.main_conversation_id || (project.research_id
         ? (await post("/api/research-versions/"+project.research_id+"/conversation",{})).conversation_id : null);
@@ -182,7 +216,7 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
       const key=project.id+":"+(conversation||"draft"), store=useStore.getState();
       const draft=store.drafts[key];
       if(draft?.reference || draft?.patents?.length || draft?.selection) throw Error("当前对话草稿已有引用，请先处理原草稿后再加入这组证据。");
-      store.draft(key,{content:[draft?.content,"请核查「"+name+"」的 "+members.length+" 件申请，比较技术方法与应用场景，列出实际核查的申请号和原文依据。"].filter(Boolean).join("\n\n"),selection:{id:fixed.id,label:name,count:members.length},submissionKey:undefined});
+      store.draft(key,{content:[draft?.content,"请核查「"+name+"」的 "+fixed.count+" 件申请，比较技术方法与应用场景，列出实际核查的申请号和原文依据。"].filter(Boolean).join("\n\n"),selection:{id:fixed.id,label:name,count:fixed.count},submissionKey:undefined});
       if (openChat) {
         if (patent) { setDrawer([]); update({focusId:null}); }
         openChat(conversation);
@@ -191,11 +225,32 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   }
   function execute(step:Action) {
     void run(async valid=>{
-      const fixed = await freeze(step.rows,step.label);
+      const fixed = await freeze(step.rows,step.label,step.whole);
       if(!valid())return;
       const reply=await post(base+"/explore/actions",{selection_id:fixed.id,action:step.kind,research_id:project.research_id,corrections:step.corrections,section,after_id:after||null,expected_version:latest||null});
       useStore.getState().track(project.id,reply.run_id);
       if(valid())go({job:reply.run_id,tab:step.kind==="report"?tab:"topic",set:step.kind==="classify"?fixed.id:selection,group:null,year:null,dim:step.kind==="report"?dim:"methods"});
+    });
+  }
+  function adopt(members:Applicant[],name:string,operation:ScopeAction["operation"],whole=false) {
+    void run(async valid=>{
+      const fixed=await freeze(members,name,whole);
+      if(!valid())return;
+      const request={selection_id:fixed.id,research_id:project.research_id,expected_scope_version_id:data?.scope,operation};
+      const preview=await post(base+"/explore/scope",{...request,preview:true});
+      if(valid())setScopeAction({...request,preview});
+    });
+  }
+  function confirmScope(change:ScopeAction){
+    void run(async valid=>{
+      const result=await post(base+"/explore/scope",{
+        selection_id:change.selection_id,research_id:project.research_id,expected_scope_version_id:change.expected_scope_version_id,
+        operation:change.operation,
+      });
+      if(!valid())return;
+      setScopeAction(undefined);
+      await refresh();
+      if(valid())go({...reset,tab:"search",searchScope:"research",...(change.operation==="new"?{research:result.research_id,conversation:null}:{})});
     });
   }
   function showPatent(row:Applicant){
@@ -208,12 +263,18 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
     requestAnimationFrame(()=>trigger.current?.focus({preventScroll:true}));
   }
   function drill(key=selected?.key||"*", y=year, kind=dim){
-    go({tab:"search",group:key,year:y||null,dim:kind,within:"1",sourceTab:tab});
+    go({tab:"search",group:key,year:y||null,dim:kind,within:"1",sourceTab:tab,searchScope:"research"});
   }
   function pick(key:string,y=""){update({dim,group:key,year:y||null});}
-  const evidenceButtons=(members:Applicant[],name:string)=><div className="pc-actions">
-    <button className="btn primary" disabled={!members.length||busy||data?.historical} onClick={()=>ask(members,name)}>带入对话</button>
-    <button className="btn secondary" disabled={!members.length||busy||data?.historical} onClick={()=>setAction({kind:"report",rows:members,label:name,version:project.current_report_version_id||undefined})}>加入报告</button>
+  const evidenceButtons=(members:Applicant[],name:string,whole=false,enabled=!!members.length,
+    inResearch=members.every(d=>d.in_research!==false)&&(tab==="search"||overlapCount===collectionCount))=><div className="pc-actions">
+    <button className="btn primary" disabled={!enabled||busy||data?.historical} onClick={()=>ask(members,name,whole)}>带入对话</button>
+    <button className="btn secondary" disabled={!enabled||!inResearch||busy||data?.historical} onClick={()=>setAction({kind:"report",rows:members,label:name,version:project.current_report_version_id||undefined,whole})}>加入报告</button>
+  </div>;
+  const scopeButtons=(members:Applicant[],name:string,whole=false,enabled=!!members.length,inResearch=members.every(d=>d.in_research!==false))=><div className="pc-actions">
+    <button className="btn secondary" disabled={!enabled||inResearch||busy||data?.historical} onClick={()=>adopt(members,name,"add",whole)}>加入研究范围</button>
+    <button className="btn secondary" disabled={!enabled||busy||data?.historical} onClick={()=>adopt(members,name,"replace",whole)}>设为研究范围</button>
+    <button className="btn secondary" disabled={!enabled||busy||data?.historical} onClick={()=>adopt(members,name,"new",whole)}>创建新研究</button>
   </div>;
   const preview=(row:Applicant,index:number)=><button key={row.id} className="pc-patent" onClick={()=>showPatent(row)}>
     <small>申请号 {row.number}</small><span>{patentCitation(row,index+1)}</span></button>;
@@ -223,37 +284,50 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
       if(!valid())return;
       setLibrary(undefined);showMenu(false);
       await refresh();await mutate();
-      go({...reset,tab:"search"});
+      go({...reset,tab:"search",searchScope:"dataset"});
     });
   }
   return <section className="pc" aria-label={names[tab]}>
     <div className="pc-head"><div><h1>{names[tab]}</h1></div>
-    {data?.version&&<div className="pc-actions"><button className="pc-link" onClick={()=>go({tab:"search",within:null,group:null,year:null})}>当前集合 {format(items.length)} 件</button>
-      <button className="btn secondary" disabled={busy||!target.length||data.historical||inProgress} onClick={()=>setAction({kind:"classify",rows:target,label:scopeLabel})}>语义分类 · {format(target.length)} 件</button></div>}</div>
+    {data?.version&&<div className="pc-actions"><button className="pc-link" onClick={()=>go({tab:"search",within:null,group:null,year:null,
+      searchScope:tab==="search"?browseScope:"research"})}>当前集合 {format(collectionCount)} 件</button>
+      <button className="btn secondary" disabled={busy||!explicitTarget||!targetInResearch||data.historical||inProgress}
+        onClick={()=>setAction({kind:"classify",rows:target,label:scopeLabel,whole:wholeTarget})}>语义分类{explicitTarget?" · "+format(targetCount)+" 件":""}</button></div>}</div>
     <ErrorNotice error={error||taskError||libraryError||problem}/>
-    {error&&<button className="pc-link" onClick={()=>go({...reset,tab:"search"})}>返回当前研究重新检索</button>}
+    {error&&<button className="pc-link" onClick={()=>go({...reset,tab:"search",searchScope:"research"})}>返回当前研究重新检索</button>}
     {!data&&!error&&<p className="pc-note" role="status">正在核对数据版本与范围…</p>}
     {data?.version&&<div className="pc-context">
-      <strong title={version?.name}>{version?.name.split(/[（(]/)[0]||"数据版本"} · {data.version.slice(0,8)}</strong>
-      <span>范围 {format(data.scope_application_count)} 件</span>
+      <strong title={version?.name}>{version?.name||"数据版本"}</strong>
+      <span>全部专利 {format(datasetCount)} 件</span>
+      <span>{data.historical?"历史研究范围":"当前研究范围"} {format(researchCount)} 件</span>
       {version&&<span>向量 {version.indexed===version.total?"100%":version.indexed+" / "+version.total}</span>}
-      <span>完整归类 {classified}　{reviews&&!data.historical?<button className="pc-link" disabled={busy} onClick={()=>analyze(items.filter(x=>x.status==="review"),"待复核","search")}>待复核 {reviews} →</button>:"待复核 "+reviews}　未处理 {items.length-classified-reviews}</span>
-      {selection&&<button className="pc-link" onClick={()=>go({...reset,tab:"search"})}>恢复研究范围</button>}
+      {!paged&&<span>完整归类 {classified}　{reviews&&!data.historical?<button className="pc-link" disabled={busy} onClick={()=>analyze(items.filter(x=>x.status==="review"),"待复核","search")}>待复核 {reviews} →</button>:"待复核 "+reviews}　未处理 {items.length-classified-reviews}</span>}
+      {paged&&data.classification_counts&&<span>完整归类 {format(data.classification_counts.classified)}　{data.classification_counts.review&&!data.historical?<button className="pc-link" disabled={busy} onClick={()=>go({...clear,tab:"topic",set:selection,classId:data.analysis_id,dim:"methods",exploratory:overlapCount<collectionCount?"1":null})}>待复核 {format(data.classification_counts.review)} →</button>:"待复核 "+format(data.classification_counts.review)}　未处理 {format(data.classification_counts.unprocessed)}</span>}
+      {tab==="search"&&(selection||within||browseScope==="dataset")&&<button className="pc-link" onClick={()=>go({...reset,tab:"search",searchScope:"research"})}>查看当前研究范围</button>}
+      {tab==="search"&&(selection||within||browseScope==="research")&&<button className="pc-link" onClick={()=>go({...reset,tab:"search",searchScope:"dataset"})}>浏览全部专利</button>}
       <button className="pc-link" onClick={()=>showMenu(!menu)}>{menu?"收起":"切换版本"}</button>
     </div>}
     {data&&(!data.version||menu)&&<Libraries items={libraries?.items||[]} choose={setLibrary}/>}
-    {data?.historical&&<p className="pc-note">正在回看历史集合。切换版本不会更新这里的原始记录。<button className="pc-link" onClick={()=>go({...reset,tab:"search"})}>回到当前版本 →</button></p>}
+    {data?.historical&&<p className="pc-note">正在回看历史集合。<button className="pc-link" onClick={()=>go({...reset,tab:"search",searchScope:"research"})}>回到当前研究范围 →</button></p>}
+    {data?.version&&tab!=="search"&&overlapCount<collectionCount&&<p className="pc-note">探索性统计 · {format(collectionCount)} 件 · 研究范围 {format(researchCount)} 件 · 交集 {format(overlapCount)} 件。纳入研究并确认后可进行正式语义分类与报告生成。</p>}
     {job&&task&&<aside className="pc-note" role="status">
       {completed?"任务已完成":task.error?.message|| (inProgress?"任务执行中 · "+(batches?"已抽取 "+batches+" 批":"进度自动更新"):"任务已停止")}
       {completed?.report_version_id?<button className="pc-link" onClick={()=>navigate({view:"report",version:completed.report_version_id,research:completed.research_id||null,job:null})}>查看报告及引用 →</button>:completed?.analysis_id?<button className="pc-link" onClick={()=>go({...clear,tab:"topic",dim:"methods",job:null,classId:completed.analysis_id})}>打开本次分类 · {completed.application_count} 件 →</button>:null}
       <button className="pc-link" onClick={()=>update({job:null})}>收起</button></aside>}
     {busy&&<div className="pc-progress" role="status">处理中…</div>}
     {invalidGroup&&<p className="pc-note">当前版本中找不到原分组，请核对分类版本。<button className="pc-link" onClick={()=>update({...clear})}>重选分组</button></p>}
-    {focus&&data&&!patent&&<p className="pc-note">原申请不在当前集合内。<button className="pc-link" onClick={()=>update({focusId:null})}>返回集合</button></p>}
+    {current&&data?.version&&!patent&&<p className="pc-note" role="status">{detailError?"无法读取原申请。":"正在读取申请…"}<button className="pc-link" onClick={closePatent}>返回集合</button></p>}
     {data?.version&&tab==="search"&&<>
-      <form className="pc-box pc-form" key={selection||"main"} onSubmit={submit} onChange={()=>{
+      <form className="pc-box pc-form" key={(selection||browseScope)+":"+within} onSubmit={submit} onChange={()=>{
         if(busy){++lock.current;setBusy(false);}
       }}>
+        <fieldset className="pc-search-scopes" disabled={data.historical}><legend>检索范围（点击检索后生效）</legend>
+          {[["dataset","全部专利",datasetCount],["research","当前研究范围",researchCount],["selection","当前结果内",selection||within?resultCount:undefined]].map(([value,label,count])=>
+            <label key={value} className="pc-search-scope"><input type="radio" name="region" value={value}
+              disabled={value==="selection"&&(!(selection||within)||!resultCount)}
+              defaultChecked={value===(within?(resultCount?"selection":"research"):selection?(data.search_scope==="selection"&&!resultCount?"dataset":data.search_scope||"research"):browseScope)}/>
+              <span>{label}</span>{count!=null&&<small>{format(Number(count))} 件</small>}</label>)}
+        </fieldset>
         <div className="pc-find">
           <select name="mode" defaultValue={filters.mode||"auto"} aria-label="检索模式">{Object.entries(modes).map(([k,v])=><option value={k} key={k}>{v}检索</option>)}</select>
           <input type="search" name="q" defaultValue={filters.q||""} placeholder="输入技术描述、申请号、公开号或完整 IPC" aria-label="检索内容"/>
@@ -264,8 +338,8 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
           <label key={k}>{v}<input type={k==="start"||k==="end"?"number":"text"} name={k} defaultValue={filters[k]||""}/></label>)}</div>
         <div className="pc-line">
           <label>IPC 匹配 <select name="ipc_exact" defaultValue={filters.ipc_exact===false?"contains":"exact"}><option value="exact">完整分类号</option><option value="contains">文本包含</option></select></label>
-          {(selection||within)&&<label>检索范围 <select name="region" defaultValue={within?"current":"all"}><option value="all">全部研究范围</option><option value="current">在这 {rows.length} 件内</option></select></label>}
-          {selection&&<span>实际使用{modes[data.mode]}检索 · {title}</span>}
+          {selection&&<span>本次从{data.search_scope==="dataset"?"全部专利":data.search_scope==="selection"?"上次结果":"研究范围"}
+            {data.base_count!=null?"（"+format(data.base_count)+" 件）":""}使用{modes[data.mode]}检索 · {title}</span>}
           {Object.entries({...fieldLabels,q:"检索词"}).map(([k,v])=>filters[k]&&<button className="pc-chip" type="button" key={k} disabled={busy||data.historical} onClick={e=>{
             const form=e.currentTarget.form!;
             (form.elements.namedItem(k) as HTMLInputElement).value="";
@@ -278,7 +352,7 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
           {within&&<button type="button" className="pc-link" onClick={()=>go({tab:query.get("sourceTab")||"evolution"})}>{fromOverview ? "返回研究概览" : "返回分析图"} →</button>}
         </div>
         {data.fallback_reason&&<p className="pc-alert">自动检索已回退到关键词 · {data.fallback_reason}。可保留原条件重试。</p>}
-        {candidates&&items.length>=500&&<p className="pc-alert">仅展示相关度排序前 500 件候选，统计以候选集合为限。</p>}
+        {candidates&&<p className="pc-alert">当前结果为相关度排序候选，最多 500 件。二次检索在该候选集合内进行。</p>}
         {!!problem&&<button type="button" className="pc-link" onClick={e=>{
           const form=e.currentTarget.form!;
           (form.elements.namedItem("mode") as HTMLSelectElement).value="keywords";
@@ -286,24 +360,37 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
         }}>保留条件，改用关键词检索</button>}
       </form>
       <div className="pc-box pc-results"><div className="pc-between">
-        <div><h2>{within?"当前分组":selection?"检索结果":"全部申请"} · {format(rows.length)} 件</h2>
-          <p>{marked.length?"已勾选 "+marked.length+" 件，可跨页选择":rows.length?(candidates?"候选 "+items.length+" 件 · ":"")+"本页 "+Math.min(pageSize,rows.length-(page-1)*pageSize)+" 件 · 点击标题查看单件":"可移除条件，或返回研究范围"}</p></div>
-        {!!rows.length&&<div className="pc-actions"><button className="btn primary" disabled={busy||data.historical} onClick={()=>analyze(target,scopeLabel,"topic")}>分析{marked.length?"已选":"这"} {format(target.length)} 件{candidates&&!marked.length?"候选":""}</button>
-          {marked.length>1&&marked.every(r=>r.status)&&<button className="btn secondary" disabled={busy||data.historical||inProgress}
+        <div><h2>{within?"当前分组":selection?"检索结果":browseScope==="dataset"?"全部专利":"当前研究范围"} · {format(resultCount)} 件</h2>
+          <p>{allChecked?"已全选 "+format(resultCount)+" 件":marked.length?"已勾选 "+format(marked.length)+" 件，可跨页选择":resultCount?"本页 "+visibleRows.length+" 件 · 点击标题查看单件":"可调整检索条件或范围"}
+            {!!resultCount&&" · "+format(within?rows.filter(d=>d.in_research!==false).length:overlapCount)+" 件属于研究范围"}</p></div>
+        {!!resultCount&&<div className="pc-actions"><button className="btn primary" disabled={!explicitTarget||busy||data.historical}
+          onClick={()=>analyze(target,scopeLabel,"topic",wholeTarget)}>{targetInResearch?"分析":"临时统计"}{marked.length?"已选":"这"} {format(targetCount)} 件{candidates&&!marked.length?"候选":""}</button>
+          {marked.length>1&&marked.every(r=>r.status)&&<button className="btn secondary" disabled={busy||!targetInResearch||data.historical||inProgress}
             onClick={()=>setAction({kind:"correct",rows:marked,label:"批量复核",corrections:[]})}>复核已选 {marked.length} 件</button>}
-          <button className="btn secondary" disabled={busy||data.historical} onClick={()=>analyze(target,scopeLabel,"evolution")}>看年度分布</button>
-          {evidenceButtons(target,scopeLabel)}</div>}</div>
-        {!!rows.length&&<><div className="pc-table"><div className="pc-row pc-thead"><span/><span>申请标题 / 申请号</span><span>申请人</span><span>来源主题</span><span>申请日</span></div>
-          {rows.slice((page-1)*pageSize,page*pageSize).map(row=><div className="pc-row" key={row.id}>
-            <input type="checkbox" checked={checked.includes(row.id)} aria-label={"选择 "+row.number} onChange={e=>setChecked(e.target.checked?[...checked,row.id]:checked.filter(v=>v!==row.id))}/>
+          <button className="btn secondary" disabled={!explicitTarget||busy||data.historical} onClick={()=>analyze(target,scopeLabel,"evolution",wholeTarget)}>{targetInResearch?"看年度分布":"临时年度分布"}</button>
+          {evidenceButtons(target,scopeLabel,wholeTarget,explicitTarget,targetInResearch)}</div>}</div>
+        {!!resultCount&&<div className="pc-between pc-result-actions">
+          <div className="pc-actions">
+            <button className="pc-link" disabled={allChecked||!visibleRows.length} onClick={()=>setChecked([...checked,...visibleRows.filter(row=>!checked.some(d=>d.id===row.id))])}>选择本页</button>
+            <button className="pc-link" disabled={allChecked} onClick={()=>{setChecked([]);setAllChecked(true)}}>全选 {format(resultCount)} 件</button>
+            {(allChecked||marked.length>0)&&<button className="pc-link" onClick={()=>{setChecked([]);setAllChecked(false)}}>取消勾选</button>}
+          </div>
+          {scopeButtons(target,scopeLabel,wholeTarget,explicitTarget,targetInResearch)}
+        </div>}
+        {explicitTarget&&!targetInResearch&&!data.historical&&<p className="pc-note">所选专利含研究范围外的申请，可进行临时统计与对话核查。纳入研究并确认后可进行语义分类或加入报告。</p>}
+        {!explicitTarget&&!!resultCount&&<p className="pc-note">勾选申请或完成一次检索后，可使用结果进行研究操作。</p>}
+        {!!resultCount&&<><div className="pc-table"><div className="pc-row pc-thead"><span/><span>申请标题 / 申请号</span><span>申请人</span><span>来源主题</span><span>申请日</span></div>
+          {visibleRows.map(row=><div className="pc-row" key={row.id}>
+            <input type="checkbox" checked={allChecked||checked.some(d=>d.id===row.id)} disabled={allChecked} aria-label={"选择 "+row.number} onChange={e=>setChecked(e.target.checked?[...checked,row]:checked.filter(v=>v.id!==row.id))}/>
             <button className="pc-row-title" onClick={()=>showPatent(row)}><b>{row.title}</b><small>申请号 {row.number}　{row.ipc[0]} {row.ipc.length>1?" +"+(row.ipc.length-1):""}</small>
-              {row.publication_number&&<small>公开（公告）号 {row.publication_number}　{row.publication_date}</small>}</button>
+              {row.publication_number&&<small>公开（公告）号 {row.publication_number}　{row.publication_date}</small>}
+              <small className={row.in_research===false?"pc-outside-scope":"pc-in-scope"}>{row.in_research===false?"研究范围外":"已在研究范围"}</small></button>
             <span>{row.applicants.join("、")||"未提供"}</span><span>{row.topic||"未提供"}</span><time>{row.date}</time>
           </div>)}</div>
-          <div className="pc-between pc-pager"><span>第 {(page-1)*pageSize+1}–{Math.min(page*pageSize,rows.length)} 件，共 {format(rows.length)} 件</span>
-          <div className="pc-actions">{!!marked.length&&<button className="pc-link" onClick={()=>setChecked([])}>取消勾选</button>}
+          <div className="pc-between pc-pager"><span>第 {(page-1)*pageSize+1}–{Math.min(page*pageSize,resultCount)} 件，共 {format(resultCount)} 件</span>
+          <div className="pc-actions">
             <button className="btn secondary" disabled={page===1} onClick={()=>{update({pg:String(page-1)});window.scrollTo(0,0)}}>上一页</button>
-            <button className="btn secondary" disabled={page*pageSize>=rows.length} onClick={()=>{update({pg:String(page+1)});window.scrollTo(0,0)}}>下一页</button></div></div></>}
+            <button className="btn secondary" disabled={page*pageSize>=resultCount} onClick={()=>{update({pg:String(page+1)});window.scrollTo(0,0)}}>下一页</button></div></div></>}
       </div>
     </>}
     {data?.version&&tab!=="search"&&<>
@@ -410,6 +497,7 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
           {segment.slice(0,3).map(preview)}
           <button className="pc-link pc-all" disabled={!segment.length} onClick={()=>drill()}>查看全部 {format(segment.length)} 件 →</button>
           {evidenceButtons(segment,label)}
+          {overlapCount<collectionCount&&scopeButtons(segment,label)}
           {semantic&&<button className="pc-link pc-all" onClick={()=>go({tab:"search",dim,within:"1",group:selected?.key||"*",year:year||null,sourceTab:tab})}>逐件核验标签</button>}
         </aside>
       </div>}
@@ -419,19 +507,33 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
       <p>将更新当前研究的数据范围，需要重新选择分析结果。历史对话、报告及原始证据保持原版本。</p>
       <ErrorNotice error={problem}/><button className="btn primary" disabled={busy} onClick={()=>switchVersion(library)}>确认采用</button>
     </Modal>}
-    {patent&&!action&&<Single key={patent.id} row={patent} detail={detail} error={detailError||problem} data={data!}
+    {scopeAction&&<Modal title={scopeAction.operation==="new"?"创建新研究":scopeAction.operation==="add"?"加入研究范围":"设为研究范围"} close={()=>setScopeAction(undefined)}>
+      <div className="pc-confirm">
+        <p>本次选定 {format(scopeAction.preview.count)} 件申请。</p>
+        <div className="pc-scope-change"><div><small>当前研究范围</small><strong>{format(scopeAction.preview.previous_count)} 件</strong></div>
+          <span>→</span><div><small>{scopeAction.operation==="new"?"新研究范围":"更新后的研究范围"}</small><strong>{format(scopeAction.preview.new_count)} 件</strong></div></div>
+        <p>{scopeAction.operation==="new"?"将按所选专利创建独立研究，可进一步完善研究目标与范围。":"确认后将生成研究范围的新版本，已有分析与报告可按原口径回查。"}</p>
+        <ErrorNotice error={problem}/>
+        <div className="pc-actions"><button className="btn secondary" disabled={busy} onClick={()=>setScopeAction(undefined)}>取消</button>
+          <button className="btn primary" disabled={busy} onClick={()=>confirmScope(scopeAction)}>{busy?"正在提交…":"确认"+(scopeAction.operation==="new"?"创建":"更新")}</button></div>
+      </div>
+    </Modal>}
+    {patent&&!action&&!scopeAction&&<Single key={patent.id} row={patent} detail={detail} error={detailError||problem} data={data!}
       close={closePatent}
-      expand={selection&&!data?.historical?()=>go({...reset,tab:"search",focusId:patent.id,classId:data?.analysis_id||null}):undefined}
+      expand={selection&&!data?.historical?()=>go({...reset,tab:"search",focusId:patent.id,
+        searchScope:patent.in_research===false?"dataset":"research",classId:patent.in_research===false?null:data?.analysis_id||null}):undefined}
       previous={drawer.length>1?()=>setDrawer(drawer.slice(0,-1)):undefined}
       open={id=>setDrawer([...drawer,id])}
-      group={(kind,key,evolution)=>go({tab:evolution?"evolution":"topic",dim:kind,group:key,year:evolution?patent.date.slice(0,4):null})}
+      group={selection||overlapCount===collectionCount?(kind,key,evolution)=>go({tab:evolution?"evolution":"topic",dim:kind,group:key,
+        year:evolution?patent.date.slice(0,4):null,exploratory:overlapCount===collectionCount?null:"1"}):undefined}
+      allowFormal={patent.in_research!==false&&(tab==="search"||overlapCount===collectionCount)}
       revise={(dimension,theme_ids)=>setAction({kind:"correct",rows:[patent],label:patent.number,corrections:[{application_id:patent.id,dimension,theme_ids}]})}
-      actions={evidenceButtons([patent],patent.number)}/>}
+      actions={<>{evidenceButtons([patent],patent.number)}{scopeButtons([patent],patent.number)}</>}/>}
     {action&&<Modal title={action.kind==="report"?"加入导航报告":action.kind==="correct"?"保存分类修订":"运行语义分类"} wide={action.kind==="correct"&&action.rows.length>1} close={()=>setAction(undefined)}>
-      <div className="pc-confirm"><h3>{action.label} · {format(action.rows.length)} 件申请</h3>
-        <p>数据 {data?.version.slice(0,8)}　{action.rows.slice(0,3).map(d=>d.number).join("、")}{action.rows.length>3?" 等":""}</p>
+      <div className="pc-confirm"><h3>{action.label} · {format(action.whole?resultCount:action.rows.length)} 件申请</h3>
+        <p>数据 {data?.version.slice(0,8)}　{action.rows.slice(0,3).map(d=>d.number).join("、")}{(action.whole?resultCount:action.rows.length)>3?" 等":""}</p>
         {action.kind==="report"?<><label>证据段落标题<input value={section} maxLength={160} onChange={e=>setSection(e.target.value)}/></label>
-          <details><summary>核对全部 {action.rows.length} 件引用</summary><div className="pc-editbox">{action.rows.map((d,i)=><p key={d.id}>{patentCitation(d,i+1)}</p>)}</div></details>
+          <details><summary>{action.whole&&action.rows.length<resultCount?"查看本页 "+action.rows.length+" 件引用":"核对全部 "+action.rows.length+" 件引用"}</summary><div className="pc-editbox">{action.rows.map((d,i)=><p key={d.id}>{patentCitation(d,i+1)}</p>)}</div></details>
           {latest&&<label>插入位置<select value={after} onChange={e=>setAfter(e.target.value)}><option value="">报告末尾</option>
             {(report?.content?.blocks||[]).filter((b:Json)=>b.type==="heading").map((b:Json)=><option key={b.id} value={b.id}>{b.text} · 标题下方</option>)}</select></label>}
           <p>{latest?"将专题证据附加至所选位置，生成新修订，旧版可回查。":"将按所选集合生成首份统计报告，保留全部申请作为该版依据。"}</p>
@@ -475,13 +577,14 @@ function BatchReview({rows, changes, onChange, data, url}: {
   </div>;
 }
 
-type SingleProps = {row: Applicant; detail?: Json; data: Json; error: unknown; close: ()=>void; expand?:()=>void; previous?:()=>void;
-  open:(id:string)=>void; group:(kind:Dimension,key:string,evolution?:boolean)=>void;
+type SingleProps = {row: Applicant; detail?: Json; data: Json; error: unknown; close: ()=>void; expand?:()=>void; previous?:()=>void;allowFormal:boolean;
+  open:(id:string)=>void; group?:(kind:Dimension,key:string,evolution?:boolean)=>void;
   revise:(dimension:Dimension,keys:string[])=>void;actions:React.ReactNode};
-function Single({row,detail,data,error,close,expand,previous,open,group,revise,actions}:SingleProps) {
+function Single({row,detail,data,error,close,expand,previous,open,group,revise,actions,allowFormal}:SingleProps) {
   const dialog=useRef<HTMLDialogElement>(null);
   useEffect(()=>{const element=dialog.current!;element.showModal();return ()=>element.close();},[]);
   const items:Applicant[]=data.items;
+  const collectionCount=data.total_count??items.length;
   const [editing, setEditing]=useState<Dimension>();
   const [tags, setTags]=useState<string[]>([]);
   const quotes:Json[]=detail?.assignment?.evidence||[];
@@ -500,6 +603,7 @@ function Single({row,detail,data,error,close,expand,previous,open,group,revise,a
     <div><header className="pc-between">{previous?<button className="pc-link" onClick={previous}>← 上一件</button>:<b>单件探索</b>}<button className="pc-link" aria-label="关闭单件" onClick={close}>关闭 ×</button></header>
     <div className="pc-body">
       <small>申请号 {row.number} · 申请日 {row.date}</small><h2>{row.title}</h2>
+      <span className="pc-chip">{row.in_research===false?"研究范围外":"已在研究范围"}</span>
       <section><h3>引用此专利</h3><p className="patent-citation">{patentCitation(row,1)}</p>
         {detail&&detail.publications.length>1&&<small>全部公开记录　{detail.publications.join("、")}</small>}</section>
       {geo&&<section>
@@ -524,18 +628,18 @@ function Single({row,detail,data,error,close,expand,previous,open,group,revise,a
         {geo.lapse_date&&<p>维持费失效事件　{geo.lapse_date}</p>}
         <small>同族与历史事件仅部分收录，当前法律状态需另行核验。</small>
       </section>}
-      <div className="pc-line">{row.ipc.map(code=><button key={code} className="pc-chip" onClick={()=>group("ipc",code)}>{code} ↗</button>)}</div>
-      <div className="pc-line">{row.topic&&<button className="pc-link" onClick={()=>group("topic",row.topic!)}>同主题 · {row.topic} {items.filter(r=>r.topic===row.topic).length} 件 →</button>}
-      {(row.topic||row.ipc[0])&&<button className="btn secondary" onClick={()=>group(row.topic?"topic":"ipc",row.topic||row.ipc[0],true)}>看本年演化</button>}</div>
-      <div className="pc-line"><small>在当前 {items.length} 件内探索</small>{expand&&<button className="pc-link" onClick={expand}>扩大至研究范围 ↗</button>}</div>
+      <div className="pc-line">{row.ipc.map(code=>group?<button key={code} className="pc-chip" onClick={()=>group("ipc",code)}>{code} ↗</button>:<span key={code} className="pc-chip">{code}</span>)}</div>
+      {group&&<div className="pc-line">{row.topic&&<button className="pc-link" onClick={()=>group("topic",row.topic!)}>同主题 · {row.topic}{items.length===collectionCount?" "+items.filter(r=>r.topic===row.topic).length+" 件":""} →</button>}
+      {(row.topic||row.ipc[0])&&<button className="btn secondary" onClick={()=>group(row.topic?"topic":"ipc",row.topic||row.ipc[0],true)}>看本年演化</button>}</div>}
+      <div className="pc-line"><small>在当前 {format(collectionCount)} 件内探索</small>{expand&&<button className="pc-link" onClick={expand}>扩大至{row.in_research===false?"全部专利":"研究范围"} ↗</button>}</div>
       <ErrorNotice error={error}/>
       <section><div className="pc-between"><h3>语义分类依据</h3><span className="pc-chip">{row.status==="classified"?"完整归类":row.status==="review"?"待复核":"待分类"}</span></div>
         {semantics.map(key=>{
           const themes:Theme[]=data.taxonomy[key]||[], labels=labelsFor(row,key);
           return <div className="pc-line" key={key}><strong>{dimensions[key]}</strong>
-            {labels.map(v=><button className="pc-link" key={v} onClick={()=>group(key,v)}>{themes.find(t=>t.id===v)?.label||v} ↗</button>)}
+            {labels.map(v=>group?<button className="pc-link" key={v} onClick={()=>group(key,v)}>{themes.find(t=>t.id===v)?.label||v} ↗</button>:<span key={v}>{themes.find(t=>t.id===v)?.label||v}</span>)}
             {!labels.length&&<span>{row.status?"未归类":"尚无结果"}</span>}
-            {row.status&&!data.historical&&<button className="pc-edit" onClick={()=>{setEditing(key);setTags(labels)}}>校正</button>}
+            {row.status&&!data.historical&&allowFormal&&<button className="pc-edit" onClick={()=>{setEditing(key);setTags(labels)}}>校正</button>}
           </div>;
         })}
         {editing&&<div className="pc-editbox"><b>校正{dimensions[editing]}</b>
@@ -567,7 +671,7 @@ function Single({row,detail,data,error,close,expand,previous,open,group,revise,a
         {detail?.indexed===false&&<p>当前申请的向量暂不可用。</p>}
         {detail?.indexed&&!detail.similar.length&&<p>当前集合没有其他可比申请。</p>}
         {detail?.similar.map((neighbor:Json)=>{
-          const other=items.find(d=>d.id===neighbor.id);
+          const other=items.find(d=>d.id===neighbor.id)||neighbor;
           return other&&<button className="pc-patent" key={other.id} onClick={()=>open(other.id)}><small>{other.number}　相似度 {neighbor.score.toFixed(3)}{peers.includes(other.id)?" · IPC 匹配":""}</small><b>{other.title}</b></button>;
         })}
       </section>

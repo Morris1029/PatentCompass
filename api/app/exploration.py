@@ -30,6 +30,7 @@ class Selection(BaseModel):
     research_id: UUID | None = None
     version: UUID
     scope: UUID
+    search_scope: Literal["dataset", "research", "selection"] | None = None
     parent: UUID | None = None
     analysis_id: UUID | None = None
     chart: ChartSource | None = None
@@ -74,6 +75,28 @@ def require_current(selection, version, scope):
         raise AppError(409, "SELECTION_CHANGED", "数据或研究范围已切换。仍可回看原集合，请在当前范围重新检索后执行。")
 
 
+def research_scope_statement(session, project_id, version, scope):
+    row = session.get(ScopeVersion, scope)
+    if not row or row.project_id != project_id:
+        raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
+    return _filtered_statement([version], row.content)
+
+
+def research_member_ids(session, project_id, version, scope):
+    statement = research_scope_statement(session, project_id, version, scope)
+    return set(session.scalars(statement.with_only_columns(Patent.id)))
+
+
+def require_research_members(session, project_id, selection):
+    allowed = research_member_ids(session, project_id, selection["version"], selection["scope"])
+    if not set(selection["ids"]).issubset(allowed):
+        raise AppError(409, "OUTSIDE_RESEARCH_SCOPE", "所选集合含研究范围外的申请，请先更新研究范围")
+
+
+def selection_search_scope(selection):
+    return selection.get("search_scope") or ("selection" if selection.get("parent") else "research")
+
+
 def analysis_for(session, project_id, identifier, version, scope):
     row = session.get(AnalysisResult, str(identifier))
     if not row or row.project_id != project_id or row.dataset_version_ids != [version] or row.scope_version_id != scope:
@@ -91,9 +114,21 @@ def create_selection(session, project, research, body):
                                     "start", "end", "ipc", "ipc_exact") if args[k] is not None}
     validate_scope({"start": body.start, "end": body.end})
     parent = frozen(session, project.id, body.parent) if body.parent else None
+    search_scope = body.search_scope or ("selection" if parent else "research")
+    if (search_scope == "selection") != bool(parent):
+        raise AppError(422, "INVALID_SEARCH_SCOPE", "在当前结果内检索需要指定原集合，其他检索范围不能指定原集合")
+    research_statement = research_scope_statement(session, project.id, version, scope)
+    research_count = session.scalar(select(func.count()).select_from(research_statement.subquery()))
     if parent:
         require_current(parent, version, scope)
         filters["application_ids"] = parent["ids"]
+        base = _filtered_statement([version], {"application_ids": parent["ids"]})
+        base_count = len(parent["ids"])
+    elif search_scope == "dataset":
+        base = _filtered_statement([version], {})
+        base_count = session.scalar(select(func.count()).select_from(base.subquery()))
+    else:
+        base, base_count = research_statement, research_count
     if body.ids:
         filters["application_ids"] = list(dict.fromkeys(args["ids"]))
         if parent and not set(filters["application_ids"]).issubset(parent["ids"]):
@@ -109,28 +144,25 @@ def create_selection(session, project, research, body):
     if body.ids and body.mode in ("auto", "field") and not any((
         body.q, body.applicant, body.application_number, body.publication_number, body.ipc, body.start, body.end
     )):
-        # A chart selection needs scope membership and ordering, not thousands of full patent documents.
-        scope_row = session.get(ScopeVersion, scope)
-        if not scope_row or scope_row.project_id != project.id:
-            raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
-        statement = _filtered_statement([version], scope_row.content).with_only_columns(Patent.id)
-        available = session.scalars(statement.order_by(Patent.application_date.desc(), Patent.id)).all()
-        requested = set(filters["application_ids"])
-        ids = [identifier for identifier in available if identifier in requested]
-        result = {"mode": "field", "requested_mode": body.mode, "scope_application_count": len(available)}
+        # Explicit selections need membership and ordering, not full patent documents.
+        statement = base.with_only_columns(Patent.id).where(Patent.id.in_(filters["application_ids"]))
+        ids = list(session.scalars(statement.order_by(Patent.application_date.desc(), Patent.id)))
+        result = {"mode": "field", "requested_mode": body.mode}
     else:
-        result = search_patents(session, project, {**search, "scope_version_id": scope, "dataset_version_ids": [version]})
+        result = search_patents(session, project, {**search, "scope_version_id": scope if search_scope == "research" else None,
+                                                   "dataset_version_ids": [version]})
         ids = [r.id for r in result["items"]]
     if body.ids:
         chosen = set(ids)
         if chosen != set(filters["application_ids"]):
-            raise AppError(409, "OUTSIDE_SELECTION", "所选记录不在当前研究范围内")
+            raise AppError(409, "OUTSIDE_SELECTION", "所选记录不在当前检索范围内")
         if parent:
             ids = [v for v in parent["ids"] if v in chosen]
-    meta = {k: result.get(k) for k in ("mode", "requested_mode", "fallback_reason", "scope_application_count")}
+    meta = {k: result.get(k) for k in ("mode", "requested_mode", "fallback_reason")}
     if body.ids and parent:
         meta.update({k: parent[k] for k in ("mode", "requested_mode", "fallback_reason")})
     content = {**meta, "version": version, "scope": scope, "ids": ids, "parent": args["parent"],
+               "scope_application_count": research_count, "search_scope": search_scope, "base_count": base_count,
                "analysis_id": args["analysis_id"], "filters": {k: v for k, v in filters.items() if k != "application_ids"},
                "label": body.label or body.q[:200] or body.ipc or "筛选结果"}
     if research:
@@ -201,36 +233,69 @@ def analysis_choices(session, project, research):
     return {"choices": choices, "scope_application_count": total}
 
 
-def explore(session, project, research, identifier=None, analysis_id=None):
-    current, current_scope = context(project, research)
-    saved = frozen(session, project.id, identifier) if identifier else {}
-    version, scope = saved.get("version", current), saved.get("scope", current_scope)
-    if not version:
-        return {"items": [], "version": None}
-    ready = owned(session, DatasetVersion, version)
-    if ready.status != "ready":
-        raise AppError(409, "DATASET_NOT_READY", "此数据版本不可用")
-    scope_row = session.get(ScopeVersion, scope)
-    if not scope_row or scope_row.project_id != project.id:
-        raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
-    # Fetch list metadata only. Narrative text is loaded on opening a record.
-    statement = _filtered_statement([version], {"application_ids": saved["ids"]} if saved else scope_row.content)
-    statement = statement.with_only_columns(
+def list_metadata(source):
+    return source.with_only_columns(
         Patent.id, Patent.application_number.label("number"), Patent.title, Patent.application_date.label("date"),
         Patent.applicants, Patent.ipc_codes.label("ipc"), Patent.countries,
         Patent.raw_record["_geo"]["provinces"].label("provinces"),
         Patent.raw_record["_geo"]["cities"].label("cities"),
         Patent.raw_record["_geo"]["offices"].label("offices"),
         Patent.raw_record["演示主题"].astext.label("topic"))
-    items = [dict(r) for r in session.execute(statement.order_by(Patent.application_date.desc(), Patent.id)).mappings()]
+
+
+def explore(session, project, research, identifier=None, analysis_id=None, search_scope="research", offset=0, limit=None):
+    current, current_scope = context(project, research)
+    saved = frozen(session, project.id, identifier) if identifier else {}
+    version, scope = saved.get("version", current), saved.get("scope", current_scope)
+    if not version:
+        return {"items": [], "version": None, "search_scope": search_scope, "total_count": 0,
+                "base_count": 0, "dataset_count": 0, "research_count": 0, "research_overlap_count": 0,
+                "scope_application_count": 0}
+    ready = owned(session, DatasetVersion, version)
+    if ready.status != "ready":
+        raise AppError(409, "DATASET_NOT_READY", "此数据版本不可用")
+    scope_row = session.get(ScopeVersion, scope)
+    if not scope_row or scope_row.project_id != project.id:
+        raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
+    dataset = _filtered_statement([version], {})
+    dataset_count = session.scalar(select(func.count()).select_from(dataset.subquery()))
+    research_ids = research_member_ids(session, project.id, version, scope)
+    research_count = len(research_ids)
     if saved:
-        rank = {v: i for i, v in enumerate(saved["ids"])}
-        if len(rank) != len(items):
+        search_scope = selection_search_scope(saved)
+        ids = set(saved["ids"])
+        total_count = session.scalar(select(func.count()).select_from(
+            _filtered_statement([version], {"application_ids": saved["ids"]}).subquery()))
+        if total_count != len(saved["ids"]):
             raise AppError(409, "INCOMPLETE_SELECTION", "原集合存在不可访问记录，不能使用其他版本代替")
+        base_count = saved.get("base_count")
+        if base_count is None:
+            base_count = (len(frozen(session, project.id, saved["parent"])["ids"])
+                          if saved.get("parent") else research_count)
+        page_ids = saved["ids"][offset:offset + limit if limit is not None else None]
+        source = _filtered_statement([version], {"application_ids": page_ids})
+    elif search_scope == "dataset":
+        ids = None
+        source = dataset
+        total_count = base_count = dataset_count
+    else:
+        ids = research_ids
+        source = _filtered_statement([version], scope_row.content)
+        total_count = base_count = research_count
+    research_overlap_count = research_count if ids is None else len(ids.intersection(research_ids))
+    # Fetch list metadata only. Narrative text is loaded on opening a record.
+    statement = list_metadata(source)
+    if saved:
+        rank = {v: i for i, v in enumerate(page_ids)}
+        items = [dict(r) for r in session.execute(statement).mappings()]
         items.sort(key=lambda x: rank[x["id"]])
+    else:
+        statement = statement.order_by(Patent.application_date.desc(), Patent.id).offset(offset).limit(limit)
+        items = [dict(r) for r in session.execute(statement).mappings()]
+    for item in items:
+        item["in_research"] = item["id"] in research_ids
     from app.patent_bibliography import add_publications
     add_publications(session, items)
-    ids = {r["id"] for r in items}
     histories = session.execute(select(AnalysisResult.id, AnalysisResult.created_at, AnalysisResult.patent_ids,
         AnalysisResult.summary["semantic"]["review_count"])
         .where(AnalysisResult.project_id == project.id, AnalysisResult.scope_version_id == scope,
@@ -238,9 +303,9 @@ def explore(session, project, research, identifier=None, analysis_id=None):
         .order_by(AnalysisResult.created_at.desc()))
     choices = []
     for key, dt, members, review_count in histories:
-        count = len(ids.intersection(members))
+        count = len(set(members)) if ids is None else len(ids.intersection(members))
         if count:
-            exact = count == len(ids) == len(members)
+            exact = count == total_count == len(members)
             choices.append({"id": key, "date": dt, "count": count, "same_set": exact,
                             "review_count": review_count if exact else None})
     active = analysis_id or saved.get("analysis_id")
@@ -249,11 +314,19 @@ def explore(session, project, research, identifier=None, analysis_id=None):
         current_id = research.analysis_id if research else project.current_analysis_id
         active = current_id if current_id in exact else next(iter(exact), None)
     taxonomy = {}
+    classification_counts = None
     if active:
         row = analysis_for(session, project.id, active, version, scope)
         taxonomy = (row.views.get("technology", {}).get("data") or {}).get("taxonomy", {})
+        coverage = select(SemanticMembership.status, func.count()).where(SemanticMembership.analysis_id == row.id)
+        if ids is not None:
+            coverage = coverage.where(SemanticMembership.application_id.in_(ids))
+        counts = dict(session.execute(coverage.group_by(SemanticMembership.status)).all())
+        classification_counts = {"classified": counts.get("classified", 0), "review": counts.get("review", 0),
+                                 "unprocessed": total_count - counts.get("classified", 0) - counts.get("review", 0)}
+        page_ids = [item["id"] for item in items]
         members = {m.application_id: m for m in session.scalars(select(SemanticMembership)
-                   .where(SemanticMembership.analysis_id == row.id))}
+                   .where(SemanticMembership.analysis_id == row.id, SemanticMembership.application_id.in_(page_ids)))}
         for item in items:
             member = members.get(item["id"])
             if member:
@@ -261,21 +334,34 @@ def explore(session, project, research, identifier=None, analysis_id=None):
     return {**{k:v for k,v in saved.items() if k != "ids"}, "items": items, "version": version, "scope": scope,
             "confirmed": scope_row.confirmed, "historical": (version, scope) != (current, current_scope),
             "analysis_id": active, "taxonomy": taxonomy, "choices": choices, "batch_size": BATCH_SIZE,
+            "classification_counts": classification_counts,
             "matched_panel": ready.source_metadata.get("matched_panel"),
             "geography_note": ready.source_metadata.get("geography_note"),
-            "scope_application_count": saved.get("scope_application_count", len(items))}
+            "search_scope": search_scope, "total_count": total_count, "base_count": base_count,
+            "dataset_count": dataset_count, "research_count": research_count, "research_overlap_count": research_overlap_count,
+            "scope_application_count": research_count}
 
 
-def detail(session, project, research, patent_id, identifier, analysis_id):
+def detail(session, project, research, patent_id, identifier, analysis_id, search_scope="research"):
     saved = frozen(session, project.id, identifier) if identifier else None
     version, scope = (saved["version"], saved["scope"]) if saved else context(project, research)
     if not version or owned(session, DatasetVersion, version).status != "ready":
         raise AppError(404, "DATASET_UNAVAILABLE", "此数据版本不可用")
-    criteria = {"application_ids": saved["ids"]} if saved else session.get(ScopeVersion, scope).content
-    source = _filtered_statement([version], criteria)
+    research_statement = research_scope_statement(session, project.id, version, scope)
+    if saved:
+        source = _filtered_statement([version], {"application_ids": saved["ids"]})
+    elif search_scope == "dataset":
+        source = _filtered_statement([version], {})
+    else:
+        source = research_statement
     row = session.scalar(source.where(Patent.id == str(patent_id)))
     if not row:
         raise AppError(404, "PATENT_NOT_FOUND", "申请不属于该集合")
+    in_research = session.scalar(research_statement.with_only_columns(Patent.id).where(Patent.id == row.id)) is not None
+    item = dict(session.execute(list_metadata(select(Patent).where(Patent.id == row.id))).mappings().one())
+    item["in_research"] = in_research
+    from app.patent_bibliography import add_publications
+    add_publications(session, [item])
     assignment = {}
     active = analysis_id or (saved and saved.get("analysis_id"))
     if active:
@@ -284,6 +370,8 @@ def detail(session, project, research, patent_id, identifier, analysis_id):
             SemanticMembership.analysis_id == analysis.id, SemanticMembership.application_id == row.id))
         if member:
             assignment = member.assignment
+            taxonomy = (analysis.views.get("technology", {}).get("data") or {}).get("taxonomy", {})
+            item.update(status=member.status, labels={k: assignment.get(k, []) for k in taxonomy})
     valid = select(Vector).join(Patent, Vector.application_id == Patent.id).where(index_condition())
     seed = session.scalar(valid.where(Patent.id == row.id))
     neighbors = []
@@ -291,10 +379,11 @@ def detail(session, project, research, patent_id, identifier, analysis_id):
         distance = Vector.embedding.cosine_distance(seed.embedding)
         # Evaluate the scoped ID list once instead of probing it for every vector in the index.
         members = source.with_only_columns(Patent.id).cte().prefix_with("MATERIALIZED")
-        results = session.execute(valid.with_only_columns(Patent.id, distance.label("distance"))
+        results = session.execute(valid.with_only_columns(Patent.id, Patent.application_number, Patent.title, distance.label("distance"))
             .where(Patent.id.in_(select(members.c.id)), Patent.id != row.id,
                    Vector.dimension == seed.dimension).order_by(distance, Patent.application_number).limit(5))
-        neighbors = [{"id": key, "score": 1 - value} for key,value in results]
+        neighbors = [{"id": key, "number": number, "title": title, "score": 1 - value}
+                     for key, number, title, value in results]
     publications = session.scalars(select(PatentPublication.publication_number).where(
         PatentPublication.application_id == row.id).order_by(PatentPublication.publication_date))
     reasons = []
@@ -303,7 +392,7 @@ def detail(session, project, research, patent_id, identifier, analysis_id):
         reasons.append(" · ".join(filter(None, (DIMENSION_LABELS.get(parts[0]), REVIEW_LABELS.get(parts[-1], "需要复核")))))
     return {"abstract": row.abstract, "sheet": row.source_sheet, "row": row.source_row, "reasons": reasons,
             "publications": list(publications), "assignment": assignment, "indexed": seed is not None,
-            "similar": neighbors, "geography": row.raw_record.get("_geo")}
+            "similar": neighbors, "geography": row.raw_record.get("_geo"), "in_research": in_research, "item": item}
 
 
 def execute(session, project, research, body):
@@ -316,6 +405,7 @@ def execute(session, project, research, body):
         raise AppError(422, "EMPTY_SELECTION", "所选集合没有申请")
     if not session.get(ScopeVersion, selected["scope"]).confirmed:
         raise AppError(409, "SCOPE_REQUIRED", "请先确认研究范围并重新检索")
+    require_research_members(session, project.id, selected)
     payload = {"explore_set_id": str(body.selection_id)}
     if research:
         payload["research_id"] = research.id
@@ -371,6 +461,7 @@ def task_filters(session, ctx):
     if identifier := ctx.payload.get("explore_set_id"):
         group = frozen(session, ctx.project_id, identifier)
         require_current(group, ctx.dataset_version_ids[0], ctx.scope_version_id)
+        require_research_members(session, ctx.project_id, group)
         filters["application_ids"] = group["ids"]
     return filters
 

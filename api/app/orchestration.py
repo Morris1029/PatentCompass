@@ -171,7 +171,12 @@ def _prepare_plan(ctx, proposed_plan=None):
         with session_scope() as session:
             run = ctx.guard(session)
             answer_basis = None
-            if plan["action"] == "chat":
+            from app.study_evidence import is_exploration
+            if plan["action"] == "chat" and is_exploration(ctx):
+                answer_basis = {"scope_version_id": ctx.scope_version_id, "dataset_version_ids": list(ctx.dataset_version_ids)}
+                pin.update(reference_version_id=None, plan_report_version_id=None, plan_report_current_id=None,
+                           analysis_id=ctx.payload.get("analysis_id") if ctx.payload.get("explore_set_id") else None)
+            elif plan["action"] == "chat":
                 answer_version, answer_current = version, current
                 if plan["research_intent"] == "target" and plan.get("target_research_id") and not message.reference:
                     target = session.scalar(select(ResearchVersion).join(Report, ResearchVersion.report_id == Report.id).where(

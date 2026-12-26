@@ -111,6 +111,19 @@ test("top navigation preserves an explicitly linked historical analysis within t
   assert.equal(query.get("research"), null);
 });
 
+test("opening patent search from an analysis resets the exploratory context to all patents", () => {
+  const query = clickSection("project=project&view=workbench&tab=topic&set=previous&classId=classification&group=method&pg=3", "专利检索");
+  assert.equal(query.get("tab"), "search");
+  assert.equal(query.get("searchScope"), "dataset");
+  for (const key of ["set", "classId", "group", "pg"]) assert.equal(query.get(key), null);
+});
+
+test("ordinary analysis navigation leaves a temporary exploration collection", () => {
+  const query = clickSection("project=project&view=workbench&tab=topic&set=outside&exploratory=1&classId=classification", "技术演化");
+  assert.equal(query.get("tab"), "evolution");
+  for (const key of ["set", "classId", "exploratory", "searchScope"]) assert.equal(query.get(key), null);
+});
+
 test("entering the workbench from a report retains its research and clears report-only selections", () => {
   const query = clickSection("project=project&view=report&research=research&version=revision&diff=previous&anchor=paragraph", "研究概览");
   assert.equal(query.get("view"), "workbench");

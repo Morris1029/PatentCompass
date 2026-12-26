@@ -88,7 +88,7 @@ export default function ResearchOverview({ project, analysis, navigate, actions,
   const dim = methods.length ? "methods" : "ipc";
   const inspect = (tab: string, group?: string, year?: string) => navigate({
     tab, dim, set: choice?.selection_id || null, classId: choice?.semantic ? choice.id : null, group: group || null,
-    year: year || null, within: group ? "1" : null, sourceTab: group ? "overview" : null, focusId: null, pg: null, job: null,
+    year: year || null, within: group ? "1" : null, sourceTab: group ? "overview" : null, focusId: null, pg: null, job: null, searchScope: "research",
   });
   const scope = project.scope?.content;
   const range = [summary?.application_count != null && summary.application_count + " 件申请",

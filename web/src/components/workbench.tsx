@@ -74,7 +74,7 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
   const graphs = (graphGroups[perspective]||[]).filter(k=>wrapper?.charts_by_kind?.[k]);
   const graph = graphs.includes(chartKey)?chartKey:graphs[0];
   const inspect = (target:string) => navigate({tab:target,set:current?.selection_id||null,classId:current?.semantic?current.id:null,
-    dim:target==="subjects"?(perspective==="geography"?"countries":"applicants"):current?.semantic?"methods":null,within:null,year:null,group:null,focusId:null,pg:null,job:null,sourceTab:null});
+    dim:target==="subjects"?(perspective==="geography"?"countries":"applicants"):current?.semantic?"methods":null,within:null,year:null,group:null,focusId:null,pg:null,job:null,sourceTab:null,searchScope:"research"});
   const start = async (semantic: boolean | "strategy" = false) => {
     if (submission.current?.busy) return;
     if (!submission.current || submission.current.semantic !== semantic) submission.current = { key: crypto.randomUUID(), semantic, busy: false };
@@ -286,7 +286,7 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
   const [material, setMaterial] = useState<Json>();
   return <>
     <div className="pc-head"><div><h1>数据与范围</h1><p>核对研究所用的数据版本、字段覆盖与筛选条件。</p></div>
-      <button className="btn primary" disabled={!active} onClick={()=>navigate({tab:"search",set:null,classId:null})}>进入专利检索 →</button>
+      <button className="btn primary" disabled={!active} onClick={()=>navigate({tab:"search",set:null,classId:null,searchScope:"research"})}>检索研究范围 →</button>
     </div>
     <div className="pc-context"><strong>当前研究　{active?.dataset_name||"尚未选择数据"}</strong>
       {active&&<span>{count?.toLocaleString()??"—"} 件 · {project.scope?.confirmed?"范围已确认":"待确认范围"}</span>}

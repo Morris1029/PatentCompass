@@ -1,0 +1,118 @@
+from app.main import update_scope
+from app.models import Evidence, Project
+from test_api import api_dataset, client
+
+
+def set_narrow_scope(client, project):
+    response = client.patch(f"/api/projects/{project['id']}/scope", json={
+        "expected_scope_version_id": project["scope_version_id"], "changes": {"end": 2021}, "confirmed": True})
+    assert response.status_code == 200, response.text
+
+
+def test_dataset_exploration_does_not_change_research_scope(client, api_dataset):
+    project = api_dataset["project"]
+    set_narrow_scope(client, project)
+    path = f"/api/projects/{project['id']}/explore"
+    research = client.get(path).json()
+    assert research["search_scope"] == "research"
+    assert research["dataset_count"] == 2
+    assert research["research_count"] == research["total_count"] == research["base_count"] == 1
+    inside = research["items"][0]
+    assert inside["in_research"] is True
+
+    first = client.get(path, params={"search_scope": "dataset", "offset": 0, "limit": 1}).json()
+    second = client.get(path, params={"search_scope": "dataset", "offset": 1, "limit": 1}).json()
+    outside = first["items"][0]
+    assert outside["date"].startswith("2024") and outside["in_research"] is False
+    assert second["items"] == [inside]
+    for page in (first, second):
+        assert page["search_scope"] == "dataset"
+        assert page["total_count"] == page["base_count"] == page["dataset_count"] == 2
+        assert page["research_count"] == page["research_overlap_count"] == page["scope_application_count"] == 1
+        assert page["scope"] == research["scope"]
+    assert client.get(f"{path}/{outside['id']}").status_code == 404
+    detail = client.get(f"{path}/{outside['id']}", params={"search_scope": "dataset"})
+    assert detail.status_code == 200 and detail.json()["in_research"] is False
+    assert detail.json()["item"] == outside
+
+    args = {"version": research["version"], "scope": research["scope"]}
+    filtered = client.post(path, json={**args, "search_scope": "research", "start": 2024}).json()
+    assert filtered["count"] == 0
+    whole = client.post(path, json={**args, "search_scope": "dataset", "ipc": "B64U10/13"}).json()
+    assert whole["count"] == 2
+    for offset, expected in enumerate((outside, inside)):
+        saved_page = client.get(path, params={"selection_id": whole["id"], "offset": offset, "limit": 1}).json()
+        assert saved_page["total_count"] == 2 and saved_page["research_overlap_count"] == 1
+        assert saved_page["items"] == [expected]
+    narrowed = client.post(path, json={**args, "search_scope": "selection", "parent": whole["id"], "start": 2024}).json()
+    assert narrowed["count"] == 1
+    result = client.get(path, params={"selection_id": narrowed["id"], "search_scope": "research"}).json()
+    assert result["search_scope"] == "selection" and result["items"] == [outside]
+    assert result["base_count"] == 2 and result["total_count"] == 1
+    assert result["research_count"] == 1 and result["research_overlap_count"] == 0
+    assert client.post(path, json={**args, "search_scope": "selection"}).status_code == 422
+    assert client.post(path, json={**args, "search_scope": "dataset", "parent": narrowed["id"]}).status_code == 422
+    assert client.post(path, json={**args, "parent": narrowed["id"], "ids": [inside["id"]]}).status_code == 409
+    assert client.post(path, json={**args, "search_scope": "research", "ids": [outside["id"]]}).status_code == 409
+    for action in ("classify", "report"):
+        response = client.post(path + "/actions", json={"action": action, "selection_id": narrowed["id"]})
+        assert response.status_code == 409 and response.json()["code"] == "OUTSIDE_RESEARCH_SCOPE"
+    assert client.get(path).json() == research
+
+
+def test_dataset_exploration_respects_fixed_scope_and_legacy_sets(client, api_dataset, db_session):
+    project = api_dataset["project"]
+    path = f"/api/projects/{project['id']}/explore"
+    root = client.get(path).json()
+    args = {"version": root["version"], "scope": root["scope"]}
+    one, two = [row["id"] for row in root["items"]]
+    group = client.post(path, json={**args, "ids": [one]}).json()
+    evidence = db_session.get(Evidence, group["id"])
+    evidence.content = {k: v for k, v in evidence.content.items() if k not in {"search_scope", "base_count"}}
+    db_session.commit()
+    legacy = client.get(path, params={"selection_id": group["id"]}).json()
+    assert legacy["search_scope"] == "research" and legacy["base_count"] == 2
+    assert legacy["total_count"] == legacy["research_overlap_count"] == 1
+
+    scope = update_scope(db_session, db_session.get(Project, project["id"]), root["scope"], {}, True,
+                         selection={"id": group["id"], "version": root["version"], "count": 1})
+    db_session.commit()
+    dataset = client.get(path, params={"search_scope": "dataset"}).json()
+    assert dataset["total_count"] == 2 and dataset["research_count"] == dataset["scope_application_count"] == 1
+    assert {row["id"]: row["in_research"] for row in dataset["items"]} == {one: True, two: False}
+    assert client.get(path, params={"selection_id": group["id"]}).json()["historical"] is True
+    group = client.post(path, json={"version": root["version"], "scope": scope.id,
+                                   "search_scope": "dataset", "ids": [two]}).json()
+    assert group["count"] == 1
+    selected = client.get(path, params={"selection_id": group["id"], "limit": 1}).json()
+    assert selected["research_overlap_count"] == 0 and selected["items"][0]["id"] == two
+
+
+def test_dataset_semantic_results_keep_rank_and_neighbor_metadata(client, api_dataset, monkeypatch):
+    from app import data_service
+    from app.config import get_settings
+    from test_api import run
+
+    project = api_dataset["project"]
+    set_narrow_scope(client, project)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "embedding_base_url", "https://test.invalid/v1")
+    monkeypatch.setattr(settings, "embedding_api_key", "controlled-key")
+    monkeypatch.setattr(settings, "embedding_model", "controlled-explore-test")
+    monkeypatch.setattr(data_service, "embed", lambda texts: [[1., 0.] if "landing" in text.lower() else [0., 1.] for text in texts])
+    indexed = run(client, project["id"], "index")
+    assert indexed["status"] == "succeeded", indexed
+    path = f"/api/projects/{project['id']}/explore"
+    root = client.get(path).json()
+    group = client.post(path, json={"version": root["version"], "scope": root["scope"], "search_scope": "dataset",
+                                   "mode": "semantic", "q": "landing"}).json()
+    assert group["count"] == 2
+    first = client.get(path, params={"selection_id": group["id"], "limit": 1}).json()
+    second = client.get(path, params={"selection_id": group["id"], "offset": 1, "limit": 1}).json()
+    one, two = first["items"][0], second["items"][0]
+    assert one["number"] == "WO2020CN12345" and two["number"] == "WO2024CN12346"
+    detail = client.get(f"{path}/{one['id']}", params={"selection_id": group["id"]}).json()
+    assert detail["item"] == one
+    assert len(detail["similar"]) == 1
+    assert {key: detail["similar"][0][key] for key in ("id", "number", "title")} == {
+        key: two[key] for key in ("id", "number", "title")}

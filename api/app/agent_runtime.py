@@ -17,6 +17,7 @@ from app.errors import AppError
 from app.models import (AnalysisResult, Chart, Evidence, Message, PatentApplication,
                         Project, Report, ReportVersion, ResearchRun, ScopeVersion)
 from app.resource_service import owned, public_value
+from app.study_evidence import exploration_filters, is_exploration
 from patentcompass_agent import files, list_skills, read_system_prompt
 
 
@@ -71,7 +72,7 @@ def _context(ctx):
                          "sources": [{"material_id": item["material_id"], "name": item["name"]} for item in materials]}
         from app.agent_service import context_assets
         target_id = run.payload.get("reference_version_id") or run.payload.get("plan_report_version_id")
-        if not target_id:
+        if not target_id and not is_exploration(ctx):
             report = session.scalar(select(Report).where(Report.project_id == project.id))
             target_id = report.current_version_id if report else None
         assets = context_assets(session, project.id, {"analysis_id": run.payload.get("analysis_id")}, target_id)
@@ -96,7 +97,9 @@ def _context(ctx):
             previous = session.execute(select(ResearchRun.dataset_version_ids, ResearchRun.payload["agent_runtime"]["citations"]).where(
                 ResearchRun.id.in_([row.run_id for row in recent if row.role == "user" and row.id != message.id]),
                 ResearchRun.conversation_id == ctx.conversation_id,
-                ResearchRun.scope_version_id == run.scope_version_id).order_by(ResearchRun.created_at.desc()))
+                ResearchRun.scope_version_id == run.scope_version_id,
+                ResearchRun.payload["explore_set_id"].astext.is_(None),
+                ResearchRun.payload["agent_runtime"]["route"]["search_scope"].astext.is_(None)).order_by(ResearchRun.created_at.desc()))
             for dataset_ids, citations in previous:
                 if dataset_ids != run.dataset_version_ids:
                     continue
@@ -127,10 +130,12 @@ def _context(ctx):
             "request_action": run.kind, "semantic_mode": run.payload.get("semantic_mode"),
             "reference": message.reference, "materials": materials,
             "selected_patent_evidence": message.patent_references[:30],
-            **({"fixed_selection": {"id": run.payload["explore_set_id"], "count": len(message.patent_references),
+            **({"search_scope": "selection", "fixed_selection": {"id": run.payload["explore_set_id"], "count": len(message.patent_references),
                 "preview_count": min(len(message.patent_references), 30),
-                "note": "当前工具检索限定为此集合。预览不等于已核验全部申请，请区分实际阅读与集合总量。"}}
+                "note": "本轮工具按该集合精确检索，范围可超出原研究。预览不等于已核验全部申请。正式研究和报告口径不变。"}}
                if run.payload.get("explore_set_id") else {}),
+            **({"search_scope": "dataset", "search_note": "本轮在绑定数据版本中自由检索，正式研究和报告口径不变。"}
+                if is_exploration(ctx) and not run.payload.get("explore_set_id") else {}),
             "recent_patents": recent_patents,
             "messages": [{"role": row.role, "content": (row.content if row.id == message.id else row.content[:6000])
                           or ("请核查本条消息附带的专利证据。" if row.patent_references
@@ -155,6 +160,8 @@ def definitions():
 def _prepare(ctx, arguments):
     from app.orchestration import Plan, _require_data_scope, _require_scope_confirmation, prepare_execution, wait_for_input
     proposed = Plan.model_validate(arguments).model_dump(mode="json")
+    if is_exploration(ctx) and (proposed["action"] != "chat" or proposed["scope_changes"]):
+        raise AppError(409, "TEMPORARY_SELECTION", "本轮仅探索专利，请先明确纳入研究再保存成果")
     route = ctx.payload.get("agent_runtime", {}).get("route", {})
     if proposed["action"] == "analyze" and (proposed["analysis_mode"] == "strategy" or route.get("analysis_mode") == "strategy"):
         proposed.update(analysis_mode="strategy", semantic_mode="off", answer_context="working")
@@ -189,8 +196,11 @@ def _prepare(ctx, arguments):
     if plan["action"] == "revise_chart" and plan["chart_mode"] == "data" and not ctx.payload.get("chart_data_confirmed"):
         wait_for_input(ctx, "chart_data_confirmation", "请确认图表局部筛选后重新计算", filters=plan["chart_filters"])
     context = _context(ctx)
+    basis = {key: context[key] for key in ("scope_version_id", "dataset_version_ids", "scope", "analysis_id", "report_version_id")}
+    if context.get("search_scope"):
+        basis.update(search_scope=context["search_scope"])
     return {"plan": plan, "context": context,
-        "answer_basis": {key: context[key] for key in ("scope_version_id", "dataset_version_ids", "scope", "analysis_id", "report_version_id")}}
+        "answer_basis": basis}
 
 
 def _required_skill(name, arguments):
@@ -223,7 +233,9 @@ def _scope_tool(ctx, state, name, arguments):
     if name not in {"load_agent_skill", "read_agent_reference", "list_agent_skills", "get_agent_context", "list_datasets"} and not ctx.payload.get("plan"):
         raise AppError(422, "AGENT_PREPARATION_REQUIRED", "请先准备本轮意图和业务上下文")
     request = arguments.get("request", arguments)
-    if name in {"search_patents", "compute_statistics", "start_semantic_analysis", "start_report_draft"} or (
+    if is_exploration(ctx) and name in {"search_patents", "compute_statistics", "get_patent"}:
+        pass
+    elif name in {"search_patents", "compute_statistics", "start_semantic_analysis", "start_report_draft"} or (
             name == "start_agent_task" and request.get("action") in {"analyze", "generate_report"}):
         from app.orchestration import _require_data_scope
         _require_data_scope(ctx)
@@ -247,7 +259,7 @@ def _scope_tool(ctx, state, name, arguments):
     with session_scope() as session:
         ctx.guard(session)
         scope = session.get(ScopeVersion, ctx.scope_version_id)
-        if ctx.payload.get("explore_set_id") and name in {
+        if is_exploration(ctx) and name in {
                 "save_research_strategy", "start_semantic_analysis", "start_report_draft", "start_agent_task"}:
             raise AppError(409, "TEMPORARY_SELECTION", "本轮仅引用集合，请先将集合固定为研究范围再保存成果")
         if name in {"start_semantic_analysis", "start_report_draft", "start_agent_task"} and request.get("action", "analyze") in {"analyze", "generate_report"}:
@@ -262,24 +274,20 @@ def _scope_tool(ctx, state, name, arguments):
             fixed = scope.content if scope else {}
             if any(fixed.get(key) != value for key, value in supplied.items()):
                 raise AppError(409, "SCOPE_SNAPSHOT_FIXED", "检索不能替换固定研究范围")
-            request["scope"] = dict(fixed)
+            exploratory = exploration_filters(session, ctx)
+            request["scope"] = dict(fixed) if exploratory is None else exploratory
             if pinned := request["scope"].pop("fixed_selection", None):
                 from app.exploration import frozen
                 if ctx.dataset_version_ids != [pinned["version"]]:
                     raise AppError(409, "SELECTION_CHANGED", "数据版本与研究集合不一致")
                 request["scope"]["application_ids"] = frozen(session, ctx.project_id, pinned["id"])["ids"]
-            if ctx.payload.get("explore_set_id"):
-                from app.exploration import frozen
-                request["scope"]["application_ids"] = frozen(session, ctx.project_id, ctx.payload["explore_set_id"])["ids"]
         if name == "read_analysis" and request.get("analysis_id") != ctx.payload.get("analysis_id"):
             raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "请读取本轮固定分析")
         if name == "get_patent":
             from app.data_service import _filtered_statement
-            if ctx.payload.get("explore_set_id"):
-                from app.exploration import frozen
-                if str(request["patent_id"]) not in frozen(session, ctx.project_id, ctx.payload["explore_set_id"])["ids"]:
-                    raise AppError(404, "PATENT_NOT_FOUND", "专利不属于当前选组")
-            row = session.scalar(_filtered_statement(ctx.dataset_version_ids, scope.content if scope else {})
+            exploratory = exploration_filters(session, ctx)
+            row = session.scalar(_filtered_statement(ctx.dataset_version_ids,
+                                  (scope.content if scope else {}) if exploratory is None else exploratory)
                                  .where(PatentApplication.id == str(request["patent_id"])))
             if not row:
                 raise AppError(404, "PATENT_NOT_FOUND", "专利不属于本轮数据或研究范围")
@@ -558,6 +566,8 @@ def _answer(ctx, state, response):
             message = Message(conversation_id=ctx.conversation_id, run_id=ctx.run_id, role="assistant", content=content,
                 reference={"report_version_id": ctx.payload.get("reference_version_id"), "analysis_id": ctx.payload.get("analysis_id"),
                     "scope_version_id": ctx.scope_version_id, "dataset_version_ids": ctx.dataset_version_ids,
+                    **({"search_scope": "selection" if ctx.payload.get("explore_set_id") else "dataset",
+                        "selection_id": ctx.payload.get("explore_set_id")} if is_exploration(ctx) else {}),
                     "citations": sources},
                 cards=[{"type": "artifact", **state["artifacts"]}] if state["artifacts"] else [])
             session.add(message)

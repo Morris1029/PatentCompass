@@ -9,7 +9,7 @@ from app.db import session_scope
 from app.errors import AppError
 from app.models import AnalysisResult, ResearchRun
 from app.orchestration import confirm_study_scope, _require_data_scope
-from app.study_evidence import APPLICATION_NUMBER, StudyQuery, name_candidates, previous_query, read_study, review_window, study_preview
+from app.study_evidence import APPLICATION_NUMBER, StudyQuery, is_exploration, name_candidates, previous_query, read_study, review_window, study_preview
 
 
 def tool(ctx, state, tool_name, *, key=None, **arguments):
@@ -185,11 +185,12 @@ def run(ctx, state):
     route = state["route"]
     intent = route["intent"]
     if not ctx.payload.get("plan"):
-        confirm_study_scope(ctx, route)
-        _require_data_scope(ctx)
+        if not is_exploration(ctx):
+            confirm_study_scope(ctx, route)
+            _require_data_scope(ctx)
         load_skill(ctx, state, "patent-evidence-qa")
         tool(ctx, state, "prepare_agent_action", action=route["action"], answer_context="working",
-             reason=route.get("goal") or "核对已确认范围内的申请与证据", semantic_mode="off")
+             reason=route.get("goal") or ("核对本轮临时检索集合的申请与证据" if is_exploration(ctx) else "核对已确认范围内的申请与证据"), semantic_mode="off")
     if "findings" not in state:
         study_facts(ctx, state)
     if intent == "statistics" and not state["artifacts"].get("analysis_id"):
@@ -298,6 +299,9 @@ def count_lead(facts, intent, records=(), request=""):
     if not lines and query.get("concepts"):
         lines.append(f"本次从 {total} 件申请的标题和摘要中筛选技术线索，尚未逐件判定相关性。" if records else
                      f"在 {total} 件申请的标题和摘要中按当前检索词未找到可核对的案例，仍需换用其他表述核查。")
+    if lines and facts.get("search_scope"):
+        lines.insert(0, "本轮采用" + ("带入的专利集合" if facts["search_scope"] == "selection" else "当前数据版本的全部专利")
+                     + "进行探索，项目研究范围保持原有口径。")
     return "\n".join(lines)
 
 
@@ -420,6 +424,7 @@ def answer_messages(ctx, state, context=None):
         "题目涉及技术重叠时说清没有逐项归类就不能量化技术重叠。模糊时间先说明比较的年份假设，末年可能不完整，不能外推。"
         "不要暴露字段名、英文变量名或无关的全样本统计。若提供候选署名，提醒用户可指定原名，不推断集团归属。"
         "regions 是申请人来源字段。没有省级需求、法律状态、市场份额或权利要求数据时，说明哪些不同证据可补足。"
+        "若本轮为临时探索，说明核算基于带入的专利集合或当前数据版本全部专利，保持项目正式研究与报告范围。"
         "只宣称已在 artifacts 中实际完成的操作。不要输出内部 ID 或模拟下载链接。"},
         *(m for m in context["recent_messages"] if m["role"] == "user"),
         {"role": "user", "content": json.dumps({"question": context["request"], "verified": findings,

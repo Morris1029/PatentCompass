@@ -28,6 +28,14 @@ class ScopeUpdate(RequestModel):
     confirmed: bool = False
 
 
+class ExploreScopeUpdate(RequestModel):
+    selection_id: UUID
+    research_id: UUID | None = None
+    expected_scope_version_id: UUID
+    operation: Literal["add", "replace", "new"]
+    preview: bool = False
+
+
 class DatasetBinding(RequestModel):
     research_id: UUID | None = None
     expected_revision: int = Field(ge=0)

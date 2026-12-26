@@ -94,6 +94,7 @@ def test_business_operations_have_openapi_contracts(client):
         ("/api/projects/{id}/explore", "post"),
         ("/api/projects/{id}/explore/{patent_id}", "get"),
         ("/api/projects/{id}/explore/actions", "post"),
+        ("/api/projects/{id}/explore/scope", "post"),
     }
     assert exploration_features <= business
     assert len(business - conversation_features - exploration_features) == 45
@@ -403,6 +404,82 @@ def test_explorer_report_revisions_keep_exact_evidence_and_reject_conflicts(clie
         group = client.get(path, params={"selection_id": result["selection_id"]}).json()
         assert [item["id"] for item in group["items"]] == [record["id"]]
         assert any(record["number"] in block.get("text", "") for block in result["content"]["blocks"])
+
+
+def test_exploration_scope_adoption_keeps_original_analysis_and_report(client, api_dataset, db_session):
+    from app.models import AnalysisResult, Report, ResearchVersion, ScopeVersion
+
+    project = api_dataset["project"]
+    path = f"/api/projects/{project['id']}/explore"
+    original_scope = client.patch(f"/api/projects/{project['id']}/scope", json={
+        "expected_scope_version_id": project["scope_version_id"], "changes": {"end": 2021},
+        "confirmed": True}).json()["id"]
+    analyzed = run(client, project["id"], "analyze")
+    assert analyzed["status"] == "succeeded", analyzed
+    analysis_id = analyzed["result"]["analysis_id"]
+    generated = run(client, project["id"], "generate_report", analysis_id=analysis_id)
+    assert generated["status"] == "succeeded", generated
+    report_id, report_version_id, research_id = (generated["result"][key] for key in
+                                                ("report_id", "report_version_id", "research_id"))
+    report_path = f"/api/reports/{report_id}/versions/{report_version_id}"
+    original_report = client.get(report_path).json()
+    research_context = {"research_id": research_id}
+    all_data = client.get(path, params={**research_context, "search_scope": "dataset"}).json()
+    assert all_data["research_count"] == 1 and all_data["total_count"] == 2
+    inside = next(row["id"] for row in all_data["items"] if row["in_research"])
+    outside = next(row["id"] for row in all_data["items"] if not row["in_research"])
+    frozen = client.post(path, json={**research_context, "version": all_data["version"],
+        "scope": all_data["scope"], "search_scope": "dataset", "ids": [outside]}).json()
+    body = {**research_context, "selection_id": frozen["id"], "expected_scope_version_id": original_scope}
+    preview = client.post(path + "/scope", json={**body, "operation": "add", "preview": True}).json()
+    assert (preview["previous_count"], preview["count"], preview["new_count"]) == (1, 1, 2)
+    assert client.get(path, params=research_context).json()["scope"] == original_scope
+
+    # A new research draft adopts only the selected patents and keeps the existing research unmodified.
+    new = client.post(path + "/scope", json={**body, "operation": "new"})
+    assert new.status_code == 200, new.text
+    draft = new.json()
+    assert draft["research_id"] != research_id and draft["new_count"] == 1
+    draft_items = client.get(path, params={"research_id": draft["research_id"]}).json()["items"]
+    assert [row["id"] for row in draft_items] == [outside]
+    assert client.get(path, params=research_context).json()["scope"] == original_scope
+
+    # Explicit addition produces an exact union even though the original year filter excludes the added patent.
+    added = client.post(path + "/scope", json={**body, "operation": "add"})
+    assert added.status_code == 200, added.text
+    adopted_scope = added.json()["scope_version_id"]
+    current = client.get(path, params=research_context).json()
+    assert current["scope"] == adopted_scope != original_scope
+    assert {row["id"] for row in current["items"]} == {inside, outside}
+    assert client.post(path + "/scope", json={**body, "operation": "replace"}).status_code == 409
+    db_session.expire_all()
+    assert db_session.get(ScopeVersion, original_scope).content["end"] == 2021
+    assert "end" not in db_session.get(ScopeVersion, adopted_scope).content
+    assert db_session.get(AnalysisResult, analysis_id).patent_ids == [inside]
+    assert db_session.get(ResearchVersion, research_id).analysis_id is None
+    assert db_session.get(Report, report_id).current_version_id == report_version_id
+    saved = client.get(report_path).json()
+    for key in ("content", "scope_version_id", "dataset_version_ids", "analysis_id"):
+        assert saved[key] == original_report[key]
+
+
+def test_exploration_replace_confirms_the_selected_set_and_add_is_idempotent(client, api_dataset):
+    project = api_dataset["project"]
+    path = f"/api/projects/{project['id']}/explore"
+    all_data = client.get(path, params={"search_scope": "dataset"}).json()
+    selected_id = all_data["items"][0]["id"]
+    selection = client.post(path, json={"version": all_data["version"], "scope": all_data["scope"],
+        "search_scope": "dataset", "ids": [selected_id]}).json()["id"]
+    replaced = client.post(path + "/scope", json={"selection_id": selection,
+        "expected_scope_version_id": all_data["scope"], "operation": "replace"})
+    assert replaced.status_code == 200, replaced.text
+    current = client.get(path).json()
+    assert current["confirmed"] and [row["id"] for row in current["items"]] == [selected_id]
+    already_included = client.post(path, json={"version": current["version"], "scope": current["scope"],
+        "ids": [selected_id]}).json()["id"]
+    result = client.post(path + "/scope", json={"selection_id": already_included,
+        "expected_scope_version_id": current["scope"], "operation": "add"})
+    assert result.status_code == 200 and result.json()["scope_version_id"] == current["scope"]
 
 
 def test_cancelled_import_can_resume_same_version_without_duplicate_patents(client, db_session):

@@ -12,6 +12,7 @@ from sqlalchemy.orm import load_only
 from app.conversation_versions import history_before
 from app.data_service import _filtered_statement
 from app.db import session_scope
+from app.errors import AppError
 from app.models import Message, PatentApplication, ResearchRun, ScopeVersion
 from app.schemas import RequestModel
 
@@ -211,32 +212,55 @@ def previous_query(session, ctx):
     """Keep comparison criteria within one selected conversation branch and snapshot."""
     current = session.get(Message, ctx.payload["message_id"])
     turns = history_before(current).where(Message.role == "user").with_only_columns(Message.run_id)
-    previous = session.execute(select(ResearchRun.dataset_version_ids, ResearchRun.payload["agent_runtime"]["study_query"])
+    previous = session.execute(select(ResearchRun.dataset_version_ids, ResearchRun.payload["agent_runtime"]["study_query"],
+        ResearchRun.payload["explore_set_id"].astext, ResearchRun.payload["agent_runtime"]["route"]["search_scope"].astext)
         .where(ResearchRun.id.in_(turns), ResearchRun.conversation_id == ctx.conversation_id,
                ResearchRun.scope_version_id == ctx.scope_version_id, ResearchRun.status == "succeeded")
         .order_by(ResearchRun.created_at.desc()).limit(12))
-    for datasets, query in previous:
-        if datasets == ctx.dataset_version_ids and query is not None:
+    for datasets, query, selection, search_scope in previous:
+        if (datasets == ctx.dataset_version_ids and query is not None
+                and selection == ctx.payload.get("explore_set_id") and search_scope == ctx.payload.get("agent_runtime", {}).get("route", {}).get("search_scope")):
             return query
     return {}
+
+
+def is_exploration(ctx):
+    return bool(ctx.payload.get("explore_set_id") or ctx.payload.get("search_scope") == "dataset"
+                or ctx.payload.get("agent_runtime", {}).get("route", {}).get("search_scope") == "dataset")
+
+
+def exploration_filters(session, ctx):
+    """A temporary selection uses its immutable membership, or an explicit full-data request the bound version."""
+    if selection := ctx.payload.get("explore_set_id"):
+        from app.exploration import frozen
+        group = frozen(session, ctx.project_id, selection)
+        if group["scope"] != ctx.scope_version_id or [group["version"]] != ctx.dataset_version_ids:
+            raise AppError(409, "SELECTION_CHANGED", "本轮数据版本或集合来源已变化，请重新带入证据")
+        return {"application_ids": group["ids"]}
+    if is_exploration(ctx):
+        if not ctx.dataset_version_ids:
+            raise AppError(409, "DATASET_REQUIRED", "请先选择本轮检索的数据版本")
+        return {}
+    return None
 
 
 def read_study(ctx, query):
     with session_scope() as session:
         ctx.guard(session)
         scope = session.get(ScopeVersion, ctx.scope_version_id)
-        if not scope or scope.project_id != ctx.project_id or not scope.confirmed or not ctx.dataset_version_ids:
-            from app.errors import AppError
+        exploratory = exploration_filters(session, ctx)
+        if (not scope or scope.project_id != ctx.project_id or not ctx.dataset_version_ids
+                or (exploratory is None and not scope.confirmed)):
             raise AppError(409, "SCOPE_SNAPSHOT_FIXED", "请确认当前研究的数据版本与范围")
         p = PatentApplication
-        statement = _filtered_statement(ctx.dataset_version_ids, scope.content).options(load_only(
+        statement = _filtered_statement(ctx.dataset_version_ids, scope.content if exploratory is None else exploratory).options(load_only(
             p.id, p.application_number, p.dataset_version_id, p.application_date, p.title, p.abstract,
             p.applicants, p.countries, p.ipc_codes, p.source_sheet, p.source_row)).order_by(p.application_number)
-        if selection := ctx.payload.get("explore_set_id"):
-            from app.exploration import frozen
-            statement = statement.where(p.id.in_(frozen(session, ctx.project_id, selection)["ids"]))
         data = summarize(session.scalars(statement.execution_options(yield_per=500)), query)
         from app.patent_bibliography import add_publications
         add_publications(session, data["records"])
-        data.update(scope=scope.content, dataset_version_ids=ctx.dataset_version_ids, scope_version_id=scope.id)
+        data.update(scope=scope.content if exploratory is None else {}, dataset_version_ids=ctx.dataset_version_ids, scope_version_id=scope.id)
+        if exploratory is not None:
+            data.update(search_scope="selection" if ctx.payload.get("explore_set_id") else "dataset",
+                        selection_id=ctx.payload.get("explore_set_id"))
         return data

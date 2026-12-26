@@ -392,6 +392,12 @@ def test_chat_classification_reused_by_statistics(client, source, monkeypatch, d
     assert run["status"] == "succeeded", run.get("error")
     analysis = db_session.get(AnalysisResult, run["result"]["analysis_id"])
     assert analysis.summary["semantic"]["total_count"] == 2
+    path = f"/api/projects/{source.id}/explore"
+    collection = client.get(path, params={"analysis_id": analysis.id}).json()
+    page = client.get(path, params={"analysis_id": analysis.id, "limit": 1}).json()
+    assert len(page["items"]) == 1 and page["total_count"] == 2
+    assert page["classification_counts"] == collection["classification_counts"]
+    assert sum(page["classification_counts"].values()) == 2
     follow = client.post(f"/api/conversations/{turn['conversation_id']}/messages",
                          json={"content": "生成态势分析", "action": "auto"}).json()
     jobs.execute_run(follow["run_id"])

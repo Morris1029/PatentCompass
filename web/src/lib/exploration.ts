@@ -2,7 +2,7 @@ export type Applicant = {
   id: string; number: string; title: string; date: string; applicants: string[]; ipc: string[]; countries: string[];
   publication_number?: string; publication_date?: string;
   provinces?: string[] | null; cities?: string[] | null; offices?: string[] | null;
-  topic?: string; labels?: Record<string, string[]>; status?: string;
+  topic?: string; labels?: Record<string, string[]>; status?: string; in_research?: boolean;
 };
 export type Theme = { id: string; label: string };
 export type Group = { key: string; label: string; rows: Applicant[]; years: Map<string, number> };

@@ -404,7 +404,7 @@ def read_analysis(session, analysis_id, view):
     return {"analysis_id": analysis.id, "view": view, "result": value, "records": []}
 
 
-def conversation_tool(session, name, filters, *, project_id, scope_version_id, dataset_version_ids, analysis_id=None):
+def conversation_tool(session, name, filters, *, project_id, scope_version_id, dataset_version_ids, analysis_id=None, exploration=None):
     """Conversation tools supply frozen context to the same explicit read services."""
     if name == "read_analysis":
         if not analysis_id:
@@ -416,7 +416,9 @@ def conversation_tool(session, name, filters, *, project_id, scope_version_id, d
     project = owned(session, Project, project_id)
     query = {**{key: value for key, value in filters.items() if key != "queries"},
              "scope_version_id": scope_version_id, "dataset_version_ids": dataset_version_ids, "mode": "keywords"}
-    if analysis_id:
+    if exploration is not None:
+        query.update(exploration, scope_version_id=None)
+    elif analysis_id:
         query["application_ids"] = owned(session, AnalysisResult, analysis_id).patent_ids
     records, counts = {}, []
     for search in filters.get("queries") or [filters.get("q", "")]:
@@ -425,7 +427,7 @@ def conversation_tool(session, name, filters, *, project_id, scope_version_id, d
         records.update({item.id: item for item in found["items"]})
     return {"matched_count": len(records), "query_counts": counts,
         "query_semantics": "单式空格AND，多式并集去重；零命中仅适用于实际检索式",
-        "scope_application_count": found["scope_application_count"],
+        "scope_application_count": len(exploration["application_ids"]) if exploration is not None and "application_ids" in exploration else found["scope_application_count"],
         "records": [{"id": item.id, "application_number": item.application_number, "title": item.title,
             "abstract": item.abstract, "source_sheet": item.source_sheet, "source_row": item.source_row,
             "dataset_version_id": item.dataset_version_id} for item in list(records.values())[:10]]}

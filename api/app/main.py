@@ -112,13 +112,17 @@ def revision_metadata(session, value):
             "source_conversation_id": source.conversation_id if source else result.get("conversation_id")}
 
 
-def update_scope(session, project, expected_id, changes, confirmed, research=None, *, selection=None):
+def update_scope(session, project, expected_id, changes, confirmed, research=None, *, selection=None,
+                 exact_selection=False):
     current_id = research.scope_version_id if research else project.scope_version_id
     if current_id != str(expected_id):
         raise AppError(409, "SCOPE_VERSION_CONFLICT", "范围已被更新，请刷新后重试")
     old = session.get(ScopeVersion, current_id)
     content = validate_scope({**old.content, **changes}, inherited=old.content)
     if selection:
+        if exact_selection:
+            for key in ("q", "applicant", "ipc", "start", "end", "application_start", "application_end"):
+                content.pop(key, None)
         content["fixed_selection"] = selection
     number = session.scalar(select(func.max(ScopeVersion.number)).where(ScopeVersion.project_id == project.id)) or 0
     scope = ScopeVersion(project_id=project.id, number=number + 1, content=content, confirmed=confirmed)
@@ -133,6 +137,55 @@ def update_scope(session, project, expected_id, changes, confirmed, research=Non
             project.current_analysis_id = None
         project.revision += 1
     return scope
+
+
+def adopt_explore_scope(session, project, research, body):
+    version, scope_id = exploration.context(project, research)
+    if scope_id != str(body.expected_scope_version_id):
+        raise AppError(409, "SCOPE_VERSION_CONFLICT", "范围已被更新，请刷新后重试")
+    selected = exploration.frozen(session, project.id, body.selection_id)
+    exploration.require_current(selected, version, scope_id)
+    selected_ids = set(selected["ids"])
+    if not selected_ids:
+        raise AppError(422, "EMPTY_SELECTION", "所选集合没有申请")
+    if owned(session, DatasetVersion, version).status != "ready":
+        raise AppError(409, "DATASET_NOT_READY", "请选择就绪的数据版本")
+    available = session.scalar(select(func.count()).select_from(PatentApplication).where(
+        PatentApplication.dataset_version_id == version, PatentApplication.id.in_(selected_ids)))
+    if available != len(selected_ids):
+        raise AppError(409, "INCOMPLETE_SELECTION", "原集合存在不可访问记录")
+    previous = exploration.research_member_ids(session, project.id, version, scope_id)
+    members = previous | selected_ids if body.operation == "add" else selected_ids
+    result = {"count": len(selected_ids), "previous_count": len(previous), "new_count": len(members),
+              "scope_version_id": scope_id, "research_id": research.id if research else None}
+    if body.preview or (body.operation == "add" and previous == members and
+                        session.get(ScopeVersion, scope_id).confirmed):
+        return result
+
+    if members == selected_ids:
+        selection_id = str(body.selection_id)
+    else:
+        combined = exploration.create_selection(session, project, research, exploration.Selection(
+            research_id=research.id if research else None, version=version, scope=scope_id,
+            search_scope="dataset", ids=sorted(members), label="合并后的研究范围"))
+        selection_id = combined["id"]
+
+    if body.operation == "new":
+        from app.research_service import create_draft, set_context
+        report = session.scalar(select(Report).where(Report.project_id == project.id).with_for_update())
+        if not report:
+            report = Report(project_id=project.id)
+            session.add(report)
+            session.flush()
+        base = (research.current_revision_id or research.base_revision_id) if research else None
+        research = create_draft(session, report, base or report.current_version_id)
+        set_context(session, research, scope_id=scope_id, dataset_ids=[version], analysis_id=None)
+        result.update(research_id=research.id, conversation_id=research.main_conversation_id)
+
+    scope = update_scope(session, project, scope_id, {}, True, research,
+                         selection={"id": selection_id, "version": version, "count": len(members)},
+                         exact_selection=True)
+    return {**result, "scope_version_id": scope.id}
 
 
 def select_run_dataset(session, run, project, research, values):
@@ -236,8 +289,10 @@ def make_message(session, project, conversation, message):
         exploration.require_current(group, *exploration.context(project, research))
         if not session.get(ScopeVersion, group["scope"]).confirmed:
             raise AppError(409, "SCOPE_REQUIRED", "请先确认研究范围")
+        current_ids = exploration.research_member_ids(session, project.id, group["version"], group["scope"])
         update_scope(session, project, group["scope"], {}, True, research, selection={
-            "id": str(message.selection_id), "version": group["version"], "count": len(group["ids"])})
+            "id": str(message.selection_id), "version": group["version"], "count": len(group["ids"])},
+            exact_selection=not set(group["ids"]).issubset(current_ids))
         message = message.model_copy(update={"action": "analyze", "semantic_mode":
             "full" if "语义分类" in message.content else "off"})
     if message.action in {"analyze", "generate_report"} and not (research.dataset_version_ids if research else project.dataset_version_id):
@@ -255,7 +310,10 @@ def make_message(session, project, conversation, message):
         analysis = session.get(AnalysisResult, project.current_analysis_id)
         if analysis.scope_version_id == run.scope_version_id and analysis.dataset_version_ids == run.dataset_version_ids:
             run.payload = {**run.payload, "analysis_id": analysis.id}
-    if message.action == "chat" and not message.reference and not run.payload.get("reference_version_id"):
+    from app.conversation_routing import requests_dataset_search
+    if message.action == "chat" and not message.reference and requests_dataset_search(message.content):
+        run.payload = {**run.payload, "reference_version_id": None, "analysis_id": None}
+    elif message.action == "chat" and not message.reference and not run.payload.get("reference_version_id"):
         report = session.scalar(select(Report).where(Report.project_id == project.id))
         if report and report.current_version_id:
             run.payload = {**run.payload, "reference_version_id": report.current_version_id}
@@ -559,17 +617,22 @@ def create_app(start_dispatcher=True):
 
     @app.get("/api/projects/{id}/explore", tags=["patents"])
     def explore(id: UUID, session: DB, research_id: UUID | None = None, selection_id: UUID | None = None,
-                analysis_id: UUID | None = None, summary_only: bool = False):
+                analysis_id: UUID | None = None, summary_only: bool = False,
+                search_scope: Literal["dataset", "research"] = "research", offset: int = Query(0, ge=0),
+                limit: int | None = Query(None, ge=1, le=500)):
         project = owned(session, Project, id)
         if summary_only:
             return exploration.analysis_choices(session, project, research_for(session, project, research_id))
-        return exploration.explore(session, project, research_for(session, project, research_id), selection_id, analysis_id)
+        return exploration.explore(session, project, research_for(session, project, research_id), selection_id, analysis_id,
+                                   search_scope, offset, limit)
 
     @app.get("/api/projects/{id}/explore/{patent_id}", tags=["patents"])
     def explore_detail(id: UUID, patent_id: UUID, session: DB, research_id: UUID | None = None,
-                       selection_id: UUID | None = None, analysis_id: UUID | None = None):
+                       selection_id: UUID | None = None, analysis_id: UUID | None = None,
+                       search_scope: Literal["dataset", "research"] = "research"):
         project = owned(session, Project, id)
-        return exploration.detail(session, project, research_for(session, project, research_id), patent_id, selection_id, analysis_id)
+        return exploration.detail(session, project, research_for(session, project, research_id), patent_id, selection_id,
+                                  analysis_id, search_scope)
 
     @app.post("/api/projects/{id}/explore", tags=["patents"])
     def select_patents(id: UUID, body: exploration.Selection, request: Request, response: Response, session: DB):
@@ -584,6 +647,13 @@ def create_app(start_dispatcher=True):
             project = owned(session, Project, id, lock=True)
             return exploration.execute(session, project, research_for(session, project, body.research_id), body)
         return mutate(session, request, response, body.model_dump(mode="json"), action, 202)
+
+    @app.post("/api/projects/{id}/explore/scope", tags=["patents"])
+    def explore_scope(id: UUID, body: schemas.ExploreScopeUpdate, request: Request, response: Response, session: DB):
+        def action():
+            project = owned(session, Project, id, lock=True)
+            return adopt_explore_scope(session, project, research_for(session, project, body.research_id), body)
+        return mutate(session, request, response, body.model_dump(mode="json"), action)
 
     @app.get("/api/projects/{id}/patents", response_model=schemas.PatentPage, tags=["patents"])
     def patents(id: UUID, session: DB, q: str = "", applicant: str | None = None, ipc: str | None = None,

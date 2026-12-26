@@ -129,6 +129,11 @@ def create(session, conversation, project, body):
     session.flush()
     pins = {key: original.payload[key] for key in ("research_id", "analysis_id", "reference_version_id")
             if original.payload.get(key) is not None and (key != "reference_version_id" or body.keep_reference)}
+    if body.keep_reference and original.payload.get("explore_set_id"):
+        pins["explore_set_id"] = original.payload["explore_set_id"]
+    if body.keep_reference and (original.payload.get("search_scope") == "dataset"
+            or original.payload.get("agent_runtime", {}).get("route", {}).get("search_scope") == "dataset"):
+        pins["search_scope"] = "dataset"
     run = create_run(session, "chat", project, {"message_id": candidate.id, "answer_version": True,
                                                "attachments": attachments}, conversation.id)
     run.payload = {"operation_id": run.payload["operation_id"], "message_id": candidate.id,

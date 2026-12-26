@@ -63,7 +63,9 @@ def turn_context(ctx, *, include_patent_evidence=False):
             "request": current.content or ("请核查所引用的专利证据" if current.patent_references else ""),
             "has_attachments": bool(current.attachments),
             "has_selected_patent_evidence": bool(current.patent_references),
-            **({"selected_patent_evidence": current.patent_references} if include_patent_evidence else {}),
+            **({"selection_count": len(current.patent_references)} if ctx.payload.get("explore_set_id") else {}),
+            **({"selected_patent_evidence": current.patent_references[:30] if ctx.payload.get("explore_set_id") else current.patent_references}
+               if include_patent_evidence else {}),
             "reference": {"text": current.reference.get("text", "")[:500]} if current.reference else None,
             "project_name": project.name,
             "scope": scope.content if scope else {}, "has_research": bool(ctx.payload.get("research_id")),
@@ -229,6 +231,15 @@ def complete_request(request):
     return bool(re.search(r"全流程研究|(?:请|帮我|开展|完成|做).{0,45}专利导航研究|(?:完成|开展|做|进行).{0,18}研究.{0,80}(?:导出|交付)|(?:生成|撰写).{0,18}报告.{0,12}导出", request, re.S))
 
 
+def requests_dataset_search(request):
+    """Explicit full-data exploration is local to the current turn."""
+    boundary = r"(?:全库|整个(?:当前)?数据(?:版本|集|库)|(?:当前)?数据版本的?全部专利|全部专利|研究范围(?:之|以)?外)"
+    action = r"(?:检索|搜索|补检|补充检索|查找|查询|核查|找|查)"
+    if re.search(r"(?:不要|不用|无需|别|不在|不从).{0,8}" + boundary, request):
+        return False
+    return bool(re.search(boundary + r".{0,32}" + action + "|" + action + r".{0,32}" + boundary, request))
+
+
 def route_turn(ctx):
     if ctx.payload.get("fixed_set_id"):
         if ctx.payload.get("semantic_mode") == "full":
@@ -242,8 +253,13 @@ def route_turn(ctx):
             ("reference", "has_attachments", "has_selected_patent_evidence")) and not ctx.payload.get("explore_set_id")):
         route.update(intent="report", action="generate_report", mode="execute", complete_study=True,
                      goal=route.get("goal") or context["request"][:500])
-    if ctx.payload.get("explore_set_id") and route.get("intent") == "statistics":
-        return {"mode": "execute", "intent": "evidence", "action": "chat", "query": route.get("query", {})}
+    if ctx.payload.get("explore_set_id"):
+        # The selection is an evidence attachment. Only the explicit pin operation can save it as a study.
+        if route["mode"] != "direct" or route["action"] != "chat" or context["selection_count"] > 30:
+            return {"mode": "execute", "intent": "evidence", "action": "chat", "query": route.get("query", {})}
+    elif (not context["reference"] and route.get("action") == "chat" and route.get("intent") == "evidence"
+            and requests_dataset_search(context["request"]) and ctx.dataset_version_ids):
+        route.update(search_scope="dataset", mode="execute")
     return route
 
 
