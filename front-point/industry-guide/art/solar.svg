@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 128" preserveAspectRatio="xMidYMid slice" stroke="#a37b3f" stroke-width=".9" stroke-linejoin="round" fill="none" aria-hidden="true">
+  <g opacity=".5" stroke-width=".7">
+    <path d="M19 25h39l36 28M237 76l31-23h36M19 91h53M214 21h24m-8-4v8"/>
+    <circle cx="19" cy="25" r="2"/><circle cx="304" cy="53" r="2"/>
+    <path stroke-dasharray="5 3 1 3" d="M-10 64H330M160 8v113"/>
+
+  </g>
+  <g transform="translate(105 39)">
+    <circle r="31" stroke-dasharray="3 4" stroke-width=".65"/>
+    <circle r="19" fill="#fae8bf"/>
+    <circle r="16" stroke-width=".55"/>
+    <path d="M0 22L0 29M5.7 21.3L6.7 25.1M11 19.1L14.5 25.1M15.6 15.6L18.4 18.4M19.1 11L25.1 14.5M21.3 5.7L25.1 6.7M22 0L29 0M21.3 -5.7L25.1 -6.7M19.1 -11L25.1 -14.5M15.6 -15.6L18.4 -18.4M11 -19.1L14.5 -25.1M5.7 -21.3L6.7 -25.1M0 -22L0 -29M-5.7 -21.3L-6.7 -25.1M-11 -19.1L-14.5 -25.1M-15.6 -15.6L-18.4 -18.4M-19.1 -11L-25.1 -14.5M-21.3 -5.7L-25.1 -6.7M-22 0L-29 0M-21.3 5.7L-25.1 6.7M-19.1 11L-25.1 14.5M-15.6 15.6L-18.4 18.4M-11 19.1L-14.5 25.1M-5.7 21.3L-6.7 25.1"/>
+  </g>
+  <g stroke-width=".65">
+    <path d="M-5 81Q55 51 110 66T232 66T334 59M27 74L49 58 63 60 76 53 106 65M231 66l22-14 13 5 21-15 22 11 15-3"/>
+    <path d="M0 90q83-16 163-11T320 68M0 94q84-15 160-10t160-11M0 101q75-17 162-13T320 78M0 108q86-19 159-15T320 83M0 119q97-24 161-20t159-8" opacity=".58"/>
+    <path d="M167 17l-27 32M177 17l-27 32M187 17l-27 32" stroke-dasharray="5 3"/>
+  </g>
+  <defs>
+    <g id="module">
+      <rect width="69" height="48" fill="#fff9ec"/>
+      <rect x="2" y="2" width="65" height="44" fill="#f7e9ce"/>
+      <path d="M2 13h65M2 24h65M2 35h65M12.83 2v44M23.67 2v44M34.5 2v44M45.33 2v44M56.17 2v44" stroke-width=".9"/>
+      <path d="M5 2v44m4.8-44v44M16 2v44m4.8-44v44M26.9 2v44m4.8-44v44M37.7 2v44m4.8-44v44M48.55 2v44m4.8-44v44M59.4 2v44m4.8-44v44" stroke-width=".45" opacity=".65"/>
+      <path d="M2 7h65M2 18h65M2 29h65M2 40h65" stroke-width=".45" opacity=".5"/>
+    </g>
+    <g id="stand">
+      <path fill="#fffaf2" d="M-2-14h4V9h-4zM-8 9H8v3H-8Z"/>
+      <path d="M-17-4L-2 7M-14-4L-2 4M2 7L18-4M2 4L15-4"/>
+    </g>
+    <g id="array">
+      <use href="#stand" x="35"/><use href="#stand" x="106"/>
+      <path d="M0-4h140l24-48v4L140 0H0Z" fill="#f6e4c7"/>
+      <path d="M140-4v4M69-4v4M71-4v4"/>
+      <g transform="translate(24 -52) skewX(-26.565)">
+        <use href="#module"/><use href="#module" x="71"/>
+      </g>
+    </g>
+  </defs>
+  <g opacity=".82">
+    <use href="#array" transform="translate(17 88) scale(.34) skewY(-6)"/>
+    <use href="#array" transform="translate(241 89) scale(.38) skewY(-6)"/>
+  </g>
+  <use href="#array" transform="translate(79 101) skewY(-6)"/>
+  <path d="M55 122l177-19m-167 22l184-19m-49 9l54-6M199 12h54m-11-5v18" stroke-width=".6" opacity=".7"/>
+</svg>

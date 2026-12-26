@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>产业插画 · 专利导航</title>
+  <link rel="icon" href="art/mark.svg">
+  <link rel="stylesheet" href="common.css">
+  <link rel="stylesheet" href="covers.css">
+  <script src="icons.js" defer></script>
+  <script src="common.js" defer></script>
+  <script src="covers.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="bar">
+    <a class="brand" href="#gallery"><img src="art/mark.svg" width="34" height="34" alt="">专利导航</a>
+    <nav class="switch" aria-label="原型预览">
+      <a href="#gallery"><i data-icon="Images"></i>产业插画</a>
+      <a href="#preview"><i data-icon="PanelsTopLeft"></i>首页预览</a>
+    </nav>
+    <a class="guide-link" href="guide.html"><i data-icon="BookOpen"></i>使用指南</a>
+  </div>
+</header>
+<main>
+  <section id="gallery">
+    <div class="heading">
+      <div><h1>产业插画库</h1><p>新增 20 张，保留原有 3 张。点击插画可放大。</p></div>
+      <label class="field"><i data-icon="Search"></i><input type="search" id="filter" aria-label="搜索产业或关键词" placeholder="搜索产业或关键词"></label>
+    </div>
+    <nav id="categories" aria-label="产业分类"></nav>
+    <div id="grid"></div>
+    <div id="empty" hidden>没有找到相关插画。<button class="link" type="button">查看全部</button></div>
+  </section>
+  <section id="preview" hidden>
+    <div class="heading">
+      <div><h1>首页封面预览</h1><p>输入项目名称，预览「继续研究」中的封面。</p></div>
+      <button class="quiet" id="reset"><i data-icon="RotateCcw"></i>恢复示例</button>
+    </div>
+    <form id="try">
+      <label class="field"><i data-icon="Folder"></i><input autocomplete="off" id="project" aria-label="项目名称" placeholder="输入项目名称，例如固态电池界面材料" maxlength="300" required></label>
+      <button class="primary" type="submit"><i data-icon="Plus"></i>加入预览</button>
+    </form>
+    <div class="examples"><span>试一试</span><button>光伏电池效率提升</button><button>医疗影像识别</button><button>未命名项目</button></div>
+    <div class="recent-head"><h2>继续研究</h2><button class="quiet" id="unmatched"><i data-icon="Shuffle"></i>试用 3 个未匹配项目</button></div>
+    <div id="recent"></div>
+    <p class="status" aria-live="polite" id="result"></p>
+    <details id="all"><summary>查看分配记录</summary><div id="records"></div></details>
+    <p class="foot">仅在本浏览器中演示，不会创建真实项目或上传内容。</p>
+  </section>
+</main>
+<dialog id="detail" aria-labelledby="industry">
+  <div class="lightbox">
+    <div class="big"></div>
+    <button aria-label="关闭大图" id="close" class="square"><i data-icon="X"></i></button>
+    <div class="explain">
+      <h2 id="industry"></h2>
+      <p id="keywords"></p>
+      <div class="sample"><span id="example"></span><button class="link" id="use">试用这个名称<i data-icon="ArrowRight"></i></button></div>
+      <div class="controls"><button id="prev" class="square" aria-label="上一张"><i data-icon="ChevronLeft"></i></button><span></span><button id="next" class="square" aria-label="下一张"><i data-icon="ChevronRight"></i></button></div>
+    </div>
+  </div>
+</dialog>
+</body>
+</html>

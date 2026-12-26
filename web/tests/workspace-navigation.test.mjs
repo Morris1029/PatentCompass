@@ -52,6 +52,8 @@ const imports = {
   "@/lib/store": storeUrl,
   "@/lib/research": pathToFileURL(require.resolve("../src/lib/research.ts")).href,
   "./shared": moduleUrl("export function Empty() {} export function ErrorNotice() {} export function Modal() {}"),
+  "./project-art": moduleUrl("export function CompassMark() {} export function ProjectArt() {} export function ProjectCovers() {}"),
+  "./project-library": emptyComponent,
   "./chat": emptyComponent, "./workbench": emptyComponent, "./report": emptyComponent, "./workspace-icon": emptyComponent,
   "./conversation-notifications": emptyComponent,
   "./management": moduleUrl("export default function Management() {} export function UserMenu() {}"),
@@ -120,6 +122,44 @@ test("the promoted report entry retains the original adopted-report navigation",
   const query = clickSection("project=project&view=workbench&research=older-research&version=revision&diff=previous", "导航报告");
   assert.equal(query.get("view"), "report");
   for (const key of ["research", "version", "diff"]) assert.equal(query.get(key), null);
+});
+
+test("asking about a report keeps the reader mounted and opens the referenced research thread", () => {
+  configure("project=project&view=report&research=research&version=revision");
+  resetHooks();
+  const report = nodes(renderWorkspace()).find(node => node.props.ask && node.props.project);
+  report.props.ask("main-conversation");
+  const opened = nodes(renderWorkspace());
+  const pane = opened.find(node => node.props.target?.conversation === "main-conversation");
+  assert.deepEqual(pane.props.target, { project: "project", research: "research", conversation: "main-conversation" });
+  assert.ok(opened.some(node => node.type === report.type && node.key === report.key));
+  pane.props.close();
+  assert.ok(!nodes(renderWorkspace()).some(node => node.props.target?.conversation));
+  assert.deepEqual(destinations, []);
+});
+
+test("the guide opens independently and leaves the current workspace in place", () => {
+  for (const query of ["", "view=projects", "view=reports"]) {
+    configure(query);
+    resetHooks();
+    const guide = nodes(renderWorkspace()).find(node => text(node) === "使用指南" && node.type === "a");
+    assert.equal(guide.props.href, "/guide");
+    assert.equal(guide.props.target, "_blank");
+    assert.equal(guide.props.rel, "noopener");
+  }
+});
+
+test("the home workspace defers analysis navigation until a project is selected", () => {
+  configure("");
+  resetHooks();
+  const tree = nodes(renderWorkspace());
+  const labels = tree.filter(node => node.type === "button").map(text);
+  assert.ok(labels.includes("新建研究"));
+  assert.ok(labels.includes("我的项目"));
+  assert.ok(labels.includes("报告库"));
+  assert.ok(!labels.includes("态势分析"));
+  tree.find(node => node.type === "button" && text(node) === "报告库").props.onClick();
+  assert.equal(new URL(destinations[0], "http://localhost").searchParams.get("view"), "reports");
 });
 
 test("opening a business section exits management and preserves the historical analysis target", () => {

@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 128" preserveAspectRatio="xMidYMid slice" stroke="#358798" stroke-width=".9" stroke-linejoin="round" fill="none" aria-hidden="true">
+  <g opacity=".5" stroke-width=".7">
+    <path d="M19 25h39l36 28M237 76l31-23h36M19 91h53M214 21h24m-8-4v8"/>
+    <circle cx="19" cy="25" r="2"/><circle cx="304" cy="53" r="2"/>
+    <path stroke-dasharray="5 3 1 3" d="M-10 64H330M160 8v113"/>
+
+  </g>
+  <defs>
+    <g id="cartridge">
+      <path d="M-14 0h28l-2 54q0 7-6 7H-6q-6 0-6-7Z" fill="#f2fbfd"/>
+      <path d="M-13 8h26m-25 43h24m-24 4h24M-13 5h26M-13 2h26" stroke-width=".7"/>
+      <path d="M-14-9h28V1h-28zM-15-6h30v3h-30Z" fill="#d5eff2"/>
+      <path d="M-12-9v3m4-3v3m4-3v3m4-3v3m4-3v3m4-3v3m4-3v3M-10 57H10" stroke-width=".58"/>
+      <path d="M-11 8l1 43M10 8L9 51M8 8L7 51" stroke-width=".58"/>
+    </g>
+    <g id="membrane">
+      <rect x="-7" y="10" width="14" height="39" fill="#d5edf3"/>
+      <path d="M-5 10v39m2-39v39m2-39v39m2-39v39m2-39v39m2-39v39" stroke-width=".65"/>
+      <path d="M-7 14H7M-7 45H7" stroke-width=".6"/>
+    </g>
+  </defs>
+  <g opacity=".68" stroke-width=".7">
+    <path d="M8 86q44-13 101 2T246 90T324 88M12 91q48-11 95 0T263 92T320 95M24 97q35-7 88 0T271 98T327 102"/>
+    <ellipse cx="96" cy="100" rx="51" ry="9"/>
+    <ellipse cx="96" cy="100" rx="37" ry="6"/>
+    <ellipse cx="96" cy="100" rx="21" ry="2.8"/>
+    <path d="M45 100H22m118 0h18M96 11v101" stroke-dasharray="3 3"/>
+  </g>
+  <path d="M96 15C94 27 69 48 69 62a27 27 0 1 0 54 0C123 48 99 27 96 15Z" fill="#f1fcff" stroke-width="1.15"/>
+  <path d="M69.3 58C88 46 104 69 122.6 58A27 27 0 1 1 69.3 58Z" fill="#ccebf2"/>
+  <path d="M70 62c21-10 36 11 52 0M72 67c16-8 33 11 49 0M73 55q5-10 16-22M91 30l2-3M74 69q5 13 19 15m3 0h4" stroke-width=".76"/>
+  <circle cx="109" cy="49" r="3.4"/><circle cx="103" cy="41" r="1.5"/>
+  <circle cx="102" cy="74" r="2.6"/><circle cx="109" cy="72" r="1.4"/>
+  <g fill="#e3f5f7">
+    <path d="M127 47V28q0-6 7-6h43v4h-43q-3 0-3 3v18Z"/>
+    <path d="M155 27h79l7 5v9h-91v-9ZM150 33h91M147 37h97v5h-97Z"/>
+    <path d="M164 27V16h12v11M215 27V16h12v11M162 15h16v4h-16ZM213 15h16v4h-16Z"/>
+    <path d="M225 22h32q5 0 5 6v54h-4V28q0-2-2-2h-31ZM256 37h8v3h-8ZM256 72h8v3h-8Z"/>
+  </g>
+  <path d="M167 27v-6m3 6v-6m3 6v-6m45 6v-6m3 6v-6m3 6v-6M157 30h76" stroke-width=".7"/>
+  <g transform="translate(164 51)">
+    <use href="#cartridge"/><use href="#membrane"/>
+  </g>
+  <g transform="translate(195.5 51)">
+    <use href="#cartridge"/>
+    <path d="M-7 10H7v39H-7Z" fill="#d5eff2"/>
+    <path d="M-7 11L7 17M-7 15L7 21M-7 19L7 25M-7 23L7 29M-7 27L7 33M-7 31L7 37M-7 35L7 41M-7 39L7 45M-7 43L7 49" stroke-width=".65"/>
+  </g>
+  <g transform="translate(227 51)">
+    <use href="#cartridge"/><use href="#membrane"/>
+  </g>
+  <path d="M144 117h103m-72 4h57M247 78l18-18h24M95 38l-26-24H48" stroke-width=".65"/>
+  <path d="M260 87q8 10 0 11-8-1 0-11Z" fill="#d2eef6"/>
+</svg>

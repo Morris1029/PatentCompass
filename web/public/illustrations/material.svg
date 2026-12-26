@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 128" preserveAspectRatio="xMidYMid slice" stroke="#796ca5" stroke-width=".9" stroke-linejoin="round" fill="none" aria-hidden="true">
+  <g opacity=".5" stroke-width=".7">
+    <path d="M19 25h39l36 28M237 76l31-23h36M19 91h53M214 21h24m-8-4v8"/>
+    <circle cx="19" cy="25" r="2"/><circle cx="304" cy="53" r="2"/>
+    <path stroke-dasharray="5 3 1 3" d="M-10 64H330M160 8v113"/>
+
+  </g>
+  <defs>
+    <g id="node">
+      <circle r="2.55" fill="#f5f2ff"/>
+      <path d="M-1.5 1.3Q.8 3 1.8.1" stroke-width=".6"/>
+    </g>
+    <g id="sheet">
+      <path d="M74 39.7L74.8 29.4M58 46.5L74 39.7M58 46.5L42.8 42.8M42.8 42.8L43.6 32.3M43.6 32.3L59.6 25.4M59.6 25.4L74.8 29.4M88.4 54.3L89.2 44.2M72.4 60.6L88.4 54.3M72.4 60.6L57.2 57.1M57.2 57.1L58 46.5M89.2 44.2L74 39.7M102.8 69.2L103.6 59.4"/>
+      <path d="M86.8 74.9L102.8 69.2M86.8 74.9L71.6 71.2M71.6 71.2L72.4 60.6M103.6 59.4L88.4 54.3M117.2 84.6L118 75.1M117.2 84.6L101.2 89.3M101.2 89.3L86 85.4M86 85.4L86.8 74.9M118 75.1L102.8 69.2M105.2 40.6L106 31.5M89.2 44.2L105.2 40.6M74.8 29.4L90.8 24.7"/>
+      <path d="M106 31.5L90.8 24.7M119.6 56.9L120.4 48.1M103.6 59.4L119.6 56.9M120.4 48.1L105.2 40.6M134 73.7L134.8 65.1M118 75.1L134 73.7M134.8 65.1L119.6 56.9M149.2 82.4L148.4 90.7M148.4 90.7L132.4 91.3M132.4 91.3L117.2 84.6M149.2 82.4L134 73.7M122 31.1L122.8 22.7"/>
+      <path d="M106 31.5L122 31.1M90.8 24.7L91.6 15.3M91.6 15.3L107.6 13.9M107.6 13.9L122.8 22.7M136.4 48.4L137.2 40.1M120.4 48.1L136.4 48.4M137.2 40.1L122 31.1M150.8 65.9L151.6 57.6M134.8 65.1L150.8 65.9M151.6 57.6L136.4 48.4M165.2 83.3L166 74.9M165.2 83.3L149.2 82.4"/>
+      <path d="M166 74.9L150.8 65.9M153.2 40.9L154 32.3M137.2 40.1L153.2 40.9M122.8 22.7L138.8 23.6M154 32.3L138.8 23.6M167.6 57.9L168.4 49.1M151.6 57.6L167.6 57.9M168.4 49.1L153.2 40.9M182 74.5L182.8 65.4M166 74.9L182 74.5M182.8 65.4L167.6 57.9M197.2 81.3L196.4 90.7"/>
+      <path d="M196.4 90.7L180.4 92.1M180.4 92.1L165.2 83.3M197.2 81.3L182 74.5M170 30.9L170.8 21.4M154 32.3L170 30.9M138.8 23.6L139.6 15.3M139.6 15.3L155.6 14.7M155.6 14.7L170.8 21.4M184.4 46.6L185.2 36.8M168.4 49.1L184.4 46.6M185.2 36.8L170 30.9M198.8 61.8L199.6 51.7"/>
+      <path d="M182.8 65.4L198.8 61.8M199.6 51.7L184.4 46.6M213.2 76.6L214 66.3M213.2 76.6L197.2 81.3M214 66.3L198.8 61.8M202 20.6L201.2 31.1M185.2 36.8L201.2 31.1M170.8 21.4L186.8 16.7M186.8 16.7L202 20.6M216.4 34.8L215.6 45.4M199.6 51.7L215.6 45.4M201.2 31.1L216.4 34.8"/>
+      <path d="M230.8 48.9L230 59.5M214 66.3L230 59.5M215.6 45.4L230.8 48.9M245.2 63.2L244.4 73.7M244.4 73.7L228.4 80.6M228.4 80.6L213.2 76.6M230 59.5L245.2 63.2"/>
+      <use href="#node" x="107.6" y="13.9"/>
+      <use href="#node" x="155.6" y="14.7"/>
+      <use href="#node" x="91.6" y="15.3"/>
+      <use href="#node" x="139.6" y="15.3"/>
+      <use href="#node" x="186.8" y="16.7"/>
+      <use href="#node" x="202" y="20.6"/>
+      <use href="#node" x="170.8" y="21.4"/>
+      <use href="#node" x="122.8" y="22.7"/>
+      <use href="#node" x="138.8" y="23.6"/>
+      <use href="#node" x="90.8" y="24.7"/>
+      <use href="#node" x="59.6" y="25.4"/>
+      <use href="#node" x="74.8" y="29.4"/>
+      <use href="#node" x="170" y="30.9"/>
+      <use href="#node" x="122" y="31.1"/>
+      <use href="#node" x="201.2" y="31.1"/>
+      <use href="#node" x="106" y="31.5"/>
+      <use href="#node" x="43.6" y="32.3"/>
+      <use href="#node" x="154" y="32.3"/>
+      <use href="#node" x="216.4" y="34.8"/>
+      <use href="#node" x="185.2" y="36.8"/>
+      <use href="#node" x="74" y="39.7"/>
+      <use href="#node" x="137.2" y="40.1"/>
+      <use href="#node" x="105.2" y="40.6"/>
+      <use href="#node" x="153.2" y="40.9"/>
+      <use href="#node" x="42.8" y="42.8"/>
+      <use href="#node" x="89.2" y="44.2"/>
+      <use href="#node" x="215.6" y="45.4"/>
+      <use href="#node" x="58" y="46.5"/>
+      <use href="#node" x="184.4" y="46.6"/>
+      <use href="#node" x="120.4" y="48.1"/>
+      <use href="#node" x="136.4" y="48.4"/>
+      <use href="#node" x="230.8" y="48.9"/>
+      <use href="#node" x="168.4" y="49.1"/>
+      <use href="#node" x="199.6" y="51.7"/>
+      <use href="#node" x="88.4" y="54.3"/>
+      <use href="#node" x="119.6" y="56.9"/>
+      <use href="#node" x="57.2" y="57.1"/>
+      <use href="#node" x="151.6" y="57.6"/>
+      <use href="#node" x="167.6" y="57.9"/>
+      <use href="#node" x="103.6" y="59.4"/>
+      <use href="#node" x="230" y="59.5"/>
+      <use href="#node" x="72.4" y="60.6"/>
+      <use href="#node" x="198.8" y="61.8"/>
+      <use href="#node" x="245.2" y="63.2"/>
+      <use href="#node" x="134.8" y="65.1"/>
+      <use href="#node" x="182.8" y="65.4"/>
+      <use href="#node" x="150.8" y="65.9"/>
+      <use href="#node" x="214" y="66.3"/>
+      <use href="#node" x="102.8" y="69.2"/>
+      <use href="#node" x="71.6" y="71.2"/>
+      <use href="#node" x="134" y="73.7"/>
+      <use href="#node" x="244.4" y="73.7"/>
+      <use href="#node" x="182" y="74.5"/>
+      <use href="#node" x="86.8" y="74.9"/>
+      <use href="#node" x="166" y="74.9"/>
+      <use href="#node" x="118" y="75.1"/>
+      <use href="#node" x="213.2" y="76.6"/>
+      <use href="#node" x="228.4" y="80.6"/>
+      <use href="#node" x="197.2" y="81.3"/>
+      <use href="#node" x="149.2" y="82.4"/>
+      <use href="#node" x="165.2" y="83.3"/>
+      <use href="#node" x="117.2" y="84.6"/>
+      <use href="#node" x="86" y="85.4"/>
+      <use href="#node" x="101.2" y="89.3"/>
+      <use href="#node" x="148.4" y="90.7"/>
+      <use href="#node" x="196.4" y="90.7"/>
+      <use href="#node" x="132.4" y="91.3"/>
+      <use href="#node" x="180.4" y="92.1"/>
+    </g>
+    <g id="detail">
+      <circle r="6.2" fill="#e0d9f6"/>
+      <path d="M-4 .5q1 6 7 3m-6-6q1-2 4-1" stroke-width=".75"/>
+    </g>
+  </defs>
+  <use href="#sheet" y="24" opacity=".45"/>
+  <path d="M107.6 13.9v24M186.8 16.7v24M138.8 23.6v24M170 30.9v24M43.6 32.3v24M74 39.7v24M42.8 42.8v24M184.4 46.6v24M168.4 49.1v24M57.2 57.1v24M230 59.5v24M134.8 65.1v24M102.8 69.2v24M182 74.5v24M213.2 76.6v24M165.2 83.3v24M148.4 90.7v24" opacity=".5" stroke-width=".65" stroke-dasharray="3 3"/>
+  <use href="#sheet"/>
+  <path d="M175 64l43 36M194 49l44-4" stroke-width=".75"/>
+  <ellipse cx="184" cy="56" rx="18" ry="12" transform="rotate(-12 184 56)" stroke-dasharray="3 2"/>
+  <g transform="translate(241 78)">
+    <circle r="35" stroke-width=".65" stroke-dasharray="5 3 1 3"/>
+    <circle r="32" fill="#f6f4fd" stroke-width="1.15"/>
+    <circle r="29.5" stroke-width=".6"/>
+    <g transform="rotate(-15)">
+      <path d="M-16 0-8-14H8L16 0 8 14H-8ZM-29 0h13M16 0h13M8-14l6-11m-22 11-6-11M8 14l6 11M-8 14l-6 11" stroke-width="2.8"/>
+      <path d="M-16 0-8-14H8L16 0 8 14H-8ZM-29 0h13M16 0h13M8-14l6-11m-22 11-6-11M8 14l6 11M-8 14l-6 11" stroke="#eee7fe" stroke-width="1.2"/>
+      <use href="#detail" x="-16"/><use href="#detail" x="16"/>
+      <use href="#detail" x="-8" y="-14"/><use href="#detail" x="8" y="-14"/>
+      <use href="#detail" x="-8" y="14"/><use href="#detail" x="8" y="14"/>
+    </g>
+  </g>
+  <path d="M82 84l-19 25H30M122 31L99 15H63M207 99l-21 12h-23" stroke-width=".65"/>
+</svg>

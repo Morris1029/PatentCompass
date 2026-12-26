@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 128" preserveAspectRatio="xMidYMid slice" stroke="#417e97" stroke-width=".9" stroke-linejoin="round" fill="none" aria-hidden="true">
+  <g opacity=".5" stroke-width=".7">
+    <path d="M19 25h39l36 28M237 76l31-23h36M19 91h53M214 21h24m-8-4v8"/>
+    <circle cx="19" cy="25" r="2"/><circle cx="304" cy="53" r="2"/>
+    <path stroke-dasharray="5 3 1 3" d="M-10 64H330M160 8v113"/>
+
+  </g>
+  <defs>
+    <g id="tank">
+      <path fill="#e0eff5" d="M-16 87h32v10h-32zM-21 95h42v3h-42z"/>
+      <path d="M-13 91v4m26-4v4M-11 92v3m22-3v3"/>
+      <path d="M-22 27a22 19 0 0 1 44 0v48a22 18 0 0 1-44 0Z" fill="#f3fbff" stroke-width="1.1"/>
+      <path fill="#d7eaf3" stroke="none" d="M7 9Q17 13 16 29v43q0 15-12 20 18-3 18-17V27Q21 14 7 9"/>
+      <path d="M-22 27q22 4 44 0m-44 48q22 5 44 0m-44-29q22 4 44 0m-44 4q22 4 44 0" stroke-width=".65"/>
+      <path d="M-15 30v13m0 12v17M-18 32v8m0 19v10M-17 22q1-6 10-10M-17 79q2 7 13 11M18 32v39" stroke-width=".65"/>
+      <path d="M-22 33q22 4 44 0v4q-22 4-44 0ZM-22 32m0 32q22 4 44 0v4q-22 4-44 0Z" fill="#d8edf6"/>
+      <path d="M-24 32h4v6h-4ZM20 32h4v6h-4ZM-24 63h4v6h-4ZM20 63h4v6h-4Z" fill="#f3fbff"/>
+      <path d="M-4 8V0h8v8ZM-7 4H7v3H-7ZM-6 0h12v2H-6Z" fill="#d9edf4"/>
+      <path stroke-dasharray="5 3 1 3" d="M0 8v86" opacity=".55" stroke-width=".65"/>
+    </g>
+    <g id="valve" fill="#e3f3fa">
+      <path d="M-6-4L6 4V-4L-6 4ZM-7-5h2V5h-2ZM5-5h2V5H5Z"/>
+      <path d="M0 0v-8m-5 0H5m-8-2H3"/>
+    </g>
+    <g id="dial">
+      <path d="M-2 10h4v8h-4Z" fill="#d9edf4"/>
+      <circle r="11" fill="#e0f1f8"/><circle r="9" fill="#f8fdff"/>
+      <path d="M-7 3a7.6 7.6 0 1 1 14 0" stroke-dasharray="1 2" stroke-width="1.6"/>
+      <path d="M-2 2l7-7M-4 5h8"/><circle r="1.4" fill="#cae4ef"/>
+    </g>
+  </defs>
+  <path d="M47 117h213M26 111h259M54 113h192M88 48H57m0 27h20M254 109v-9m-5 4h10" stroke-width=".65"/>
+  <use href="#tank" x="110" y="13"/><use href="#tank" x="162" y="13"/>
+  <path d="M108 14v-1q0-5 5-5h94q6 0 6 6v59h-4V15q0-3-3-3h-42v2h-4v-2h-47v2z" fill="#e2f1f8"/>
+  <path d="M212 51h26q4 0 4 5v43h-4V56q0-1-2-1h-24ZM207 33h8v3h-8Zm0 32h8v3h-8Z" fill="#e2f1f8"/>
+  <use href="#dial" x="232" y="33"/>
+  <use href="#valve" transform="translate(211 46) rotate(90)"/>
+  <path d="M62 108V96h4v12M64 79v-9h16v4H68v5Z" fill="#d7eaf3"/>
+  <use href="#dial" x="64" y="53"/>
+  <path d="M56 79h16v19H56Z" fill="#ecf8fd"/>
+  <path d="M59 83h10v5H59ZM59 91h10m-10 3h5M60 111h8v-5h-8Z"/>
+  <path d="M84 111V43h4v68ZM184 111V43h4v68Z" fill="#d5e8f1"/>
+  <path d="M192 108V88h37v20ZM189 108h43v3h-43Z" fill="#eff9fe"/>
+  <path d="M197 88v-8h28v8Zm2-8v-7h24v7Z" fill="#daeef7"/>
+  <path d="M197 93h13v10h-13ZM213 93h11m-11 3h11m-11 3h11m-11 3h11M201 75v4m4-4v4m4-4v4m4-4v4m4-4v4"/>
+  <path d="M228 97h20v4h-20ZM72 86h12v4H72Z" fill="#dbedf6"/>
+  <path d="M26 105H61M244 76h32l11-13M63 34l15-11h16" stroke-width=".65"/>
+</svg>

@@ -12,7 +12,7 @@ export function chatViewportGeometry(sample: ViewportSample, previous?: ChatView
 
 export function useChatViewport(ref: RefObject<HTMLElement | null>) {
   useEffect(() => {
-    const frame = ref.current?.closest<HTMLElement>(".workspace-view-chat");
+    const frame = ref.current?.closest<HTMLElement>(".workspace-view-chat, .pc-assistant");
     const viewport = window.visualViewport;
     if (!frame || !viewport) return;
     let geometry: ChatViewportGeometry | undefined;

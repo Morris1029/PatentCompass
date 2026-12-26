@@ -1,0 +1,44 @@
+:root { --ink:#192b2c; --body:#435354; --muted:#687879; --line:#e3eae9; --teal:#087d70; --mint:#e6f5f1; --soft:#f5f8f8; --head:72px; }
+* { box-sizing:border-box; }
+[hidden] { display:none!important }
+html { scroll-padding-top:calc(var(--head) + 26px); }
+body { margin:0; background:white; color:var(--ink); font:15px/1.65 "Segoe UI Variable","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+h1,h2,h3,p,ol,ul { margin:0; padding:0; }
+h1 { font-size:clamp(27px,2.4vw,34px); line-height:1.4; font-weight:660; letter-spacing:-.025em; }
+h2 { font-size:21px; line-height:1.45; font-weight:620; }
+button, input { color:inherit; font:inherit; border:none; background:transparent; padding:0; }
+button, summary, a { cursor:pointer; -webkit-tap-highlight-color:transparent; }
+button, .link, .guide-link, .brand, .field { display:inline-flex; align-items:center; justify-content:center; gap:8px; }
+a { text-decoration:none; color:inherit; }
+button, a { transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; }
+a:hover, button:hover { color:var(--teal); }
+:focus-visible { outline:2px solid #1b9989; outline-offset:3px; }
+input { flex:1; min-width:0; width:100%; }
+input:focus { outline:0; }
+input::placeholder { color:#7b898b; }
+svg { display:block; flex:none; }
+.top { position:sticky; top:0; z-index:10; background:#fffffff5; backdrop-filter:blur(14px); border-bottom:1px solid var(--line); }
+.bar { width:min(1280px,100% - 88px); margin:auto; height:calc(var(--head) - 1px); display:flex; align-items:center; justify-content:space-between; gap:24px; }
+.brand { font-size:20px; font-weight:690; gap:10px; white-space:nowrap; color:#152b2a; }
+.guide-link { font-size:14px; color:#405455; padding:8px 12px; border-radius:9px; white-space:nowrap; }
+.guide-link:hover,.quiet:hover,.square:hover { background:var(--soft); }
+.field { color:var(--muted); background:#f8fafa; border:1px solid var(--line); border-radius:11px; padding:10px 14px; font-size:14px; gap:10px; }
+.field input { color:var(--ink); }
+.field:focus-within { background:#fff; border-color:#65baad; box-shadow:0 0 0 3px #1680730f; }
+.link { color:var(--teal); font-weight:550; font-size:14px; gap:6px; }
+.link:hover { color:#05574f; text-decoration:underline; }
+.primary, .quiet, .square { font-size:14px; padding:8px 12px; border-radius:9px; }
+.primary { padding:10px 18px; color:white; background:var(--teal); font-weight:540; }
+.primary:hover { color:white; background:#06675d; }
+.quiet, .square { color:var(--muted); }
+.square { width:36px; height:36px; padding:0; }
+@media(max-width:980px) { .bar { width:calc(100% - 48px); } }
+@media(max-width:680px) {
+  :root { --head:60px; }
+  .bar { width:calc(100% - 32px); gap:8px; }
+  .brand { font-size:18px; gap:6px; }
+  .brand img { width:30px; height:30px; }
+  .guide-link { padding:6px; gap:6px; }
+  input { font-size:16px; }
+}
+@media(prefers-reduced-motion:reduce) { *,*::before,*::after { transition:none!important; } }

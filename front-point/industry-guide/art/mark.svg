@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><defs>
+      <linearGradient id="wing" x1="0.64" y1="0" x2="0.42" y2="1">
+        <stop stop-color="#00786e"/><stop offset=".4" stop-color="#0b9587"/>
+        <stop offset=".78" stop-color="#39b9a6"/><stop offset="1" stop-color="#73d7c4"/>
+      </linearGradient>
+      <linearGradient id="light" x1="0" x2="1" y1="1" y2=".2">
+        <stop stop-color="#a1e4d8"/><stop offset="1" stop-color="#ddf8ef"/>
+      </linearGradient>
+      <linearGradient id="fold" x2=".85" y2="1">
+        <stop stop-color="#79d9c3"/><stop offset="1" stop-color="#36b7a6"/>
+      </linearGradient>
+      <radialGradient id="shadow">
+        <stop stop-color="#0e524b" stop-opacity=".12"/><stop offset="1" stop-color="#0e524b" stop-opacity="0"/>
+      </radialGradient>
+      <path id="star" d="M0-8C.75-2 2-.75 8 0 2 .75.75 2 0 8-.75 2-2 .75-8 0-2-.75-.75-2 0-8Z"/>
+      <g id="plane">
+        <path fill="url(#light)" d="M105.5 114Q105.5 113.6 106.5 113.1L196 68 144.6 112.2 106.3 114.8Z"/>
+        <path fill="url(#fold)" d="M105.5 114 144.7 111.3 144 120.2 106.4 114.9Q105.5 114.8 105.5 114Z"/>
+        <path fill="#92e1d2" d="M143.5 119.9 144.6 111.3 159.4 150.4Q157.8 151.2 157.1 149.7Z"/>
+        <path fill="url(#wing)" d="M144.6 111.3 196 68 159.5 149.7Q158.7 151.6 157.9 149.5Z"/>
+        <path fill="#fff" opacity=".6" d="M190 73.1 144.2 111.1 144 115.2 144.9 111.7Z"/>
+      </g>
+      </defs>
+        <g fill="none" stroke="#0b9587">
+          <ellipse cx="20" cy="20" rx="20.3" ry="7.5" transform="rotate(-25 20 20)" stroke-width="1.2" opacity=".54"/>
+          <ellipse cx="20" cy="21.9" rx="19.1" ry="6.8" transform="rotate(-14 20 21.9)" stroke-width=".95" opacity=".32"/>
+        </g>
+        <use href="#plane" transform="translate(-26.4 -13.3) scale(.305)"/>
+        <use href="#star" fill="#0b9587" transform="translate(34.4 5.6) scale(.48)"/>
+        <circle cx="10.4" cy="10.5" r="1.28" fill="#39b9a6"/>
+      </svg>

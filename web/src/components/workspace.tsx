@@ -10,21 +10,26 @@ import { Empty, ErrorNotice, Modal } from "./shared";
 import Chat from "./chat";
 import Workbench from "./workbench";
 import Report from "./report";
-import WorkspaceIcon, { type WorkspaceIconName } from "./workspace-icon";
+import WorkspaceIcon from "./workspace-icon";
+import { ArrowLeft, BookOpen, ChartNoAxesColumn, ChartSpline, ChevronDown, Database, Files, FileText, Folder, FolderOpen, Folders,
+  Globe, History, Layers, LayoutDashboard, Maximize2, Menu, MessagesSquare, Network, PanelLeft, Plus, Search, X } from "lucide-react";
+import { CompassMark, ProjectArt, ProjectCovers } from "./project-art";
+import type { CoverProject } from "@/lib/project-covers";
+import ProjectLibrary from "./project-library";
 import Management, { UserMenu } from "./management";
 import { managementQuery } from "@/lib/management";
 import ConversationNotifications, { type ConversationNoticeFeed } from "./conversation-notifications";
 
 export type Navigate = (changes: Record<string, string | null>) => void;
-const sections: { tab: string; label: string; compact: string; icon: WorkspaceIconName }[] = [
-  { tab: "overview", label: "研究概览", compact: "概览", icon: "overview" },
-  { tab: "search", label: "专利检索", compact: "检索", icon: "search" },
-  { tab: "topic", label: "主题分析", compact: "主题", icon: "layers" },
-  { tab: "evolution", label: "技术演化", compact: "演化", icon: "trend" },
-  { tab: "subjects", label: "竞争与地域", compact: "竞争", icon: "globe" },
-  { tab: "analysis", label: "态势分析", compact: "分析", icon: "analysis" },
-  { tab: "layout", label: "布局计划", compact: "布局", icon: "layout" },
-  { tab: "data", label: "数据与范围", compact: "数据", icon: "data" },
+const sections = [
+  { tab: "overview", label: "研究概览", icon: LayoutDashboard, group: "项目" },
+  { tab: "search", label: "专利检索", icon: Search },
+  { tab: "data", label: "数据与范围", icon: Database },
+  { tab: "topic", label: "主题分析", icon: Layers, group: "分析探索" },
+  { tab: "evolution", label: "技术演化", icon: ChartSpline },
+  { tab: "subjects", label: "竞争与地域", icon: Globe },
+  { tab: "analysis", label: "态势分析", icon: ChartNoAxesColumn },
+  { tab: "layout", label: "布局计划", icon: Network, group: "研究成果" },
 ];
 
 function ProjectMenu({ project, onDelete }: { project: Json; onDelete: (project: Json) => void }) {
@@ -50,11 +55,64 @@ function ProjectMenu({ project, onDelete }: { project: Json; onDelete: (project:
   }}><p title={project.name}>{project.name}</p><button role="menuitem" onClick={() => { setPosition(null); onDelete(project); }}><WorkspaceIcon name="trash" size={17} />删除项目</button></div>, document.body)}</>;
 }
 
+function RecentHome({ projects, navigate, library, markRead }: {
+  projects: Json[]; navigate: Navigate; library: () => void; markRead: (ids: string[]) => void;
+}) {
+  // The directory response has no scope. Only fetch details for the three visible cards.
+  const url = (i: number) => projects[i] ? `/api/projects/${projects[i].id}` : null;
+  const details = [useApi(url(0)).data, useApi(url(1)).data, useApi(url(2)).data];
+  return <Chat projects={projects.slice(0, 3).map((item, i) => details[i] || item)}
+    onLibrary={library} navigate={navigate} conversationId={null} notices={[]} markNoticesRead={markRead} />;
+}
+
+type AssistantTarget = { project: string; research?: string; conversation: string | null };
+function ResearchAssistant({ target, project, navigate, close, openHistory, notices, markRead, ask }: {
+  target: AssistantTarget; project: Json; navigate: Navigate; close: () => void; openHistory: () => void;
+  notices: ConversationNoticeFeed["items"]; markRead: (ids: string[]) => void; ask: (id: string | null) => void;
+}) {
+  const id = target.conversation;
+  const { data: thread, error } = useApi(id ? `/api/conversations/${id}` : null, 20000);
+  const pane = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    pane.current?.querySelector<HTMLButtonElement>("[aria-label='关闭研究助手']")?.focus({ preventScroll: true });
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !document.querySelector("dialog[open]")) close();
+    };
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("keydown", escape);
+      previous?.focus({ preventScroll: true });
+    };
+  }, []);
+  const expand = () => navigate({ view: "chat", conversation: id, research: thread?.research_id || null, message: null, version: null, diff: null, anchor: null });
+  const chatNavigate: Navigate = changes => {
+    if (!id && changes.view === "chat" && changes.project === project.id && changes.conversation) ask(changes.conversation);
+    else navigate({ conversation: id, research: thread?.research_id || null, ...changes });
+  };
+  return <aside ref={pane} aria-label="研究助手" className="pc-assistant">
+    <header><CompassMark size={24} /><strong>研究助手</strong>
+      <button title="历史对话" aria-label="历史对话" onClick={openHistory}><History size={18} /></button>
+      <button title="在完整对话中打开" aria-label="在完整对话中打开" onClick={expand}><Maximize2 size={17} /></button>
+      <button title="关闭研究助手" aria-label="关闭研究助手" onClick={close}><X size={19} /></button>
+    </header>
+    <div className="companion-body"><ErrorNotice error={error} />
+      {!error && (id && !thread ? <p className="small muted">正在读取对话…</p>
+        : thread && (thread.project_id !== project.id || (target.research && thread.research_id !== target.research))
+          ? <Empty title="此对话不属于当前研究" />
+        : <Chat companion key={id || "draft"} project={withResearchContext(project, thread?.research, thread?.context)}
+          conversationId={id} conversation={thread} notices={notices.filter(n => n.conversation_id === id)}
+          markNoticesRead={markRead} navigate={chatNavigate} />)}
+    </div>
+  </aside>;
+}
+
+
 export default function Workspace() {
   const query = useSearchParams(); const router = useRouter(); const pathname = usePathname();
   const projectId = query.get("project"); const conversationId = query.get("conversation"); const view = query.get("view") || "chat";
   const management = query.has("management");
-  const { data: projects, error: projectsError } = useApi<Page>("/api/projects?limit=200");
+  const { data: projects, error: projectsError } = useApi<Page<Json & CoverProject>>("/api/projects?limit=200");
   const { data: project, error: projectError } = useApi(projectId ? `/api/projects/${projectId}` : null, 20000);
   const { data: conversations } = useApi<Page>(projectId ? `/api/projects/${projectId}/conversations?limit=200` : null, 20000);
   const { data: conversation, error: conversationError } = useApi(conversationId ? `/api/conversations/${conversationId}` : null, 20000);
@@ -89,7 +147,7 @@ export default function Workspace() {
     const previous = document.activeElement as HTMLElement;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    const desktop = window.matchMedia("(min-width: 721px)");
+    const desktop = window.matchMedia("(min-width: 861px)");
     const closeOnResize = () => { if (desktop.matches) setMobile(false); };
     desktop.addEventListener("change", closeOnResize);
     sidebar.current?.querySelector<HTMLButtonElement>(".mobile-close")?.focus();
@@ -112,6 +170,9 @@ export default function Workspace() {
       for (const key of ["set", "classId", "dim", "group", "year", "within", "pg", "job", "focusId", "sourceTab"]) next.delete(key);
     }
     Object.entries(changes).forEach(([key, val]) => val === null ? next.delete(key) : next.set(key, val));
+    if (switcher.current) switcher.current.open = false;
+    setPanel(undefined);
+    if (changes.view !== undefined || changes.project !== undefined) setAssistant(undefined);
     router.push(`${pathname}?${next}`); setMobile(false);
   };
   const returnPosition = useRef<{ query: string; top: number } | null>(null);
@@ -157,29 +218,141 @@ export default function Workspace() {
     else navigate({ tab });
   };
   const currentTab = query.get("tab") || "overview";
+  const items = projects?.items || [];
+  const [panel, setPanel] = useState<"search" | "history">();
+  const [filter, setFilter] = useState("");
+  const [assistant, setAssistant] = useState<AssistantTarget>();
+  const [openingThread, setOpeningThread] = useState(false);
+  const [threadError, setThreadError] = useState<unknown>();
+  const switcher = useRef<HTMLDetailsElement>(null);
+  const show = (name: typeof panel) => { setFilter(""); setMobile(false); setPanel(name); };
+  const ask = (id: string | null) => {
+    if (projectId) setAssistant({ project: projectId, research: researchId, conversation: id });
+  };
+  const inProject = !!projectId && !["projects", "reports"].includes(view);
+  const side = !management && view !== "chat" && assistant?.project === projectId && assistant?.research === researchId ? assistant : undefined;
+  const linkedConversation = scopedProject?.main_conversation_id || (conversation?.research_id === researchId ? conversationId : null)
+    || (!researchId ? project?.last_conversation_id : null) || null;
+  const goHome = () => navigate({ project: null, conversation: null, view: "chat", research: null, tab: null });
+  const library = (reports = false) => navigate({ project: null, conversation: null, research: null, view: reports ? "reports" : "projects", tab: null });
+  const openProject = (item: Json) => navigate({ project: item.id, conversation: null, research: null, view: "workbench", tab: "overview", version: null, diff: null, anchor: null });
+  const openChat = (id: string | null, owner = projectId) => navigate({ project: owner, conversation: id, research: null,
+    view: "chat", version: null, diff: null, anchor: null, message: null });
+  const resume = async (inPane: boolean) => {
+    if (inPane && side) { setAssistant(undefined); return; }
+    if (openingThread || contextLoading) return;
+    const destination = window.location.href;
+    setThreadError(undefined);
+    try {
+      let id = side ? side.conversation : linkedConversation;
+      if (!id && researchId) {
+        setOpeningThread(true);
+        id = (await post(`/api/research-versions/${researchId}/conversation`)).conversation_id;
+        if (window.location.href !== destination) return;
+        void mutate(`/api/research-versions/${researchId}`);
+        void mutate(`/api/projects/${projectId}/conversations?limit=200`);
+      }
+      if (inPane) ask(id); else openChat(id);
+    } catch (failure) { if (window.location.href === destination) setThreadError(failure); }
+    finally { setOpeningThread(false); }
+  };
+  const openThread = (item: Json) => {
+    show(undefined);
+    if (side && (item.research_id || null) === (researchId || null) && item.project_id === projectId) ask(item.id);
+    else openChat(item.id, item.project_id);
+  };
   useEffect(() => {
-    const active = document.querySelector<HTMLElement>(".workspace-primary-sections [aria-current=page]");
-    const bar = active?.parentElement;
-    if (active && bar && bar.scrollWidth > bar.clientWidth) {
-      bar.scrollLeft += active.getBoundingClientRect().left - bar.getBoundingClientRect().left - (bar.clientWidth - active.clientWidth) / 2;
-    }
-  }, [currentTab, management, view, collapsed]);
-  const currentTitle = view === "workbench" ? sections.find(section => section.tab === currentTab)?.label || "范围与目标" : view === "report" ? "导航报告" : conversation?.title || "新对话";
-  return <div className={`${collapsed ? "sidebar-is-collapsed" : ""} ${mobile ? "mobile-sidebar-open" : ""} workspace-view-${management ? "management" : view}`}>
-    <button className="mobile-nav-toggle icon-button" onClick={() => setMobile(true)} aria-label="打开项目导航" aria-expanded={mobile}>
-      <WorkspaceIcon name="menu" size={20} />
+    const key = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !document.querySelector("dialog[open]")) {
+        event.preventDefault(); show("search");
+      }
+      if (event.key === "Escape" && switcher.current?.open) {
+        switcher.current.open = false; switcher.current.querySelector("summary")?.focus();
+      }
+    };
+    const outside = (event: PointerEvent) => {
+      if (switcher.current?.open && !switcher.current.contains(event.target as Node) && !(event.target as HTMLElement).closest(".project-menu"))
+        switcher.current.open = false;
+    };
+    document.addEventListener("keydown", key); document.addEventListener("pointerdown", outside);
+    return () => { document.removeEventListener("keydown", key); document.removeEventListener("pointerdown", outside); };
+  }, []);
+  useEffect(() => { setAssistant(undefined); setThreadError(undefined); }, [projectId, researchId, view]);
+  const recent = [...new Map(notices.slice().reverse().map(n => [n.conversation_id, {
+    id: n.conversation_id, title: n.conversation_title, project_id: n.project_id, project_name: n.project_name, created_at: n.created_at
+  }])).values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const history = conversations?.items || [];
+  const term = filter.trim().toLowerCase();
+  const filteredItems = items.filter(item => item.name.toLowerCase().includes(term));
+  const filteredThreads = (panel === "history" ? history : [...new Map([...recent, ...history].map(t => [t.id, t])).values()])
+    .filter(t => (t.title || "").toLowerCase().includes(term));
+  const threadButton = (item: Json) => <button className="pc-thread" key={item.id} title={item.title || "未命名对话"}
+    aria-current={item.id === (side?.conversation || conversationId) ? "page" : undefined} onClick={() => openThread(item)}>
+    <span>{item.title || "未命名对话"}</span>
+    {running.has(item.id) && <i className="conversation-running" role="img" aria-label="正在运行" />}
+    {unreadConversations.has(item.id) && <i className="conversation-unread" role="img" aria-label="未读" />}
+    {item.is_main && <small>{item.research_number ? `V${item.research_number}` : "新研究"}</small>}
+  </button>;
+  const projectEntry = (item: Json) => <div key={item.id} className="project-heading">
+    <button className="pc-project-name" title={item.name} aria-current={item.id === projectId ? "true" : undefined} onClick={() => openProject(item)}>
+      <Folder size={17} /><span>{item.name}</span>
+    </button><ProjectMenu project={item} onDelete={requestDelete} />
+  </div>;
+  const chatSection = <div className="pc-chat-entry">
+    <button className="pc-nav" aria-current={view === "chat" && !management ? "page" : undefined}
+      title="研究对话" disabled={!project || contextLoading || openingThread} onClick={() => resume(false)}>
+      <MessagesSquare size={19} /><span>研究对话</span>
+    </button>
+    <button title="新建对话" aria-label="新建对话" onClick={draft}><Plus size={17} /></button>
+  </div>;
+  const fixedCount = scopedProject?.scope?.content?.fixed_selection?.count;
+  return <div className={`pc-v2 ${collapsed ? "sidebar-is-collapsed" : ""} ${mobile ? "mobile-sidebar-open" : ""} ${side ? "assistant-open" : ""} workspace-view-${management ? "management" : view}`}>
+    <button className="pc-mobile-nav" onClick={() => setMobile(true)} aria-label="打开项目导航" aria-expanded={mobile}>
+      <Menu size={21} />{!inProject && !management && <strong>专利导航</strong>}
       {unread.size > 0 && <span className="conversation-unread" aria-label="有未读通知" />}
     </button>
     {mobile && <button className="sidebar-backdrop" onClick={() => setMobile(false)} aria-label="关闭项目导航" />}
-    {/* Leave room for the framework's bottom-left development indicator. */}
-    <aside ref={sidebar} style={process.env.NODE_ENV === "development" ? { paddingBottom: 66 } : undefined}
-      className={`workspace-sidebar ${collapsed ? "is-collapsed" : ""}`} aria-label="工作台导航" onKeyDown={e => { if (e.key === "Escape") setMobile(false); if (mobile && e.key === "Tab") { const items = Array.from(sidebar.current?.querySelectorAll<HTMLElement>("button,a") || []).filter(item => item.offsetParent !== null); const first = items[0]; const last = items.at(-1); if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); } else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); } } }}>
-      <div className="sidebar-head"><a className="sidebar-brand" href="/" aria-label="专利导航首页"><span className="sidebar-brand-mark" aria-hidden="true"><WorkspaceIcon name="compass" size={27} /></span><strong>专利导航</strong></a><button className="sidebar-collapse" onClick={collapse} title={collapsed ? "展开侧栏" : "收起侧栏"} aria-label={collapsed ? "展开侧栏" : "收起侧栏"} aria-expanded={!collapsed}><WorkspaceIcon name={collapsed ? "panel-open" : "panel-close"} size={21} /></button><button className="mobile-close icon-button" onClick={() => setMobile(false)} aria-label="关闭导航">×</button></div>
-      <nav className="sidebar-nav" aria-label="项目导航"><button className="sidebar-link sidebar-new" onClick={() => setCreating(true)} title="新建项目"><span className="sidebar-icon">＋</span><span className="sidebar-text">新建项目</span></button><span className="sidebar-caption">我的项目{projects ? `（${projects.items.length}）` : ""}</span>
-        <div className="research-list">{projects?.items.map(item => <div className={`project-group ${projectId === item.id ? "is-active" : ""}`} key={item.id}>
-          <div className="project-heading"><button className="project-name" title={item.name} aria-current={projectId === item.id ? "true" : undefined} onClick={() => navigate({ project: item.id, conversation: null, view: "chat", version: null, anchor: null })}><span className="sidebar-icon"><WorkspaceIcon name={projectId === item.id ? "folder-open" : "folder"} size={19} /></span><span className="sidebar-text">{item.name}</span></button><button className="project-add" aria-label={`在 ${item.name} 新建对话`} onClick={() => { if (item.id === projectId) draft(); else navigate({ project: item.id, conversation: null, view: "chat" }); }}><WorkspaceIcon name="compose" size={17} /></button><ProjectMenu project={item} onDelete={requestDelete} /></div>
-          {projectId === item.id && <div className="project-children"><button className="sidebar-link sidebar-new-conversation" onClick={draft} title="新建对话"><span className="sidebar-icon"><WorkspaceIcon name="compose" size={18} /></span><span className="sidebar-text">新建对话</span></button><span className="sidebar-caption">对话历史</span>{conversations?.items.map(conversation => <button key={conversation.id} className={`sidebar-link conversation-link ${conversationId === conversation.id && view === "chat" ? "active" : ""}`} onClick={() => navigate({ conversation: conversation.id, research: conversation.research_id || null, view: "chat", version: null, diff: null, anchor: null, message: null })} title={conversation.title} aria-current={conversationId === conversation.id && view === "chat" ? "page" : undefined}><span className="sidebar-icon"><WorkspaceIcon name="chat" size={17} /></span><span className="sidebar-text">{conversation.title}</span>{running.has(conversation.id) && <span className="conversation-running" role="img" aria-label="正在运行" />}{unreadConversations.has(conversation.id) && <span className="conversation-unread" role="img" aria-label="未读" />}{conversation.is_main && <small className="conversation-research-tag">{conversation.research_number ? `V${conversation.research_number}` : "新研究"}</small>}</button>)}{!conversations?.items.length && <p className="small muted sidebar-text">首次发送后保存</p>}</div>}
-        </div>)}{!projects?.items.length && <p className="research-list-empty">还没有项目</p>}</div>
+    <aside ref={sidebar} className="pc-rail" aria-label="工作台导航" onKeyDown={e => {
+      if (e.key === "Escape") setMobile(false);
+      if (mobile && e.key === "Tab") {
+        const buttons = Array.from(sidebar.current?.querySelectorAll<HTMLElement>("button,a") || []).filter(item => item.offsetParent !== null);
+        const first = buttons[0], last = buttons.at(-1);
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+      }
+    }}>
+      <div className="pc-brand">
+        <a href="/" aria-label="专利导航首页"><CompassMark /><strong>专利导航</strong></a>
+        <button className="pc-collapse" onClick={collapse} title={collapsed ? "展开侧栏" : "收起侧栏"} aria-label={collapsed ? "展开侧栏" : "收起侧栏"} aria-expanded={!collapsed}><PanelLeft size={18} /></button>
+        <button className="mobile-close" onClick={() => setMobile(false)} aria-label="关闭导航"><X size={20} /></button>
+      </div>
+      <nav className="pc-rail-nav" aria-label={inProject ? "项目导航" : "研究工作台"}>
+        {!inProject ? <>
+          <button className="pc-nav pc-new" title="新建研究" onClick={() => {
+            if (view === "chat" && !management) { setMobile(false); document.querySelector<HTMLTextAreaElement>(".chat-home textarea")?.focus(); }
+            else goHome();
+          }}><Plus size={20} /><span>新建研究</span></button>
+          <button className="pc-nav" title="搜索" onClick={() => show("search")}><Search size={19} /><span>搜索</span><kbd>Ctrl K</kbd></button>
+          <button className="pc-nav" title="我的项目" aria-current={view === "projects" ? "page" : undefined} onClick={() => library()}><Folders size={19} /><span>我的项目</span></button>
+          <button className="pc-nav" title="报告库" aria-current={view === "reports" ? "page" : undefined} onClick={() => library(true)}><Files size={19} /><span>报告库</span></button>
+          {!!items.length && <div className="pc-recent"><hr /><h2>近期项目</h2>{items.slice(0, 3).map(projectEntry)}</div>}
+          {!!recent.length && <div className="pc-recent"><h2>最近对话</h2>{recent.slice(0, 8).map(threadButton)}</div>}
+        </> : <>
+          <button className="pc-nav pc-back" title="返回工作台" onClick={goHome}><ArrowLeft size={19} /><span>返回工作台</span></button>
+          <hr />
+          {sections.map(({ tab, label, icon: Icon, group }) => <div key={tab}>
+            {group && <h2>{group}</h2>}
+            <button className="pc-nav" title={label} disabled={!project || contextLoading} aria-label={label}
+              aria-current={!management && view === "workbench" && (currentTab === tab || tab === "data" && currentTab === "scope") ? "page" : undefined}
+              onClick={() => openSection(tab)}><Icon size={19} /><span>{label}</span></button>
+            {tab === "overview" && chatSection}
+          </div>)}
+          <button className="pc-nav" title="导航报告" aria-label="导航报告" disabled={!project}
+            aria-current={!management && view === "report" ? "page" : undefined}
+            onClick={() => navigate({ view: "report", research: null, version: null, diff: null, anchor: null, message: null })}>
+            <FileText size={19} /><span>导航报告</span>
+          </button>
+        </>}
       </nav>
       <div className="sidebar-account">
         <UserMenu openManagement={() => manage({ management: "overview", management_run: null })} />
@@ -190,10 +363,59 @@ export default function Workspace() {
         </button>
       </div>
     </aside>
-    <main className="workspace-main">{management && <Management search={new URLSearchParams(query.toString())} go={manage} projects={projects} />}<div className="workspace-business" hidden={management}><header className="workspace-header"><nav className="workspace-primary-nav" aria-label="功能导航"><div className="workspace-primary-sections pc-primary">{sections.map(section => <button key={section.tab} aria-label={section.label} disabled={!project || contextLoading} aria-current={view === "workbench" && currentTab === section.tab ? "page" : undefined} onClick={() => openSection(section.tab)}><WorkspaceIcon name={section.icon} /><span data-compact={section.compact}><span>{section.label}</span></span></button>)}</div><button className="workspace-report-link" aria-label="导航报告" disabled={!project} aria-current={view === "report" ? "page" : undefined} onClick={() => navigate({ view: "report", research: null, version: null, diff: null, anchor: null, message: null })}><WorkspaceIcon name="report" /><span data-compact="报告"><span>导航报告</span></span></button></nav><div className="workspace-topline conversation-context"><div className="workspace-project-title"><span className="project-context-icon"><WorkspaceIcon name="layout" /></span><div><span className="project-context-label">{project ? "当前项目" : "研究工作台"}</span><strong title={project?.name}>{project?.name || (projectId ? "正在读取项目…" : "新对话")}</strong></div></div>{project && <><span className="context-status">{scopedProject?.scope?.content?.fixed_selection && `固定集合 · ${scopedProject.scope.content.fixed_selection.count} 件 · `}{research?.number ? `研究 V${research.number}` : research?.status === "draft" ? "新研究 · 未编号" : scopedProject?.dataset_version_id ? "已绑定专利数据" : "尚未选择数据"}</span><span className="context-view-title" title={currentTitle}>{currentTitle}</span><button className={`workspace-scope-link ${view === "workbench" && currentTab === "scope" ? "active" : ""}`} disabled={contextLoading} aria-current={view === "workbench" && currentTab === "scope" ? "page" : undefined} onClick={() => openSection("scope")}><WorkspaceIcon name="scope" size={17} /><span>范围与目标</span></button></>}</div></header>
-      <ErrorNotice error={projectsError || projectError || conversationError || researchError} />
-      {!project && projectId ? <Empty title="正在读取项目" /> : view === "report" ? project ? <Report key={project.id} project={project} navigate={navigate} /> : <Empty title="先创建或选择一个项目" /> : contextLoading ? <Empty title={conversationError || researchError ? "无法读取研究上下文" : "正在读取研究上下文"}>{(conversationError || researchError) && <button className="text-button" onClick={() => refresh()}>重试</button>}</Empty> : view === "workbench" ? scopedProject ? <Workbench key={`${project.id}:${researchId || "project"}`} project={scopedProject} navigate={navigate} /> : <Empty title="先创建或选择一个项目" /> : <Chat key={`${scopedProject?.id || "welcome"}:${conversationId || "draft"}`} project={scopedProject} conversationId={conversationId} conversation={conversation} notices={management ? [] : notices.filter(item => unread.has(item.id) && item.conversation_id === conversationId)} markNoticesRead={markNoticesRead} navigate={navigate} />}
-    </div></main>
+    <main className="workspace-main">
+      {management && <Management search={new URLSearchParams(query.toString())} go={manage} projects={projects} />}
+      <div className="workspace-business" hidden={management}>
+        <header className={`pc-topbar ${inProject ? "" : "pc-home-header"}`}>
+          {!inProject ? <a className="pc-help" href="/guide" target="_blank" rel="noopener" title="在新标签页打开使用指南"><BookOpen size={17} />使用指南</a> : <>
+            <details className="pc-switch" ref={switcher}>
+              <summary title={project?.name || "切换项目"}><FolderOpen size={18} /><span>{project?.name || "读取项目中…"}</span><ChevronDown size={15} /></summary>
+              <div className="pc-switch-menu">
+                <button onClick={() => { if (switcher.current) switcher.current.open = false; show("search"); }}><Search size={17} />搜索项目与对话</button>
+                <div>{items.map(projectEntry)}</div>
+                <button onClick={() => library()}><Folders size={17} />全部项目</button>
+              </div>
+            </details>
+            {research?.number && <span className="pc-version">研究 V{research.number}</span>}
+            <span className="pc-spacer" />
+            <button className="pc-scope" title="范围与目标" disabled={!project || contextLoading} onClick={() => openSection("scope")}>
+              <Database size={16} />{typeof fixedCount === "number" ? `${fixedCount} 件申请` : "范围与目标"}
+            </button>
+            {view === "chat" ? <>
+              <button className="btn secondary pc-history" aria-label="历史对话" onClick={() => show("history")}><History size={17} /><span>历史对话</span></button>
+              <button className="btn primary" onClick={draft}><Plus size={16} />新对话</button>
+            </> : <button className="btn pc-ask" disabled={!project || contextLoading || openingThread} aria-expanded={!!side}
+              onClick={() => resume(true)}><MessagesSquare size={17} />问助手</button>}
+          </>}
+        </header>
+        <ErrorNotice error={projectsError || projectError || conversationError || researchError || threadError} />
+        <ProjectCovers projects={items}>
+          {view === "projects" || view === "reports" ? <ProjectLibrary key={view} items={items} reports={view === "reports"} navigate={navigate}
+            create={() => setCreating(true)} actions={item => <ProjectMenu project={item} onDelete={requestDelete} />} />
+            : !project && projectId ? <Empty title="正在读取项目" />
+            : conversation?.project_id && conversation.project_id !== projectId ? <Empty title="此对话不属于当前项目"><button className="btn secondary" onClick={draft}>返回项目对话</button></Empty>
+            : view === "report" ? project ? <Report key={project.id} project={project} navigate={navigate} ask={ask} /> : <Empty title="先创建或选择一个项目" />
+            : contextLoading ? <Empty title={conversationError || researchError ? "无法读取研究上下文" : "正在读取研究上下文"}>{(conversationError || researchError) && <button className="text-button" onClick={() => refresh()}>重试</button>}</Empty>
+            : view === "workbench" ? scopedProject ? <Workbench key={`${project.id}:${researchId || "project"}`} project={scopedProject}
+              overviewArt={<ProjectArt id={project.id} name={project.name} />} ask={ask} navigate={navigate} /> : <Empty title="先创建或选择一个项目" />
+            : !project ? <RecentHome projects={items} navigate={navigate} library={library} markRead={markNoticesRead} />
+            : <Chat key={`${project.id}:${conversationId || "draft"}`} project={scopedProject} conversationId={conversationId} conversation={conversation}
+              notices={management ? [] : notices.filter(item => unread.has(item.id) && item.conversation_id === conversationId)} markNoticesRead={markNoticesRead} navigate={navigate} />}
+        </ProjectCovers>
+      </div>
+      {side && project && <ResearchAssistant target={side} project={project} close={() => setAssistant(undefined)} ask={ask}
+        navigate={navigate} openHistory={() => show("history")} notices={notices.filter(n => unread.has(n.id))} markRead={markNoticesRead} />}
+    </main>
+    {(panel === "search" || panel === "history") && <Modal title={panel === "history" ? "历史对话" : "搜索项目与最近对话"} close={() => show(undefined)}>
+      <label className="pc-library-search"><Search size={18} /><input type="search" autoFocus placeholder={panel === "history" ? "查找本项目的对话" : "输入项目名或对话关键词"}
+        value={filter} onChange={e => setFilter(e.target.value)} /></label>
+      <div className="pc-matches">
+        {panel === "search" && <><h3>项目</h3>{filteredItems.map(item => <button key={item.id} onClick={() => openProject(item)}><Folder size={17} /><span>{item.name}</span></button>)}</>}
+        <h3>{panel === "history" ? "项目对话" : "最近对话"}</h3>
+        {filteredThreads.length ? filteredThreads.map(threadButton) : <p className="small muted">暂无匹配的对话</p>}
+      </div>
+      {panel === "history" && <button className="btn primary" onClick={draft}><Plus size={16} />新建对话</button>}
+    </Modal>}
     {noticesOpen && <ConversationNotifications items={notices} unread={unread} error={noticeError}
       loading={!noticeFeed} close={() => setNoticesOpen(false)} navigate={navigate} markRead={markNoticesRead} />}
     {deleteTarget && <Modal title="删除项目？" close={() => { if (!deleting) setDeleteTarget(undefined); }}><p>将永久删除项目 <strong>{deleteTarget.name}</strong> 及其全部历史对话、研究与报告版本、分析图表和项目资料。</p><p className="small muted">此操作无法恢复。共享专利数据集会保留，不影响其他项目。</p><ErrorNotice error={deleteError} /><div className="actions project-delete-actions"><button className="btn secondary" disabled={deleting} onClick={() => setDeleteTarget(undefined)}>取消</button><button className="btn danger" disabled={deleting} onClick={deleteProject}>{deleting ? "正在删除…" : "删除项目及全部成果"}</button></div></Modal>}

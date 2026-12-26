@@ -2,6 +2,8 @@
 import { patentCitation } from "@/lib/patent-citation";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { ArrowUp, ChartNoAxesCombined, ChevronDown, ChevronRight, Database, FileText, Folder, GitCompare, Layers, MapPinned, Plus, RefreshCw, Route, ScanSearch, SlidersHorizontal, Users } from "lucide-react";
+import { CompassMark, ProjectArt, Wave } from "./project-art";
 import { api, ApiError, Json, Page, post, refresh, statusLabel, useApi } from "@/lib/api";
 import { researchLabel } from "@/lib/research";
 import { useChatViewport } from "@/lib/chat-viewport";
@@ -18,12 +20,35 @@ type Attachment = DraftAttachment;
 const EMPTY_ATTACHMENTS: Attachment[] = [];
 // Keep reading positions in this tab only. A link to a specific message takes priority.
 const readingPositions = new Map<string, number>();
-export default function Chat({ project, conversationId, conversation, notices, markNoticesRead, navigate }: {
+const examples = [
+  [ScanSearch, "专利检索", "检索复杂光照下的图像增强专利，找出有代表性的技术方案。"],
+  [ChartNoAxesCombined, "技术趋势", "分析视觉识别技术近年的申请趋势，哪些方向值得关注？"],
+  [Users, "竞争分析", "视觉识别领域有哪些主要申请人？他们的技术方向有何不同？"],
+  [FileText, "导航报告", "为研发团队生成一份视觉识别专利导航报告，比较图像增强与特征融合两条路线。"],
+  [GitCompare, "路线对比", "比较图像增强和特征融合，优先验证哪条技术路线？"],
+  [MapPinned, "地域分析", "对比视觉识别专利的申请人来源地与公开局分布。"],
+  [Layers, "技术主题", "按技术方法梳理视觉识别专利，列出每个方向的代表案例。"],
+  [Route, "布局计划", "如何安排低照度图像识别的研发顺序和验收指标？"],
+] as const;
+
+function projectStatus(project: Json) {
+  const count = project.scope?.content?.fixed_selection?.count;
+  if (typeof count === "number") return `${count.toLocaleString("zh-CN")} 件申请`;
+  if (project.current_report_version_id) return "已有报告";
+  if (project.current_analysis_id) return "已有分析";
+  return project.dataset_version_id ? "已选数据" : "待选数据";
+}
+
+export default function Chat({ project, projects, companion = false, onLibrary, conversationId, conversation, notices, markNoticesRead, navigate }: {
+  projects?: Json[]; companion?: boolean; onLibrary?: () => void;
   project?: Json; conversationId: string | null; conversation?: Json; notices: ConversationNotice[];
   markNoticesRead: (ids: string[]) => void; navigate: Navigate;
 }) {
-  const params = useSearchParams(); const targetMessage = params.get("message"); const located = useRef<string | undefined>(undefined);
+  const params = useSearchParams(); const targetMessage = companion ? null : params.get("message"); const located = useRef<string | undefined>(undefined);
   const key = `${project?.id || "welcome"}:${conversationId || "draft"}`;
+  const home = !project && !conversationId;
+  const [exampleStart, setExampleStart] = useState(0);
+  const [setup, setSetup] = useState<"data" | "word">();
   const draft = useStore(s => s.drafts[key]); const setDraft = useStore(s => s.draft); const track = useStore(s => s.track);
   const suggestedName = Array.from((draft?.content || "").trim().split(/[。！？!?\n]/, 1)[0]).slice(0, 32).join("") || "新研究";
   const attachments = draft?.attachments || EMPTY_ATTACHMENTS;
@@ -47,7 +72,8 @@ export default function Chat({ project, conversationId, conversation, notices, m
   const target = messageContext?.target_message_id || targetMessage;
   const versionPath = conversationId ? `/api/conversations/${conversationId}/answer-versions` : null;
   const { data: versions, error: versionsError } = useApi<AnswerVersions>(versionPath, value => value?.active_run_id ? 3000 : 20000);
-  const blocked = busy || !!versions?.active_run_id;
+  const conflictingSources = !!draft?.selection && (!!draft.reference || patents.length > 0);
+  const blocked = busy || !!versions?.active_run_id || conflictingSources;
   const { data: materials } = useApi<Page>(project ? `/api/projects/${project.id}/materials?limit=200` : null, attachments.length ? 2000 : 0);
   useEffect(() => {
     setOlder([]); setError(undefined); setEdit(undefined); setVersionError(undefined); setPatentEvidence(undefined);
@@ -87,6 +113,25 @@ export default function Chat({ project, conversationId, conversation, notices, m
     setAttachments(current => [...current, ...accepted.map(({ file: _file, ...metadata }) => metadata)].slice(0, 10));
     accepted.forEach(upload);
     if (fileInput.current) fileInput.current.value = "";
+  };
+  // Attachments and dataset bindings belong to a project, even before its first message.
+  const prepareProject = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const name = String(new FormData(event.currentTarget).get("name") || "").trim();
+    if (!name || operation.current) return;
+    operation.current = true; setBusy(true); setError(undefined);
+    try {
+      const created = await post("/api/projects", { name, scope: {} });
+      if (draft?.content) setDraft(`${created.id}:draft`, { content: draft.content });
+      setDraft(key, { content: "", projectName: undefined, submissionKey: undefined });
+      await refresh();
+      if (mounted.current) navigate({ project: created.id, conversation: null, view: setup === "data" ? "workbench" : "chat", tab: setup === "data" ? "data" : null });
+    } catch (e) { setError(e); }
+    finally { operation.current = false; setBusy(false); }
+  };
+  const suggest = (content: string) => {
+    setDraft(key, { content, submissionKey: undefined });
+    textarea.current?.focus();
   };
   const send = async (event?: React.FormEvent) => {
     event?.preventDefault();
@@ -159,10 +204,10 @@ export default function Chat({ project, conversationId, conversation, notices, m
     const field = textarea.current; if (!field) return;
     const scrollTop = field.scrollTop;
     field.style.height = "0px";
-    const minimum = hasConversation ? Math.ceil(parseFloat(getComputedStyle(field).lineHeight) || 24) : 105;
+    const minimum = home ? 54 : Math.ceil(parseFloat(getComputedStyle(field).lineHeight) || 24);
     const height = Math.min(160, Math.max(minimum, field.value ? field.scrollHeight : 0));
     field.style.height = `${height}px`; field.style.overflowY = field.scrollHeight > height ? "auto" : "hidden"; field.scrollTop = scrollTop;
-  }, [hasConversation]);
+  }, [home]);
   useLayoutEffect(resizeComposer, [draft?.content, resizeComposer]);
   useEffect(() => {
     const field = textarea.current; if (!field) return;
@@ -234,15 +279,118 @@ export default function Chat({ project, conversationId, conversation, notices, m
   const replyActions = (reply?: Json) => reply?.content && <AnswerActions content={reply.content}
     versions={versions?.versions.some(option => option.reply_id === reply.id && option.message_id === versions.message_id) ? versions : undefined}
     busy={blocked} reanswer={() => answerOperation()} select={messageId => answerOperation(undefined, messageId)} />;
-  return <section ref={chat} className={`home-workbench ${hasConversation ? "has-conversation" : ""}`} aria-label="研究对话">
+  const composer = <form className="agent-composer" onSubmit={send} aria-busy={busy}>
+      <div className="composer-context">
+      {project?.scope?.content?.fixed_selection && !conversation?.research?.current_revision_id && !conversation?.research?.current_version_id && !project?.current_report_version_id && !project.active_runs?.some((run:Json)=>run.id===latest?.run_id) && !draft?.content && !draft?.selection && !draft?.reference && !patents.length && !attachments.length && !blocked &&
+        <div className="composer-attachments">{["完成语义分类","生成态势分析","生成布局计划","生成完整导航报告"].map(command=>
+          <button type="button" className="text-button" key={command} onClick={()=>{setDraft(key,{content:command,submissionKey:undefined});textarea.current?.focus();}}>{command}</button>)}</div>}
+      {draft?.reference && <div className="composer-quote"><div><span className="label">引用到对话 · 固定报告版本</span><p>{draft.reference.text.slice(0, 240)}</p></div><button type="button" className="icon-button" aria-label="移除报告引用" onClick={() => setDraft(key, { reference: undefined, submissionKey: undefined })}>×</button></div>}
+      {draft?.selection && <div className="composer-attachments"><div className="attachment-chip">
+        <button type="button" onClick={() => navigate({ view: "workbench", tab: "search", set: draft.selection!.id, classId: null, group: null, year: null, pg: null, within: null })}>固定集合 · {draft.selection.label} · {draft.selection.count} 件</button>
+        <button type="button" aria-label="移除固定集合" onClick={() => setDraft(key, { selection: undefined, submissionKey: undefined })}>×</button></div>
+        <button type="button" className="text-button" onClick={()=>setDraft(key,{content:"固定此集合为研究范围并生成态势分析",submissionKey:undefined})}>固定并统计</button>
+        <button type="button" className="text-button" onClick={()=>setDraft(key,{content:"固定此集合为研究范围并完成语义分类",submissionKey:undefined})}>固定并分类</button>
+        <small>选择固定操作并发送后，后续分析和报告将沿用此集合。普通提问只在本轮引用。</small>
+        {draft.selection.count>30&&<small>智能体先预览前 30 件，按需在集合内检索，实际核查范围以回答中的引用为准。</small>}</div>}
+      {patents.length > 0 && <div className="composer-attachments" aria-label="待发送的专利证据">
+        {patents.map(item => <div key={item.application_id} className="attachment-chip">
+          <button type="button" className="text-button" title={item.title} onClick={() => setPatentEvidence(item)}>
+            {item.application_number} · {item.dataset_name}
+            {historicalEvidence(item, project?.dataset_version_id, project?.scope_version_id) && " · 历史口径"}
+          </button>
+          <button type="button" className="icon-button" aria-label={`移除专利 ${item.application_number}`}
+            onClick={() => setDraft(key, { patents: patents.filter(value => value.application_id !== item.application_id), submissionKey: undefined })}>×</button>
+        </div>)}
+      </div>}
+      {attachments.length > 0 && <div className="composer-attachments">{attachments.map(item => <div className={`attachment-chip attachment-${item.status}`} key={item.localId}><span>▤ {item.name}<small>{statusLabel[item.status] || (item.status === "uploading" ? "上传中" : item.status)}</small>{item.error && <span className="attachment-error">{item.error}</span>}</span>{item.status === "failed" && <button type="button" className="text-button" onClick={() => upload(item)}>重试</button>}<button type="button" className="icon-button" aria-label={`移除 ${item.name}`} onClick={() => setAttachments(current => current.filter(entry => entry.localId !== item.localId))}>×</button></div>)}</div>}
+      {attachments.some(item => item.status !== "ready") && <p className="attachment-note" role="status">资料解析完成后可发送，草稿会保留。解析失败时可移除或重试。</p>}
+      </div>
+      {conflictingSources && <p className="notice" role="alert">固定集合需单独提问。请移除集合，或先移除报告和单件专利引用。</p>}
+      <label htmlFor="chat-message" className="visually-hidden">描述你的研究问题</label>
+      <textarea ref={textarea} id="chat-message" rows={home ? 2 : 1}
+        placeholder={home ? "描述你关注的技术、企业或研发问题…" : hasConversation ? "继续提问，或提出报告修改建议…" : "描述你希望解决的研究问题…"}
+        value={draft?.content || ""} onChange={e => setDraft(key, { content: e.target.value, submissionKey: undefined })}
+        onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) { e.preventDefault(); send(); } }} />
+      <div className="agent-composer-actions">
+        <div className="composer-tools">
+          <button type="button" className="composer-attach" aria-label="添加 Word 文档" title="添加 Word 文档"
+            disabled={busy || attachments.length >= 10} onClick={() => home ? setSetup("word") : fileInput.current?.click()}>
+            <Plus aria-hidden size={19} />
+          </button>
+          {home ? <>
+            <button type="button" className="composer-context-link" disabled={busy} onClick={() => setSetup("data")}>
+              <Database aria-hidden size={17} />选择数据<ChevronDown aria-hidden size={14} />
+            </button>
+            {(draft?.content?.trim() || draft?.projectName) && <label className="starter-name">项目名称
+              <input aria-label="项目名称" maxLength={300} disabled={busy} value={draft?.projectName ?? ""} placeholder={suggestedName}
+                onChange={event => setDraft(key, { projectName: event.target.value, submissionKey: undefined })} />
+            </label>}
+          </> : <button type="button" className="composer-context-link" onClick={() => navigate({
+            view: "workbench", tab: "scope", research: conversation?.research_id || project?.research_id || null, message: null, version: null, diff: null, anchor: null,
+          })}><SlidersHorizontal aria-hidden size={16} />研究范围</button>}
+        </div>
+        <button type="submit" className="composer-send" aria-label={busy ? "正在发送消息" : "发送消息"}
+          title={busy ? "正在发送消息" : "发送消息 · Enter"}
+          disabled={blocked || (!!conversationId && !versions) || attachments.some(item => item.status !== "ready") || (!draft?.content?.trim() && !attachments.length && !patents.length)}>
+          {busy ? <RefreshCw className="composer-spinner" aria-hidden size={18} /> : <ArrowUp aria-hidden size={22} />}
+        </button>
+      </div>
+      <input ref={fileInput} type="file" accept=".doc,.docx" multiple hidden onChange={e => selectFiles(e.target.files)} />
+      {busy && <span className="visually-hidden" role="status">正在发送消息</span>}
+    </form>;
+  if (home) return <section ref={chat} className="home-workbench chat-home" aria-label="新建研究">
+    <div className="chat-landing">
+      <div className="chat-intro">
+        <Wave />
+        <h1>今天想研究什么？</h1>
+        <p>从一个问题开始，探索专利背后的技术与机会。</p>
+      </div>
+      {!setup && <ErrorNotice error={error} />}
+      {composer}
+      <div className="chat-ideas" role="group" aria-label="试试这样问">
+        {examples.slice(exampleStart, exampleStart + 4).map(([Icon, label, question]) =>
+          <button type="button" key={label} title={question} onClick={() => suggest(question)}><Icon size={17} aria-hidden />{label}</button>)}
+        <button type="button" aria-label="换一组示例" title="换一组示例" onClick={() => setExampleStart(exampleStart ? 0 : 4)}><RefreshCw size={17} aria-hidden /></button>
+      </div>
+      {!!projects?.length && <section className="chat-recent">
+        <div className="chat-recent-head"><h2>继续研究</h2>
+          {onLibrary && <button type="button" onClick={onLibrary}>全部项目<ChevronRight size={15} aria-hidden /></button>}
+        </div>
+        <div className="chat-projects">{projects.slice(0, 3).map(item =>
+          <button type="button" className="chat-project" key={item.id} title={item.name}
+            onClick={() => navigate({ project: item.id, view: "workbench", tab: "overview", conversation: null })}>
+            <ProjectArt id={item.id} name={item.name} />
+            <span className="chat-project-caption">
+              <strong>{item.name}</strong>
+              <span><Folder size={14} aria-hidden />{projectStatus(item)}
+                {item.created_at && <time dateTime={item.created_at}>·　{new Date(item.created_at).toLocaleDateString("zh-CN")}</time>}
+              </span>
+            </span>
+          </button>)}</div>
+      </section>}
+    </div>
+    {setup && <Modal title={setup === "data" ? "选择专利数据" : "添加 Word 资料"} close={() => { if (!busy) { setSetup(undefined); setError(undefined); } }}>
+      <form className="chat-prepare" onSubmit={prepareProject}>
+        <p>先为资料创建项目，当前问题会保留在新项目的对话草稿中。</p>
+        <label className="form-field">项目名称<input name="name" defaultValue={draft?.projectName?.trim() || suggestedName} maxLength={300} required pattern=".*[^ ]+.*" /></label>
+        <p className="small muted">{setup === "data" ? "接下来可以选择已有数据版本，或导入 Excel。" : "进入项目后，点击输入框左下角的加号选择 Word 文档。"}</p>
+        <ErrorNotice error={error} />
+        <div className="actions">
+          <button className="btn secondary" type="button" disabled={busy} onClick={() => { setSetup(undefined); setError(undefined); }}>取消</button>
+          <button className="btn primary" disabled={busy}>{busy ? "创建中…" : setup === "data" ? "创建并选择数据" : "创建并进入对话"}</button>
+        </div>
+      </form>
+    </Modal>}
+  </section>;
+  return <section ref={chat} className={`home-workbench chat-room ${hasConversation ? "has-conversation" : ""} ${companion ? "chat-companion" : ""}`} aria-label="研究对话">
     <div ref={scroll} className="chat-scroll" role="region" aria-label="对话内容" tabIndex={0} onScroll={event => { const area = event.currentTarget; followBottom.current = area.scrollHeight - area.clientHeight - area.scrollTop < 80; setAtBottom(followBottom.current); }}><div ref={scrollContent} className="chat-scroll-content">
     {conversation?.research && <div className="research-conversation-banner"><div><strong>{conversation.research.number ? `V${conversation.research.number} · ${conversation.research.main_conversation_id === conversationId ? "研究主对话" : "关联研究"}` : "新研究 · 准备中"}</strong>{conversation.research.status === "draft" && <p>保存报告后分配版本号</p>}</div>{(conversation.research.current_revision_id || conversation.research.current_version_id) && <button className="text-button" onClick={() => navigate({ view: "report", research: conversation.research_id, version: null, diff: null, anchor: null, message: null })}>查看报告 →</button>}</div>}
-    {!allMessages.length && <section className="agent-welcome">
-      <span className="welcome-mark" aria-hidden="true">✦</span><h1>从一个产业问题开始</h1>
-      <p>{project ? "描述你要做的决策。可以先查证据，再决定是否写报告。" : "直接提问，首句会随新项目一起保存。需要专利数据时再确认范围。"}</p>
+    {!hasConversation && <section className="agent-welcome">
+      <CompassMark size={38} /><h1>继续这项研究</h1>
+      <p>围绕「{project?.name}」提问，或添加 Word 资料。</p>
       <div className="welcome-questions" aria-label="试试这样问">
-        {["怎么判断一个技术方向值不值得投入？", "这批申请里，哪些企业值得关注？", "先帮我拟一份导航报告提纲。"].map(question =>
-          <button type="button" key={question} onClick={() => { setDraft(key, { content: question }); textarea.current?.focus(); }}>{question}</button>)}
+        {["有哪些值得关注的技术趋势？", "哪些申请人值得重点关注？", "先拟一份导航报告提纲。"].map(question =>
+          <button type="button" key={question} onClick={() => suggest(question)}>{question}</button>)}
       </div>
     </section>}
     <ErrorNotice error={messagesError || contextError || versionsError || error || (!edit ? versionError : undefined)} />
@@ -277,37 +425,7 @@ export default function Chat({ project, conversationId, conversation, notices, m
     </div>}
     </div></div>
     <div className="chat-composer-dock">{hasConversation && (!atBottom || targetMessage) &&
-      <div className="chat-jump-latest"><button type="button" className="btn secondary" onClick={jumpToLatest}>回到最新消息 ↓</button></div>}<form className="agent-composer" onSubmit={send} aria-busy={busy}>
-      <div className="composer-context">
-      {project?.scope?.content?.fixed_selection && !conversation?.research?.current_revision_id && !conversation?.research?.current_version_id && !project?.current_report_version_id && !project.active_runs?.some((run:Json)=>run.id===latest?.run_id) && !draft?.content && !draft?.selection && !draft?.reference && !patents.length && !attachments.length && !blocked &&
-        <div className="composer-attachments">{["完成语义分类","生成态势分析","生成布局计划","生成完整导航报告"].map(command=>
-          <button type="button" className="text-button" key={command} onClick={()=>{setDraft(key,{content:command,submissionKey:undefined});textarea.current?.focus();}}>{command}</button>)}</div>}
-      {draft?.reference && <div className="composer-quote"><div><span className="label">引用到对话 · 固定报告版本</span><p>{draft.reference.text.slice(0, 240)}</p></div><button type="button" className="icon-button" aria-label="移除报告引用" onClick={() => setDraft(key, { reference: undefined, submissionKey: undefined })}>×</button></div>}
-      {draft?.selection && <div className="composer-attachments"><div className="attachment-chip">
-        <button type="button" onClick={() => navigate({ view: "workbench", tab: "search", set: draft.selection!.id, classId: null, group: null, year: null, pg: null, within: null })}>固定集合 · {draft.selection.label} · {draft.selection.count} 件</button>
-        <button type="button" aria-label="移除固定集合" onClick={() => setDraft(key, { selection: undefined, submissionKey: undefined })}>×</button></div>
-        <button type="button" className="text-button" onClick={()=>setDraft(key,{content:"固定此集合为研究范围并生成态势分析",submissionKey:undefined})}>固定并统计</button>
-        <button type="button" className="text-button" onClick={()=>setDraft(key,{content:"固定此集合为研究范围并完成语义分类",submissionKey:undefined})}>固定并分类</button>
-        <small>选择固定操作并发送后，后续分析和报告将沿用此集合。普通提问只在本轮引用。</small>
-        {draft.selection.count>30&&<small>智能体先预览前 30 件，按需在集合内检索，实际核查范围以回答中的引用为准。</small>}</div>}
-      {patents.length > 0 && <div className="composer-attachments" aria-label="待发送的专利证据">
-        {patents.map(item => <div key={item.application_id} className="attachment-chip">
-          <button type="button" className="text-button" title={item.title} onClick={() => setPatentEvidence(item)}>
-            {item.application_number} · {item.dataset_name}
-            {historicalEvidence(item, project?.dataset_version_id, project?.scope_version_id) && " · 历史口径"}
-          </button>
-          <button type="button" className="icon-button" aria-label={`移除专利 ${item.application_number}`}
-            onClick={() => setDraft(key, { patents: patents.filter(value => value.application_id !== item.application_id), submissionKey: undefined })}>×</button>
-        </div>)}
-      </div>}
-      {attachments.length > 0 && <div className="composer-attachments">{attachments.map(item => <div className={`attachment-chip attachment-${item.status}`} key={item.localId}><span>▤ {item.name}<small>{statusLabel[item.status] || (item.status === "uploading" ? "上传中" : item.status)}</small>{item.error && <span className="attachment-error">{item.error}</span>}</span>{item.status === "failed" && <button type="button" className="text-button" onClick={() => upload(item)}>重试</button>}<button type="button" className="icon-button" aria-label={`移除 ${item.name}`} onClick={() => setAttachments(current => current.filter(entry => entry.localId !== item.localId))}>×</button></div>)}</div>}
-      {attachments.some(item => item.status !== "ready") && <p className="attachment-note" role="status">资料解析完成后可发送，草稿会保留。解析失败时可移除或重试。</p>}
-      </div>
-      <label htmlFor="chat-message" className="visually-hidden">描述你的研究问题</label><textarea ref={textarea} id="chat-message" rows={hasConversation ? 1 : 4} placeholder={hasConversation ? "继续提问，或修改报告" : "描述研究问题，或提出对报告的修改要求"} value={draft?.content || ""} onChange={e => setDraft(key, { content: e.target.value, submissionKey: undefined })} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) { e.preventDefault(); send(); } }} />
-      <div className="agent-composer-actions"><div className="composer-tools">{!project ? <label className="starter-name">新项目<input aria-label="项目名称" maxLength={300} disabled={busy} value={draft?.projectName ?? ""} placeholder={draft?.content?.trim() ? suggestedName : "用首句命名，可修改"} onChange={event => setDraft(key, { projectName: event.target.value, submissionKey: undefined })} /></label> : <button type="button" className="composer-attach" aria-label="添加 Word 文档" title="添加 Word 文档" disabled={attachments.length >= 10} onClick={() => fileInput.current?.click()}><svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M12 5v14M5 12h14" strokeLinecap="round" /></svg></button>}</div><button type="submit" className="composer-send" aria-label={busy ? "正在发送消息" : "发送消息"} title={busy ? "正在发送消息" : "发送消息"} disabled={blocked || (!!conversationId && !versions) || attachments.some(item => item.status !== "ready") || (!draft?.content?.trim() && !attachments.length && !patents.length)}>{busy ? <svg className="composer-spinner" aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 12a8 8 0 1 1-8-8" strokeLinecap="round" /></svg> : <svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 19V5m-6 6 6-6 6 6" strokeLinecap="round" strokeLinejoin="round" /></svg>}</button></div>
-      <input ref={fileInput} type="file" accept=".doc,.docx" multiple hidden onChange={e => selectFiles(e.target.files)} />
-      {busy && <span className="visually-hidden" role="status">正在发送消息</span>}
-    </form></div>
+      <div className="chat-jump-latest"><button type="button" className="btn secondary" onClick={jumpToLatest}>回到最新消息 ↓</button></div>}{composer}</div>
     {edit && <EditAnswerDialog key={edit.message.id} content={edit.message.content || ""}
       hasReference={!!edit.message.reference || !!edit.message.patent_references?.length}
       hasPatentEvidence={!!edit.message.patent_references?.length} busy={busy} error={versionError}

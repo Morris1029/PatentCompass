@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 128" preserveAspectRatio="xMidYMid slice" stroke="#886c9f" stroke-width=".9" stroke-linejoin="round" fill="none" aria-hidden="true">
+  <g opacity=".5" stroke-width=".7">
+    <path d="M19 25h39l36 28M237 76l31-23h36M19 91h53M214 21h24m-8-4v8"/>
+    <circle cx="19" cy="25" r="2"/><circle cx="304" cy="53" r="2"/>
+    <path stroke-dasharray="5 3 1 3" d="M-10 64H330M160 8v113"/>
+
+  </g>
+  <defs>
+    <g id="insulator" stroke-width=".8">
+      <path d="M0 0V16M-1 2h2v11h-2zM-2.5 3h5M-2.5 5h5M-2.5 7h5M-2.5 9h5M-2.5 11h5M-2.5 13h5" fill="#f8f3fc"/>
+      <circle cy="16" r="1.2" fill="#f8f3fc"/>
+    </g>
+    <g id="side">
+      <path d="M0 9l-4 12-4 37-5 20-10 23h6L0 80" fill="#f8f4fc"/>
+      <path d="M-2 18l-10 59 7 10M-16 86l4 1-6 7h5l-7-2m2-1 3 9m3-21 6 4m-4-10 10-7M-9 62l9-6M-7 53l7-6M-6 43l6-5M-5 34l5-5M-4 25l4-4" stroke-width=".7"/>
+      <path d="M-5 23l-20-15-1 11-7 9h28Z" fill="#f6f0f9"/>
+      <path d="M-25 8l-1 20 5-13 3 13 4-9 2 9 4-7M-27 18l6 10-9-5m5-11 15 11h5M-14 22l-10 6m3-8 9 8" stroke-width=".72"/>
+      <path d="M-7 40l-31 9h31Z" fill="#f8f3fc"/>
+      <path d="M-27 46l4 3 4-5 4 5 4-8 3 8m-28-1h28" stroke-width=".75"/>
+      <use href="#insulator" x="-30" y="28"/><use href="#insulator" x="-36" y="49"/>
+      <path d="M-26 8V4m-2 0h4M-25 101h11v3h-11Z" fill="#e0d5ed"/>
+    </g>
+    <g id="tower">
+      <use href="#side"/><use href="#side" transform="scale(-1 1)"/>
+      <path d="M-5 28H5M-7 49H7M-11 72h22M-13 78h26L0 90l-8-7M-4 23L5 33-6 43 7 53-9 62 11 73l-5 5M4 23L-5 33 6 43-7 53 9 62-11 73l5 5" stroke-width=".78"/>
+      <path d="M-3 20H3M-5 33H5M-6 43H6M-7 53H7M-9 62H9M-11 72L0 79l11-7M-17 101L0 87l17 14" stroke-width=".75"/>
+      <path d="M0 0v105" stroke-dasharray="7 4" stroke-width=".45"/>
+    </g>
+  </defs>
+  <g opacity=".6" stroke-width=".65">
+    <path d="M0 90Q48 79 88 95T198 92T320 84M0 87Q56 94 115 84T240 93T320 88"/>
+    <path d="M0 98h97m129 0h94M19 102h81m97 0h87M54 106h31m160 0h51M104 115h128m-111 4h67"/>
+    <path d="M-10 54Q25 64 49 44M-10 74Q23 79 47 66M-10 83Q17 93 44 77M330 54Q295 64 271 44M330 74Q297 79 273 66M330 83Q303 93 276 77"/>
+  </g>
+  <g opacity=".82">
+    <use href="#tower" transform="translate(63 42) scale(.54)" stroke-width="1.3"/>
+    <use href="#tower" transform="translate(257 42) scale(.54)" stroke-width="1.3"/>
+  </g>
+  <g stroke-width=".86">
+    <path d="M49 44Q88 52 134 13M77 44Q98 48 134 13M47 66Q87 84 130 53M79 66Q107 79 130 53M44 77Q88 96 124 74M82 77Q104 92 124 74"/>
+    <path d="M271 44Q232 52 186 13M243 44Q222 48 186 13M273 66Q233 84 190 53M241 66Q213 79 190 53M276 77Q232 96 196 74M238 77Q216 92 196 74"/>
+    <path d="M130 53Q84 93-10 68M124 74Q66 112-10 92M190 53Q236 93 330 68M196 74Q254 112 330 92"/>
+  </g>
+  <use href="#tower" transform="translate(160 9)"/>
+</svg>

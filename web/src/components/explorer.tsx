@@ -9,6 +9,7 @@ import { Applicant, Dimension, dimensions, distribution, labelsFor, percent, rev
 import { ErrorNotice, Modal } from "./shared";
 import type { Navigate } from "./workspace";
 import WorkspaceIcon from "./workspace-icon";
+import { AnnualTrend } from "./research-overview";
 
 const clear = { pg: null, within: null, group: null, year: null, focusId: null, sourceTab: null };
 const reset = { ...clear, dim: null, classId: null, set: null, job: null };
@@ -19,7 +20,7 @@ const empty: Applicant[] = [];
 const format = (n: number) => n.toLocaleString("zh-CN");
 type Correction = {application_id:string; dimension:Dimension; theme_ids:string[]};
 type Action = { kind: "classify" | "correct" | "report"; rows: Applicant[]; label: string; corrections?: Correction[]; version?:string };
-type Props = {project: Json; tab: string; navigate: Navigate};
+type Props = {project: Json; tab: string; navigate: Navigate; ask?: (conversationId: string | null) => void};
 type Library = {id: string; name: string; total: number; indexed: number; start: string; end: string; source?:string; license?:string};
 const pageSize = 25;
 const fieldLabels = {applicant:"申请人", ipc:"IPC 分类号", application_number:"申请号", publication_number:"公开号", start:"起始申请年", end:"截止申请年"};
@@ -34,7 +35,7 @@ function Libraries({items, choose}: {items: Library[]; choose: (item:Library)=>v
     </div>)}</section>;
 }
 
-export default function Explorer({project, tab, navigate}: Props) {
+export default function Explorer({project, tab, navigate, ask: openChat}: Props) {
   const params = useSearchParams();
   const [pending, setPending] = useState<URLSearchParams>();
   const query = pending || params, selection = query.get("set"), analysis = query.get("classId"), job = query.get("job");
@@ -144,10 +145,11 @@ export default function Explorer({project, tab, navigate}: Props) {
     finally { if(valid())setBusy(false); }
   }
   const source = {version:data?.version,scope:data?.scope,research_id:project.research_id,analysis_id:data?.analysis_id};
+  const fromOverview = query.get("sourceTab") === "overview";
   const freeze = (members:Applicant[],name:string) => post(base+"/explore",{
     ...source,parent:selection,ids:members.map(d=>d.id),label:name.slice(0,300),
     chart: selection && name===label && (within||tab!=="search") ? {
-      tab:within?query.get("sourceTab")||"evolution":tab,dimension:dim,group:selected?.key||"*",year,
+      tab:fromOverview ? (year ? "evolution" : "topic") : within ? query.get("sourceTab") || "evolution" : tab,dimension:dim,group:selected?.key||"*",year,
     } : undefined,
   });
   function analyze(members:Applicant[],name:string,next:string) {
@@ -181,7 +183,10 @@ export default function Explorer({project, tab, navigate}: Props) {
       const draft=store.drafts[key];
       if(draft?.reference || draft?.patents?.length || draft?.selection) throw Error("当前对话草稿已有引用，请先处理原草稿后再加入这组证据。");
       store.draft(key,{content:[draft?.content,"请核查「"+name+"」的 "+members.length+" 件申请，比较技术方法与应用场景，列出实际核查的申请号和原文依据。"].filter(Boolean).join("\n\n"),selection:{id:fixed.id,label:name,count:members.length},submissionKey:undefined});
-      navigate({view:"chat",conversation,research:project.research_id||null,version:null,anchor:null,message:null});
+      if (openChat) {
+        if (patent) { setDrawer([]); update({focusId:null}); }
+        openChat(conversation);
+      } else navigate({view:"chat",conversation,research:project.research_id||null,version:null,anchor:null,message:null});
     });
   }
   function execute(step:Action) {
@@ -253,7 +258,7 @@ export default function Explorer({project, tab, navigate}: Props) {
           <select name="mode" defaultValue={filters.mode||"auto"} aria-label="检索模式">{Object.entries(modes).map(([k,v])=><option value={k} key={k}>{v}检索</option>)}</select>
           <input type="search" name="q" defaultValue={filters.q||""} placeholder="输入技术描述、申请号、公开号或完整 IPC" aria-label="检索内容"/>
           <button className="btn primary" disabled={busy||data.historical}><WorkspaceIcon name="search" size={16}/>检索</button>
-          <button type="button" className="pc-link" onClick={()=>setAdvanced(!advanced)}>{advanced?"收起条件":"高级筛选"}</button>
+          <button type="button" className="pc-link" aria-expanded={advanced} onClick={()=>setAdvanced(!advanced)}>{advanced?"收起条件":"高级筛选"}</button>
         </div>
         <div className="pc-fields" hidden={!advanced}>{Object.entries(fieldLabels).map(([k,v])=>
           <label key={k}>{v}<input type={k==="start"||k==="end"?"number":"text"} name={k} defaultValue={filters[k]||""}/></label>)}</div>
@@ -270,7 +275,7 @@ export default function Explorer({project, tab, navigate}: Props) {
           {data.chart&&data.parent&&<button type="button" className="pc-link" onClick={()=>go({...clear,tab:data.chart.tab,dim:data.chart.dimension,
             set:data.parent,group:data.chart.group,year:data.chart.year||null,classId:data.analysis_id||null})}>回到原图 →</button>}
           {within&&<button className="pc-chip" type="button" onClick={()=>go({...clear})}>{label}　×</button>}
-          {within&&<button type="button" className="pc-link" onClick={()=>go({tab:query.get("sourceTab")||"evolution"})}>返回分析图 →</button>}
+          {within&&<button type="button" className="pc-link" onClick={()=>go({tab:query.get("sourceTab")||"evolution"})}>{fromOverview ? "返回研究概览" : "返回分析图"} →</button>}
         </div>
         {data.fallback_reason&&<p className="pc-alert">自动检索已回退到关键词 · {data.fallback_reason}。可保留原条件重试。</p>}
         {candidates&&items.length>=500&&<p className="pc-alert">仅展示相关度排序前 500 件候选，统计以候选集合为限。</p>}
@@ -280,7 +285,7 @@ export default function Explorer({project, tab, navigate}: Props) {
           form.requestSubmit();
         }}>保留条件，改用关键词检索</button>}
       </form>
-      <div className="pc-box"><div className="pc-between">
+      <div className="pc-box pc-results"><div className="pc-between">
         <div><h2>{within?"当前分组":selection?"检索结果":"全部申请"} · {format(rows.length)} 件</h2>
           <p>{marked.length?"已勾选 "+marked.length+" 件，可跨页选择":rows.length?(candidates?"候选 "+items.length+" 件 · ":"")+"本页 "+Math.min(pageSize,rows.length-(page-1)*pageSize)+" 件 · 点击标题查看单件":"可移除条件，或返回研究范围"}</p></div>
         {!!rows.length&&<div className="pc-actions"><button className="btn primary" disabled={busy||data.historical} onClick={()=>analyze(target,scopeLabel,"topic")}>分析{marked.length?"已选":"这"} {format(target.length)} 件{candidates&&!marked.length?"候选":""}</button>
@@ -332,6 +337,10 @@ export default function Explorer({project, tab, navigate}: Props) {
         <button className="pc-link" disabled={!toCheck.length||busy||data.historical} onClick={()=>analyze(toCheck,"三维已有归属，仍需核对候选","search")}>已有归属待核对 {toCheck.length} 件 →</button>
       </div>}
       {semantic&&classified+reviews<items.length&&<div className="pc-note">当前版本已处理 {classified+reviews} / {items.length} 件。待分类与待复核分开统计，部分覆盖时请勿据此推断技术趋势。{!data.analysis_id&&data.choices.length>0?" 请选择上方已完成的分类版本。":""}</div>}
+      {tab==="evolution" && years.length > 0 && <section className="pc-box annual-summary">
+        <div className="pc-between"><h2>年度申请量</h2><small>点击年份查看申请</small></div>
+        <AnnualTrend rows={years.filter(y => totals.has(y)).map(y => ({year:+y, count:totals.get(y)!}))} select={y=>drill("*",y)} />
+      </section>}
       {offices.length>1&&<p className="pc-note">
         {offices.map(g=>{const dates=[...g.years.keys()].sort();return g.label+" · "+dates[0]+"–"+dates.at(-1)+" 年 · "+g.rows.length+" 件"}).join("　")}
         {!years.some(y=>offices.every(g=>g.years.has(y)))&&"　各公开局没有共同覆盖的申请年，年度变化可能来自样本来源变化。"}

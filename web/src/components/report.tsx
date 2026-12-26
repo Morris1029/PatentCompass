@@ -7,18 +7,22 @@ import { useStore } from "@/lib/store";
 import { researchLabel, revisionLabel } from "@/lib/research";
 import { Empty, ErrorNotice, Modal, TaskCard } from "./shared";
 import type { Navigate } from "./workspace";
+import { ChevronDown, Download, Ellipsis, Maximize2, MessagesSquare, Minimize2 } from "lucide-react";
 
 const ReportEditor = dynamic(() => import("./report-editor"), { loading: () => <p className="notice" role="status">正在准备全文编辑器…</p>, ssr: false });
 
 const ReportComparison = dynamic(() => import("./report-comparison"), { loading: () => <p className="notice" role="status">正在准备版本对比…</p>, ssr: false });
 
-export default function Report({ project, navigate }: { project: Json; navigate: Navigate }) {
+export default function Report({ project, navigate, ask }: { project: Json; navigate: Navigate; ask?: (conversationId: string) => void }) {
   const params = useSearchParams(); const reportId = project.report_id;
   const { data: linkedVersion } = useReportVersion(reportId, params.get("version"));
   const researchId = linkedVersion?.research_id || params.get("research") || project.current_research_id;
   const { data: research, error: researchError } = useApi(researchId ? `/api/research-versions/${researchId}` : null);
   const [editingVersionId, setEditingVersionId] = useState<string>();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [editorTools, setEditorTools] = useState<HTMLDivElement | null>(null);
+  const collapsed = useStore(s => s.collapsed);
+  const collapse = useStore(s => s.collapse);
   const { data: researches, error: researchesError } = useApi<Page>(reportId ? `/api/reports/${reportId}/research-versions` : null);
   const [researchPages, setResearchPages] = useState<Page[]>([]); const [researchBusy, setResearchBusy] = useState(false);
   const researchDirectory = useRef(researches); researchDirectory.current = researches;
@@ -52,11 +56,24 @@ export default function Report({ project, navigate }: { project: Json; navigate:
   const currentId = research?.current_revision_id || research?.current_version_id || versions?.current_version_id || (!researchId ? project.current_report_version_id : undefined); const isCurrent = !!version && version.id === currentId;
   const contextProject = { ...project, ...research?.context, research_id: researchId, research_number: research?.number, current_report_version_id: currentId };
   useEffect(() => { setEditingVersionId(undefined); setEditorDirty(false); }, [researchId, params.get("version")]);
-  useEffect(() => { const anchor = params.get("anchor"); if (anchor && version) setTimeout(() => document.getElementById(`report-${anchor}`)?.scrollIntoView({ block: "center", behavior: "smooth" }), 500); }, [params, version]);
+  useEffect(() => {
+    const anchor = params.get("anchor");
+    if (!anchor || !version) return;
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById(`report-${anchor}`);
+      const cover = target?.matches(".report-document-title") && document.querySelector(".reader-cover");
+      (cover || target)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [params, version]);
   const adopt = async () => { if (!researchId) return; setBusy(true); try { await put(`/api/research-versions/${researchId}/adopt`, { expected_current_version_id: project.current_report_version_id }); setAdopting(false); await refresh(); setError(undefined); } catch (e) { setError(e); } finally { setBusy(false); } };
   const restore = async () => { if (!restoreTarget || !researchId) return; setBusy(true); try { const task = await post(`/api/research-versions/${researchId}/restore`, { revision_id: restoreTarget.id, expected_current_version_id: currentId, expected_adopted_version_id: project.current_report_version_id }); setRun(task.run_id); track(project.id, task.run_id); setRestoreTarget(undefined); setHistoryOpen(false); await refresh(); } catch (e) { setError(e); } finally { setBusy(false); } };
   const newResearch = async () => { if (!reportId || busy) return; setBusy(true); try { const result = await post(`/api/reports/${reportId}/research-versions`, { base_revision_id: version?.id || project.current_report_version_id }); await refresh(); navigate({ view: "chat", conversation: result.conversation_id, research: result.research_id, version: null, diff: null, anchor: null, message: null }); } catch (e) { setError(e); } finally { setBusy(false); } };
-  const openMain = async () => { if (!researchId) return; try { const conversationId = research?.main_conversation_id || version?.main_conversation_id || (await post(`/api/research-versions/${researchId}/conversation`)).conversation_id; navigate({ view: "chat", research: researchId, conversation: conversationId, version: null, diff: null, anchor: null, message: null }); } catch (e) { setError(e); } };
+  const showConversation = (conversationId: string) => {
+    if (ask) ask(conversationId);
+    else navigate({ view: "chat", research: researchId, conversation: conversationId, version: null, diff: null, anchor: null, message: null });
+  };
+  const openMain = async () => { if (!researchId) return; try { const conversationId = research?.main_conversation_id || version?.main_conversation_id || (await post(`/api/research-versions/${researchId}/conversation`)).conversation_id; showConversation(conversationId); } catch (e) { setError(e); } };
   const generate = async (ai: boolean) => {
     setBusy(true);
     try {
@@ -84,16 +101,21 @@ export default function Report({ project, navigate }: { project: Json; navigate:
   const applyTransfer = (pending: { conversationId: string; reference: Json; content?: string }) => {
     const key = `${project.id}:${pending.conversationId}`; const existing = useStore.getState().drafts[key];
     setDraft(key, { reference: pending.reference as { report_version_id: string; text: string }, ...(pending.content ? { content: [existing?.content, pending.content].filter(Boolean).join("\n\n") } : {}) });
-    setTransfer(undefined); navigate({ view: "chat", conversation: pending.conversationId, research: researchId, version: null, diff: null, anchor: null, message: null });
+    setTransfer(undefined); showConversation(pending.conversationId);
   };
   const completed = (result: Json) => { if (result.report_version_id && !result.file_id) { setEditingVersionId(undefined); setEditorDirty(false); setRun(undefined); navigate({ research: result.research_id || researchId || null, version: null, diff: null, anchor: null }); refresh(); } };
   return <section className="page wide report-workspace" aria-label="导航报告">
     {version ? <div className="reader-heading">
-      <h1>{research?.number ? `研究 V${research.number} · ` : ""}第 {version.number} 版</h1>
-      <button className="text-button" disabled={!researchId} onClick={openMain}>来源对话</button>
-      <button className="text-button" disabled={!currentId} onClick={() => setHistoryOpen(true)}>修改记录</button>
-      {compareSelection ? <button className="text-button" onClick={() => navigate({ diff: null })}>关闭比较</button> : <button className="text-button" aria-expanded={moreOpen} aria-controls="report-options" onClick={() => setMoreOpen(!moreOpen)}>更多{moreOpen ? " ▴" : " ▾"}</button>}
-      <button className="btn primary" disabled={editorDirty || busy} title={editorDirty ? "请先保存修改后导出" : undefined} onClick={exportWord}>导出 Word ↓</button>
+      <button className="text-button reader-focus" onClick={collapse} title={collapsed ? "退出专注阅读" : "专注阅读"} aria-label="专注阅读" aria-pressed={collapsed}>
+        {collapsed ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+      </button>
+      <button className="text-button reader-version" title="修改记录" aria-label={`第 ${version.number} 版，查看修改记录`} disabled={!currentId} onClick={() => setHistoryOpen(true)}>第 {version.number} 版<ChevronDown size={14} /></button>
+      <button className="text-button reader-origin" disabled={!researchId} onClick={openMain} aria-label="来源对话" title="来源对话"><MessagesSquare size={17} /><span>来源对话</span></button>
+      {compareSelection ? <button className="text-button" onClick={() => navigate({ diff: null })}>关闭比较</button> : <button className="text-button" aria-label="更多报告操作" title="研究版本、跨研究比较及其他操作" aria-expanded={moreOpen} aria-controls="report-options" onClick={() => setMoreOpen(!moreOpen)}><Ellipsis size={18} /></button>}
+      <div className="reader-tools" ref={setEditorTools} />
+      <button className="btn primary" disabled={editorDirty || busy} title={editorDirty ? "请先保存修改后导出" : undefined} onClick={exportWord}>
+        <Download size={16} />导出 Word
+      </button>
     </div> : <div className="section-head report-page-head"><div><span className="label">{research?.number ? `研究 V${research.number}${researchId === project.current_research_id ? " · 当前采用" : ""}` : research?.status === "draft" ? "新研究 · 尚未生成报告" : "项目报告"}</span><h1>导航报告</h1></div><div className="actions">{reportId ? <><button className="btn secondary" disabled={busy || !researchId} onClick={openMain}>来源对话 →</button><button className="btn primary" disabled={busy} onClick={newResearch}>开启新一轮研究</button></> : <><button className="btn secondary" disabled={busy || !project.dataset_version_id} onClick={() => generate(false)}>生成统计简报</button><button className="btn primary" disabled={busy || !project.dataset_version_id} onClick={() => generate(true)}>生成 AI 导航报告</button></>}</div></div>}
     {version?.selection_id && <div className="pc-report-link">本次修订引用了固定的专利集合 <button type="button" onClick={() => navigate({view: "workbench", tab: "search", research: version.research_id, set: version.selection_id, classId: null, pg: null, within: null, group: null, year: null, version: null, diff: null})}>查看原始申请 →</button></div>}
     <ErrorNotice error={error || versionsError || versionError || researchError || researchesError} />
@@ -106,6 +128,7 @@ export default function Report({ project, navigate }: { project: Json; navigate:
       {isCurrent && researchId !== project.current_research_id && <p className="notice">正在查看 {researchLabel(version)}。在此修改仅更新该研究，不会替换当前采用的报告。</p>}
       {compareSelection && (comparisonError ? <ErrorNotice error={comparisonError} /> : comparison ? <ReportComparison key={`${comparison.id}:${version.id}`} current={version} previous={comparison} projectId={project.id} navigate={navigate} /> : compareId ? <p className="notice" role="status">正在读取比较版本…</p> : <p className="notice">此版本为首版，没有父版本可比较。</p>)}
       <ReportEditor key={version.id} project={contextProject} version={version} currentId={currentId}
+        tools={editorTools} onHistory={() => setHistoryOpen(true)}
         editable={isCurrent || editingVersionId === version.id} chartIds={analysis?.data?.chart_ids || []}
         onDirty={dirty => { setEditorDirty(dirty); if (dirty) setEditingVersionId(version.id); }} onSaved={completed} onReference={enterMain} />
     </>}

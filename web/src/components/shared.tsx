@@ -6,6 +6,7 @@ import { useStore } from "@/lib/store";
 import { answerSegment, EMPTY_MESSAGE_STREAM, MessageStream, updateMessageStream } from "@/lib/message-stream";
 import { researchAssignmentChoice, researchLabel, requiresReportBlocks, withResearchContext, type ResearchAssignment } from "@/lib/research";
 import MessageMarkdown from "./message-markdown";
+import { CompassMark } from "./project-art";
 import ExecutionTrace from "./execution-trace";
 import ScopeEditor from "./scope-editor";
 import { analysisDestination, completedStudyPreview, conversationArtifacts } from "@/lib/conversation-artifacts";
@@ -36,7 +37,7 @@ export function DataTable({ rows, headings }: { rows: React.ReactNode[][]; headi
   return <div className="table-wrap"><table className="data-table"><thead><tr>{headings.map(heading => <th key={heading}>{heading}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}>{row.map((cell, i) => <td key={i}>{cell}</td>)}</tr>)}</tbody></table></div>;
 }
 export function AssistantMark() {
-  return <span className="assistant-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" strokeWidth="1.5"><circle cx="12" cy="12" r="9" /><path d="m15.8 8.2-2.2 5.4-5.4 2.2 2.2-5.4 5.4-2.2Z" fill="currentColor" strokeLinejoin="round" /><path d="M12 3v2m0 14v2M3 12h2m14 0h2" strokeLinecap="round" /></svg></span>;
+  return <span className="assistant-avatar" aria-hidden="true"><CompassMark size={23} /></span>;
 }
 function ReportResultCard({ report, navigate }: { report: Json; navigate?: Navigate }) {
   const initial = report.is_initial === true || (report.is_initial === undefined && !report.parent_id);

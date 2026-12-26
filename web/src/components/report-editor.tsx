@@ -1,6 +1,7 @@
 "use client";
 import { patentCitation } from "@/lib/patent-citation";
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Extension, Node as TiptapNode, mergeAttributes, type Editor, type JSONContent } from "@tiptap/core";
 import { EditorContent, NodeViewWrapper, ReactNodeViewRenderer, useEditor, type NodeViewProps } from "@tiptap/react";
 import { Plugin } from "@tiptap/pm/state";
@@ -13,6 +14,7 @@ import { useStore } from "@/lib/store";
 import { documentText, reportDraftKey, reportNodeTypes, reportOutline, sourceGroups, type DocumentNode } from "@/lib/report-document";
 import { EChart } from "./charts";
 import { ErrorNotice, Modal, TaskCard } from "./shared";
+import { History, List, SquarePen } from "lucide-react";
 import "./report-editor.css";
 
 type Selection = { ids: string[]; text: string };
@@ -115,8 +117,51 @@ function insertFigure(editor: Editor | null, figure: JSONContent) {
   else editor.chain().focus().insertContent(figure).run();
 }
 
-export default function ReportEditor({ project, version, currentId, editable, onDirty, onSaved, onReference, chartIds = [] }: {
+function jump(id: string) {
+  document.getElementById("report-" + id)?.scrollIntoView({ block: "start", behavior: "instant" });
+}
+
+function ReportOutline({ outline, sources, onHistory }: {
+  outline: ReturnType<typeof reportOutline>; sources: boolean; onHistory: () => void;
+}) {
+  const ref = useRef<HTMLElement>(null);
+  const [active, setActive] = useState("");
+  useEffect(() => {
+    const nav = ref.current!;
+    const sections = Array.from(nav.querySelectorAll("button[aria-controls]"), button =>
+      document.getElementById(button.getAttribute("aria-controls")!)).filter((node): node is HTMLElement => !!node);
+    const update = () => {
+      const top = nav.getBoundingClientRect().top + 10;
+      const current = sections.findLast(section => section.getBoundingClientRect().top <= top) || sections[0];
+      setActive(current?.id || "");
+    };
+    update();
+    window.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    return () => { window.removeEventListener("scroll", update); window.removeEventListener("resize", update); };
+  }, [outline, sources]);
+  useEffect(() => {
+    const nav = ref.current!;
+    const button = nav.querySelector<HTMLElement>("[aria-current]");
+    if (!button) return;
+    if (button.offsetTop < nav.scrollTop || button.offsetTop + button.offsetHeight > nav.scrollTop + nav.clientHeight)
+      nav.scrollTop = button.offsetTop - nav.clientHeight / 2;
+  }, [active]);
+  return <aside className="report-document-outline" aria-label="报告目录" ref={ref}>
+    <strong>报告目录</strong>
+    {outline.map(item => <button key={item.id} type="button" className={item.level === 1 ? "chapter" : ""}
+      style={{ paddingLeft: `${10 + (item.level - 1) * 12}px` }} aria-controls={`report-${item.id}`}
+      aria-current={active === "report-" + item.id ? "location" : undefined} onClick={() => jump(item.id)}>
+      <span>{item.level === 1 && item.title.startsWith("附录") ? "" : item.number}</span>{item.title}
+    </button>)}
+    {sources && <button type="button" aria-controls="report-sources" aria-current={active === "report-sources" ? "location" : undefined} onClick={() => jump("sources")}>参考来源</button>}
+    <button type="button" className="outline-history" onClick={onHistory}><History size={16} />修改记录</button>
+  </aside>;
+}
+
+export default function ReportEditor({ project, version, currentId, editable, onDirty, onSaved, onReference, chartIds = [], tools, onHistory }: {
   project: Json; version: Json; currentId: string; editable: boolean; onDirty: (dirty: boolean) => void;
+  tools: HTMLElement | null; onHistory: () => void;
   onSaved: (result: Json) => void; onReference: (selection: Selection, instruction?: string) => void; chartIds?: string[];
 }) {
   const key = reportDraftKey(project.id, version.research_id || "legacy", version.id);
@@ -215,7 +260,7 @@ export default function ReportEditor({ project, version, currentId, editable, on
   const saved = (result: Json) => { initial.current = editor?.getJSON() || doc; latest.current = { doc: initial.current, dirty: false };
     sessionStorage.removeItem(key);
     setDoc(initial.current); setPending(false); storeDraft(key, { content: "" }); onDirty(false); onSaved(result); };
-  const reference = (request?: string) => { if (dirty) { setError(new Error("请先保存正文修改，再将选中文字交给 Agent。")); return; } if (selection) { onReference(selection, request); setMode(undefined); } };
+  const reference = (request?: string) => { if (dirty) { setError(new Error("请先保存正文修改，再将选中文字交给 Agent。")); return; } if (selection) { onReference(selection, request); setSelection(undefined); setMode(undefined); } };
   const insertChart = async () => {
     try { const chart = await api(`/api/charts/${chartChoice}`); const assetId = `${chart.id}:${chart.version_id}`;
       setAssets(previous => ({ ...previous, [assetId]: chart })); insertFigure(editor, { type: "reportChart", attrs: {
@@ -239,21 +284,24 @@ export default function ReportEditor({ project, version, currentId, editable, on
     else insertFigure(editor, { type: "reportDiagram", attrs: { spec, caption: spec.title } });
     setMode(undefined);
   };
-  const outline = reportOutline(doc as DocumentNode);
-  const jump = (id: string) => document.getElementById("report-" + id)?.scrollIntoView({ block: "start", behavior: "instant" });
+  const outline = useMemo(() => reportOutline(doc as DocumentNode), [doc]);
+  const title = doc.content?.[0];
+  const lead = doc.content?.find(node => node.attrs?.id === "body-decision-1");
   if (!editor) return <p className="notice" role="status">正在准备全文编辑器…</p>;
   const button = (label: string, action: () => void, active = false, disabled = false) => <button type="button" key={label} className={active ? "active" : ""} title={label} aria-label={label} aria-pressed={active} disabled={!editable || pending || disabled} onMouseDown={event => event.preventDefault()} onClick={action}>{label}</button>;
   return <div className="report-editor">
-    {!editing ? <div className="report-readbar">
-      <select aria-label="跳转到章节" value="" onChange={event => jump(event.target.value)}>
-        <option value="" disabled>目录 · {outline.length} 节</option>
-        {outline.map(item => <option key={item.id} value={item.id}>{item.number}　{item.title}</option>)}
-      </select>
-      <span className="read-summary">{outline.length} 节　·　{groups.length} 份来源</span>
-      <span className="read-tip">{groups.length > 0 && "点击角标看原文，"}选中文字可回到对话追问</span>
-      {editable ? <button className="text-button" onClick={() => setEditing(true)}>编辑正文</button> : <span>历史版 · 只读</span>}
-    </div> : <div className="report-rich-toolbar" role="toolbar" aria-label="报告编辑工具">
-      <button type="button" disabled={dirty || pending} onClick={() => setEditing(false)}>返回阅读</button>
+    {tools && createPortal(<>
+      <label className="reader-jump"><List size={16} />目录
+        <select aria-label="跳转到章节" value="" onChange={event => jump(event.target.value)}>
+          <option value="" disabled>目录 · {outline.length} 节</option>
+          {outline.map(item => <option key={item.id} value={item.id}>{item.number}　{item.title}</option>)}
+          {!!groups.length && <option value="sources">参考来源</option>}
+        </select>
+      </label>
+      {editing ? <button type="button" className="btn secondary" disabled={dirty || pending} onClick={() => setEditing(false)}>返回阅读</button>
+        : editable ? <button className="btn secondary" aria-label="编辑正文" onClick={() => setEditing(true)}><SquarePen size={16} />编辑</button> : <span className="small muted">只读</span>}
+    </>, tools)}
+    {editing && <div className="report-rich-toolbar" role="toolbar" aria-label="报告编辑工具">
       <select aria-label="文字样式" disabled={!editable || pending} value={editor.isActive("heading") ? String(editor.getAttributes("heading").level) : "paragraph"}
         onChange={event => event.target.value === "paragraph" ? editor.chain().focus().setParagraph().run() : editor.chain().focus().setHeading({ level: Number(event.target.value) as 1 | 2 | 3 }).run()}>
         <option value="paragraph">正文</option><option value="1">一级标题</option><option value="2">二级标题</option><option value="3">三级标题</option>
@@ -283,13 +331,29 @@ export default function ReportEditor({ project, version, currentId, editable, on
     <ErrorNotice error={error} />
     {run && <TaskCard id={run} project={project} onResult={saved} />}
     {selection && <div className="report-selection-toolbar" role="toolbar" aria-label="所选文字操作"><span className="small">已选择 {selection.text.length} 字</span><button type="button" className="text-button" disabled={!editable || dirty} onMouseDown={event => event.preventDefault()} onClick={() => { setInstruction(""); setMode("ai"); }}>让 Agent 修改</button><button type="button" className="text-button" disabled={dirty} onMouseDown={event => event.preventDefault()} onClick={() => reference()}>引用到主对话</button>{dirty && <span className="small muted">请先保存修改</span>}</div>}
-    <div className="report-document-layout"><aside className="report-document-outline" aria-label="报告目录"><strong>目录</strong>{outline.map(item => <button key={item.id} type="button" style={{ paddingLeft: `${8 + (item.level - 1) * 12}px`, fontWeight: item.level === 1 ? 650 : 400 }} onClick={() => jump(item.id)}>{item.level === 1 && item.title.startsWith("附录") ? "" : `${item.number}　`}{item.title}</button>)}</aside>
+    <div className="report-document-layout">
+      <ReportOutline outline={outline} sources={!!groups.length} onHistory={onHistory} />
       <article className="report-paper report-continuous-paper" data-report-version={version.id} data-template={version.content.layout?.template_version}
         onMouseDownCapture={e => { if ((e.target as HTMLElement).closest("[data-source-id]")) e.preventDefault(); }}
-        onClickCapture={showSource} onKeyDownCapture={e => { if (e.key === "Enter" || e.key === " ") showSource(e); }}
-        style={{ fontSize: `${version.content.layout?.body_font_pt || 10.5}pt` }}>
+        onClickCapture={showSource} onKeyDownCapture={e => { if (e.key === "Enter" || e.key === " ") showSource(e); }}>
+        {!editing && title?.type === "reportTitle" && <header className="reader-cover">
+          <span>专利导航报告</span>
+          <h1>{documentText(title as DocumentNode)}</h1>
+          <div className="report-cover-meta">{project.research_number && `研究 V${project.research_number}　·　`}{outline.length} 节　·　{groups.length} 份来源<span>选中文字可追问</span></div>
+          {lead && <div className="report-lead">
+            <strong>评审要点</strong>
+            <p onMouseUp={event => {
+              const range = window.getSelection();
+              setSelection(range && !range.isCollapsed && event.currentTarget.contains(range.anchorNode) && event.currentTarget.contains(range.focusNode)
+                ? { ids: ["body-decision-1"], text: range.toString().slice(0, 20000) } : undefined);
+            }}>{lead.content?.filter(node => node.type !== "citation").map(node => documentText(node as DocumentNode))}</p>
+            {lead.content?.filter(node => node.type === "citation").map((node, index) =>
+              <button key={index} className="report-citation" data-source-id={node.attrs?.source_id} aria-label={`查看来源 ${node.attrs?.label}`}>{node.attrs?.label}</button>)}
+            <button type="button" className="text-button" onClick={() => jump("body-decision-1")}>定位原文 →</button>
+          </div>}
+        </header>}
         <FigureContext.Provider value={{ assets, editDiagram, enlarge: setEnlarged }}><EditorContent editor={editor} /></FigureContext.Provider>
-        {!!groups.length && <section className="report-source-list"><h2>参考来源</h2>
+        {!!groups.length && <section className="report-source-list" id="report-sources"><h2>参考来源</h2>
           <p className="muted">{groups.length} 份来源 · {references.length} 条原文记录。同一来源的不同段落可分别查看。</p>
           {groups.map(group => <p key={group[0].source_id}>
             {group.map(item => <button key={item.source_id} type="button" className="text-button" data-source-id={item.source_id}

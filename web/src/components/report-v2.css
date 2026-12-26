@@ -1,0 +1,153 @@
+/* Reader is sized by its own column, including while the assistant is open. */
+.pc-v2 .page.report-workspace {
+  --reader-top: var(--workspace-header-height);
+  --reader-bar: 60px;
+  --reader-offset: calc(var(--reader-top) + var(--reader-bar));
+  container: report / inline-size;
+  width: 100%; max-width: none; min-width: 0; margin: 0; padding: 0 0 64px;
+  background: white; color: #192628;
+}
+.pc-v2 .report-workspace > :not(.reader-heading, .report-editor, dialog) { margin-inline: 4cqw; }
+.pc-v2 .report-page-head { padding-top: 30px; gap: 15px; flex-wrap: wrap; }
+.pc-v2 .reader-heading {
+  position: sticky; top: var(--reader-top); z-index: 7;
+  display: flex; align-items: center; flex-wrap: nowrap; min-height: var(--reader-bar);
+  gap: 10px; padding: 10px clamp(18px, 3cqw, 46px); background: white;
+  border-bottom: 1px solid var(--pc-line);
+}
+.pc-v2 .reader-heading :is(.text-button, .reader-jump, .btn) {
+  display: inline-flex; justify-content: center; align-items: center; gap: 6px;
+  white-space: nowrap; line-height: 1.5; font-size: 13.5px;
+}
+.pc-v2 .reader-heading :is(.text-button, .reader-jump) {
+  color: #68777b; padding: 6px; border-radius: 8px; font-weight: 500;
+}
+.pc-v2 .reader-heading :is(.text-button, .reader-jump):hover { color: var(--pc-green); background: #edf4f2; }
+.pc-v2 .reader-heading .reader-origin { margin-left: auto; }
+.pc-v2 .reader-heading .reader-tools { display: contents; }
+.pc-v2 .reader-heading .reader-jump { display: none; position: relative; order: -1; }
+.pc-v2 .reader-jump:focus-within { outline: 2px solid var(--pc-green); }
+.pc-v2 .reader-jump select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.pc-v2 .reader-heading .reader-focus { order: -2; }
+.pc-v2 .reader-heading ~ #report-options:not([hidden]) {
+  position: sticky; top: var(--reader-offset); z-index: 7; background: white;
+  box-shadow: 0 10px 24px #19332f0c; padding: 0 16px 14px; max-height: 58dvh; overflow-y: auto;
+}
+.pc-v2 .report-version-toolbar label { flex-wrap: wrap; min-width: 0; }
+.pc-v2 .report-version-toolbar select { max-width: min(245px, 70cqw); }
+.pc-v2 .report-editor .report-rich-toolbar {
+  position: sticky; top: var(--reader-offset); z-index: 6; margin: 0;
+  padding: 8px 3cqw; border: 0; border-bottom: 1px solid var(--pc-line); border-radius: 0;
+  max-height: 28dvh; overflow: auto;
+}
+.pc-v2 .report-editor .report-selection-toolbar {
+  position: fixed; top: auto; bottom: 24px; inset-inline: 0; margin: 0 auto; z-index: 9;
+  padding: 8px 15px; border-radius: 12px; gap: 14px; max-width: calc(100vw - 24px);
+}
+.pc-v2 .report-editor .report-selection-toolbar button { color: var(--pc-green); font-weight: 550; }
+.pc-v2 .report-document-layout {
+  display: grid; grid-template-columns: 196px minmax(0, 1fr); align-items: start;
+  max-width: 1200px; margin: 0 auto; gap: clamp(28px, 4.6cqw, 64px); padding: 38px 4cqw 8px;
+}
+.pc-v2 .report-editor .report-document-outline {
+  display: block; position: sticky; top: calc(var(--reader-offset) + 32px);
+  max-height: calc(100dvh - var(--reader-offset) - 54px); padding: 0 6px 4px 0;
+  scrollbar-width: thin; scrollbar-color: #d7e3e0 transparent;
+}
+.pc-v2 .report-editor:has(.report-rich-toolbar) .report-document-outline {
+  top: calc(var(--reader-offset) + 124px); max-height: calc(100dvh - var(--reader-offset) - 146px);
+}
+.pc-v2 .report-document-outline strong { font-size: 13px; margin: 0 0 14px; color: #68777b; }
+.pc-v2 .report-document-outline button {
+  display: flex; align-items: baseline; gap: 9px; border-left: 2px solid var(--pc-line);
+  padding: 8px 6px 8px 10px; border-radius: 0 7px 7px 0; font-size: 13px;
+  color: #536263; line-height: 1.5; justify-content: flex-start;
+}
+.pc-v2 .report-document-outline button span { font-size: 12px; color: #7d8b8e; flex: none; }
+.pc-v2 .report-document-outline .chapter { padding-block: 10px; font-weight: 550; }
+.pc-v2 .report-document-outline .outline-history {
+  border-left: 0; border-top: 1px solid var(--pc-line); border-radius: 0;
+  margin-top: 16px; padding-top: 14px; align-items: center;
+}
+.pc-v2 .report-document-outline button:hover { background: #f3f7f6; }
+.pc-v2 .report-document-outline [aria-current] {
+  background: #eef8f5; color: #06695e; border-left-color: var(--pc-green); font-weight: 600;
+}
+.pc-v2 .report-document-outline [aria-current] span { color: inherit; }
+.pc-v2 .report-editor .report-continuous-paper {
+  width: 100%; min-width: 0; max-width: 760px; margin: 0 auto; padding: 0;
+  border: 0; border-radius: 0; box-shadow: none; font-size: 16px;
+}
+.pc-v2 .reader-cover { margin-bottom: 30px; overflow-wrap: anywhere; }
+.pc-v2 .reader-cover > span { display: flex; align-items: center; gap: 8px; color: var(--pc-green); font-size: 13px; font-weight: 600; letter-spacing: .13em; }
+.pc-v2 .reader-cover > span::before { content: ""; width: 26px; height: 2px; background: var(--pc-green); }
+.pc-v2 .reader-cover h1, .pc-v2 .report-rich-document .report-document-title {
+  font: 700 clamp(25px, 3.2cqw, 34px)/1.5 "Noto Serif SC", "Songti SC", SimSun, serif;
+  color: #192628; text-wrap: balance; margin: 13px 0 12px; letter-spacing: -.02em;
+}
+.pc-v2 .reader-cover ~ div .report-document-title { display: none; }
+.pc-v2 .report-cover-meta { font-size: 13px; color: #68777b; }
+.pc-v2 .report-cover-meta span { margin-left: 18px; display: inline-block; }
+.pc-v2 .report-lead { margin: 27px 0 0; padding: 17px 22px; border-left: 3px solid #35af98; background: #f1f9f6; border-radius: 0 11px 11px 0; }
+.pc-v2 .report-lead strong { font-size: 14px; color: #06695e; }
+.pc-v2 .report-lead p { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; margin: 6px 0; font-size: 15px; color: #303e41; line-height: 1.9; }
+.pc-v2 .report-lead .text-button { font-size: 13px; }
+.pc-v2 .report-lead .report-citation { vertical-align: baseline; margin-right: 8px; }
+.pc-v2 .report-rich-document { color: #303e41; line-height: 2; }
+.pc-v2 .report-rich-document > p { font: inherit; line-height: 2; letter-spacing: .014em; text-indent: 0; margin: 10px 0; }
+.pc-v2 .report-rich-document > :is(h1, h2, h3, h4):not(.report-document-title) { font-family: inherit; color: #192628; font-weight: 620; line-height: 1.5; }
+.pc-v2 .report-rich-document > h1:not(.report-document-title) { margin: 36px 0 13px; font-size: 22px; }
+.pc-v2 .report-rich-document > h2 { margin: 22px 0 9px; font-size: 17px; }
+.pc-v2 .report-rich-document [data-report-number]::before { font-size: .85em; color: var(--pc-green); font-weight: 550; }
+.pc-v2 .report-editor :is([data-report-block], .report-source-list) { scroll-margin-top: calc(var(--reader-offset) + 28px); }
+.pc-v2 .report-editor:has(.report-rich-toolbar) .report-rich-document [data-report-block] { scroll-margin-top: calc(var(--reader-offset) + 120px); }
+.pc-v2 .report-citation { font-family: inherit; display: inline-block; vertical-align: super; border: 0; background: #daf0e9; line-height: 18px; padding: 0 4px; margin-inline: 2px; }
+.pc-v2 .report-source-list p { margin: 0; padding: 11px 0; border-top: 1px solid var(--pc-line); }
+.pc-v2 .report-source-list .muted { border: 0; }
+.pc-v2 .report-editor .report-source-list p:not(.muted) { padding-left: 0; text-indent: 0; }
+.pc-v2 .app-modal:has(.source-original, .patent-detail, .report-history-list) {
+  margin: 0 0 0 auto; width: min(510px, 100vw); height: 100dvh; max-height: 100dvh;
+  max-width: 100vw; border: 0; border-radius: 0; overflow-wrap: anywhere;
+}
+.pc-v2 .app-modal:has(.source-original, .patent-detail, .report-history-list)::backdrop { background: #0c212b40; backdrop-filter: blur(2px); }
+.pc-v2 .report-history-item { flex-direction: column; gap: 10px; }
+.pc-v2 .report-history-item .actions { flex: auto; justify-content: flex-start; margin: 0; flex-wrap: wrap; }
+.pc-v2 .source-original, .pc-v2 .patent-detail { font-size: 14px; line-height: 1.95; }
+.pc-v2 .source-original .source-locator { font-size: 13px; }
+.pc-v2 .patent-detail h3 { margin-bottom: 10px; font-size: 18px; line-height: 1.6; }
+.pc-v2 .patent-detail .data-table { width: 100%; min-width: 0; }
+.pc-v2 .patent-detail .data-table td { overflow-wrap: anywhere; white-space: normal; padding: 10px 0; border: 0; border-bottom: 1px solid var(--pc-line); }
+.pc-v2 .patent-detail .data-table td:first-child { color: #68777b; width: 78px; }
+.pc-v2 .patent-detail .data-table thead { display: none; }
+.pc-v2 .patent-detail .actions { position: sticky; bottom: 0; background: white; border-top: 1px solid var(--pc-line); justify-content: flex-end; padding: 14px 0; }
+@media (max-width: 860px) {
+  .pc-v2 .reader-heading .reader-focus { display: none; }
+}
+@container report (max-width: 900px) {
+  .pc-v2 .report-document-layout { display: block; padding-block: 28px; }
+  .pc-v2 .report-editor .report-document-outline { display: none; }
+  .pc-v2 .reader-heading .reader-jump { display: inline-flex; }
+}
+@container report (max-width: 610px) {
+  .pc-v2 .reader-heading { gap: 5px; padding: 9px 12px; }
+  .pc-v2 .reader-heading :is(.text-button, .reader-jump) { gap: 4px; padding: 5px 4px; font-size: 12px; }
+  .pc-v2 .reader-heading .btn { font-size: 12px; padding: 0 9px; gap: 4px; }
+  .pc-v2 .reader-heading .reader-focus, .pc-v2 .reader-origin span { display: none; }
+  .pc-v2 .report-document-layout { padding: 24px 20px; }
+  .pc-v2 .report-editor .report-continuous-paper { font-size: 15px; }
+  .pc-v2 .reader-cover h1 { font-size: 23px; }
+  .pc-v2 .report-lead { padding: 14px 16px; margin-top: 20px; }
+  .pc-v2 .report-rich-document > h1:not(.report-document-title) { font-size: 19px; margin-top: 23px; }
+  .pc-v2 .report-editor .report-selection-toolbar { gap: 8px; bottom: 16px; }
+  .pc-v2 .report-editor .report-selection-toolbar > span:first-child { display: none; }
+}
+@container report (max-width: 440px) {
+  .pc-v2 .reader-heading .btn svg, .pc-v2 .reader-heading .reader-jump svg { display: none; }
+  .pc-v2 .reader-heading { gap: 3px; padding-inline: 8px; }
+  .pc-v2 .reader-heading .btn { padding-inline: 6px; }
+}
+@media print {
+  .pc-v2 .report-editor .report-document-outline, .pc-v2 .reader-heading,
+  .pc-v2 .report-editor :is(.report-selection-toolbar, .report-rich-toolbar) { display: none; }
+  .pc-v2 .report-document-layout { display: block; }
+}
