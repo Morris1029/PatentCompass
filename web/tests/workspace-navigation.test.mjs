@@ -131,6 +131,13 @@ test("entering the workbench from a report retains its research and clears repor
   for (const key of ["version", "diff", "anchor"]) assert.equal(query.get(key), null);
 });
 
+test("the header opens the active research report without stale comparison or conversation", () => {
+  const query = clickSection("project=project&view=workbench&research=older&conversation=c&version=revision&diff=previous", "查看报告");
+  assert.equal(query.get("view"), "report");
+  assert.equal(query.get("research"), "older");
+  for (const key of ["conversation", "version", "diff"]) assert.equal(query.get(key), null);
+});
+
 test("the promoted report entry retains the original adopted-report navigation", () => {
   const query = clickSection("project=project&view=workbench&research=older-research&version=revision&diff=previous", "导航报告");
   assert.equal(query.get("view"), "report");

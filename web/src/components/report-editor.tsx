@@ -339,7 +339,7 @@ export default function ReportEditor({ project, version, currentId, editable, on
         {!editing && title?.type === "reportTitle" && <header className="reader-cover">
           <span>专利导航报告</span>
           <h1>{documentText(title as DocumentNode)}</h1>
-          <div className="report-cover-meta">{project.research_number && `研究 V${project.research_number}　·　`}{outline.length} 节　·　{groups.length} 份来源<span>选中文字可追问</span></div>
+          <div className="report-cover-meta">{project.research_number && `研究 V${project.research_number}　·　`}{outline.length} 节{groups.length > 0 && `　·　${groups.length} 份引用来源`}<span>选中文字可追问</span></div>
           {lead && <div className="report-lead">
             <strong>评审要点</strong>
             <p onMouseUp={event => {

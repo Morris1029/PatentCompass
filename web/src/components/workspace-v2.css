@@ -152,6 +152,7 @@
   .pc-v2 .pc-brand .mobile-close { display: grid; }
   .pc-v2 .pc-collapse { display: none; }
   .pc-v2 .pc-topbar { height: 56px; padding: 0 15px 0 52px; gap: 8px; }
+  .pc-report-entry span { display: none; }
   .pc-topbar :is(.pc-scope,.pc-version), .pc-switch summary svg:first-child { display: none; }
   .pc-v2 .pc-topbar .btn { padding: 0 10px; font-size: 13px; }
   .pc-switch summary { font-size: 14px; gap: 6px; }

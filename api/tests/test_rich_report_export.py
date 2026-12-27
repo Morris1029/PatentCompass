@@ -63,6 +63,41 @@ def test_navigation_typography_and_references_distinguish_application_and_public
     assert "公开日期未载明" in patent_reference({"application_date": "2000-01-01"})
 
 
+def test_print_heatmap_preserves_units_nonzero_bounds_and_piecewise_labels():
+    from patentcompass_core.rich_rendering import _print_option
+    percent = {"min": 50, "max": 90, "text": ["90%", "50%"], "textStyle": {"color": "red"}}
+    segments = {"type": "piecewise", "pieces": [{"gte": 50, "label": "达标"}]}
+    for scale in [percent, segments, [percent, segments]]:
+        snapshot = {"xAxis": {"type": "category"}, "yAxis": {"type": "category"},
+                    "series": [{"type": "heatmap"}], "visualMap": scale}
+        original = deepcopy(snapshot)
+        printed = _print_option(snapshot)["visualMap"]
+        for before, after in zip(scale if isinstance(scale, list) else [scale],
+                                 printed if isinstance(printed, list) else [printed], strict=True):
+            assert after == {**before, "calculable": False,
+                             "textStyle": {**before.get("textStyle", {}), "fontSize": 18}}
+        assert snapshot == original
+
+
+def test_statistical_findings_follow_fixed_scope_ties_and_empty_groups():
+    from patentcompass_core.reports import build_report_content
+
+    snapshot = {"project_name": "合成水处理", "analysis_id": "water",
+                "scope": {"fixed_selection": {"count": 4}}, "selection_origin": {"label": "过滤"},
+                "summary": {"application_count": 4, "yearly": [{"year": 2020, "count": 2}, {"year": 2021, "count": 2}]},
+                "sources": [], "charts": [], "evidence": [], "representatives": []}
+    blocks = build_report_content(snapshot)["blocks"]
+    text = "".join(b.get("text", "") for b in blocks)
+    assert "固定申请集合（过滤）" in text and "2020、2021各有 2 件，并列最多" in text
+    assert text.count("缺少可统计的分组记录") == 2
+    assert not any(b["type"] == "table" and not b["rows"] for b in blocks)
+    snapshot["summary"]["ipc"] = [{"code": "F28D1/00", "count": 4}]
+    snapshot["charts"] = [{"kind": "ipc"}]
+    single = build_report_content(snapshot)["blocks"]
+    assert any(b.get("rows") == [["F28D1/00", "4"]] for b in single)
+    assert all(b["type"] != "chart" for b in single)
+
+
 def test_print_labels_preserve_chart_snapshot():
     from patentcompass_core.rich_rendering import _print_option
     snapshot = {"xAxis": {"type": "category", "data": ["技术一", "技术二"]}, "yAxis": {"type": "value"},

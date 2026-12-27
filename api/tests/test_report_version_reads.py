@@ -12,9 +12,24 @@ import pytest
 from sqlalchemy import event
 
 from app.main import create_app
-from app.models import Project, Report, ReportVersion, ResearchVersion
+from app.models import AnalysisResult, Project, Report, ReportVersion, ResearchVersion
 from app.report_service import generate_report
-from test_reports import report_analysis
+from test_api import confirm, run
+from test_exploration_search_scope import api_dataset
+
+
+@pytest.fixture
+def project(db_session, api_dataset):
+    return db_session.get(Project, api_dataset["project"]["id"])
+
+
+@pytest.fixture
+def report_analysis(client, project, db_session):
+    confirm(client, {"id": project.id, "scope_version_id": project.scope_version_id})
+    task = run(client, project.id, "analyze", semantic_mode="off")
+    assert task["status"] == "succeeded", task
+    db_session.refresh(project)
+    return db_session.get(AnalysisResult, task["result"]["analysis_id"])
 
 
 @pytest.fixture

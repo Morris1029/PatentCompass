@@ -79,11 +79,64 @@ def _draft_step(ctx, draft_id, key, callback):
     return result
 
 
+def _small_sample_records(records, basis):
+    """Include a complete, bounded reading set when ranking misses other languages."""
+    total = basis["summary"]["application_count"]
+    if not len(records) < total <= 12:
+        return records
+    frozen = {}
+    for item in basis["evidence"]:
+        row = item["content"]
+        if item["kind"] == "patent" and row.get("application_number") and row.get("abstract"):
+            frozen[row["application_number"]] = {k: row.get(k) for k in (
+                "title", "abstract", "applicants", "application_date")}
+    if len(frozen) != total or not records.keys() <= frozen.keys():
+        return records
+    # Bound extra prompt size by bytes as well as number of documents. Keep
+    # legacy tiny sets intact and never silently truncate an individual quote.
+    missing = sorted(frozen.keys() - records.keys())
+    if total > 3 and sum(len(str(value).encode("utf-8")) for n in missing
+                         for value in frozen[n].values()) > 12000:
+        return records
+    return {**records, **{n: frozen[n] for n in missing}}
+
+
+def _verify_frozen_basis(facts, basis):
+    """Cross-check independently prepared counts before spending any writing tokens."""
+    from app.navigation_chapters import verified_charts
+    summary = basis["summary"]
+    if (facts["total"] != summary["application_count"] or not basis.get("selection_sha256")
+            or facts.get("selection_sha256") != basis["selection_sha256"]):
+        raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "精读与分析的申请集合不一致，请按当前研究范围重新分析后生成报告")
+    verified_charts(basis)
+    if "yearly" in summary:
+        years = {str(row["year"]): row["count"] for row in summary["yearly"]}
+        if years != {str(k): v for k, v in facts["yearly"].items()}:
+            raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "年度统计与分析快照不一致，请重新分析后生成报告")
+
+
+def _check_citations(sections, basis):
+    """A saved or resumed paragraph must still have its exact title or abstract in the draft."""
+    originals = {e["content"]["application_number"]: e["content"] for e in basis["evidence"]
+                 if e["kind"] == "patent" and e.get("application_id") and e["content"].get("application_number")}
+    for kind, paragraphs in sections.items():
+        for position, item in enumerate(paragraphs, 1):
+            for ref in item.get("evidence", []):
+                row = originals.get(ref["number"], {})
+                field = ref.get("field")
+                quote = " ".join((ref.get("quote") or "").split())
+                if (field not in {"title", "abstract"} or not quote
+                        or quote not in " ".join((row.get(field) or "").split())):
+                    raise AppError(409, "REPORT_EVIDENCE_MISMATCH",
+                                   f"第 {position} 段引文与冻结原文不一致，请核对分析版本后重新生成。",
+                                   {"section": kind, "paragraph": position})
+
+
 def _author(ctx, state, draft_id, basis, saved_outline=None):
     source = _source(ctx, state)
-    if (source["facts"]["total"] != basis["summary"]["application_count"]
-            or source["facts"].get("selection_sha256") != basis.get("selection_sha256")):
-        raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "精读与分析的申请集合不一致，请按当前研究范围重新分析后生成报告")
+    _verify_frozen_basis(source["facts"], basis)
+    source["research_goal"] = str((basis.get("scope") or {}).get("goal") or "")[:500]
+    source["records"] = _small_sample_records(source["records"], basis)
     plans = (basis.get("views", {}).get("roadmap", {}).get("data") or {}).get("items", [])
     if state["route"].get("complete_study"):
         # Read the saved supporting and opposing records even when retrieval terms were in another language.
@@ -121,8 +174,9 @@ def _author(ctx, state, draft_id, basis, saved_outline=None):
         elif name == "landscape":
             section["title"] = "申请人比较与技术个案"
         sections[name] = body
-        if name == "decision":
-            prior[name] = body[0]["text"]
+        if name in {"decision", "comparison", "challenge"}:
+            prior[name] = body[0 if name == "decision" else -1]["text"]
+    _check_citations(sections, basis)
     _progress(ctx, state, "review", len(sections), "逐段复核技术事实、反例与行动建议")
     review_key = next((key for key, value in saved.items()
                        if key.startswith("writer_review_") and "changes" in value), None)
@@ -130,6 +184,7 @@ def _author(ctx, state, draft_id, basis, saved_outline=None):
         review_key = "writer_review_" + str(sum(k.startswith("writer_review_") for k in saved))
     review = _draft_step(ctx, draft_id, review_key, lambda: writer.review(ctx, source, outline, sections))
     sections = writer.apply_review(sections, review["changes"], source["facts"], source["records"])
+    _check_citations(sections, basis)
     body = writer.compose(state["findings"], outline, basis, sections, source["records"])
     # Resume existing drafts with the original section IDs and order.
     if not saved_outline or saved_outline["sections"][0]["id"] == "overview":

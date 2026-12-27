@@ -55,7 +55,8 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
       source_id: analysis.analysis_id, direction_id: directionId });
   };
   const [runError, setRunError] = useState<unknown>(); const [working, setWorking] = useState(false);
-  const submission = useRef<{ key: string; semantic: boolean | "strategy"; busy: boolean } | undefined>(undefined);
+  const [statisticsRun, setStatisticsRun] = useState<string>();
+  const submission = useRef<{ key: string; semantic: boolean | "strategy" | "statistics"; busy: boolean } | undefined>(undefined);
   const [correction, setCorrection] = useState(false);
   const [correctionRun, setCorrectionRun] = useState<string>(); const [correcting, setCorrecting] = useState(false);
   const { data: correctionTask, error: correctionTaskError } = useApi(correctionRun ? `/api/runs/${correctionRun}` : null, task => terminal(task?.status) ? 0 : 1500);
@@ -75,12 +76,20 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
   const graph = graphs.includes(chartKey)?chartKey:graphs[0];
   const inspect = (target:string) => navigate({tab:target,set:current?.selection_id||null,classId:current?.semantic?current.id:null,
     dim:target==="subjects"?(perspective==="geography"?"countries":"applicants"):current?.semantic?"methods":null,within:null,year:null,group:null,focusId:null,pg:null,job:null,sourceTab:null,searchScope:"research"});
-  const start = async (semantic: boolean | "strategy" = false) => {
+  const start = async (semantic: boolean | "strategy" | "statistics" = false) => {
     if (submission.current?.busy) return;
     if (!submission.current || submission.current.semantic !== semantic) submission.current = { key: crypto.randomUUID(), semantic, busy: false };
     submission.current.busy = true;
     setWorking(true); setRunError(undefined);
     try {
+      if (semantic === "statistics") {
+        if (project.research_id || project.current_research_id) return;
+        const task = await post("/api/projects/" + project.id + "/runs", { action: "analyze", semantic_mode: "off" }, submission.current.key);
+        setStatisticsRun(task.run_id);
+        track(project.id, task.run_id);
+        submission.current = undefined;
+        return;
+      }
       const task = await startAnalysisConversation({ ...project, id: project.id, conversation_id: params.get("conversation") }, semantic, submission.current.key, post);
       track(project.id, task.run_id); await refresh();
       navigate({ view: "chat", conversation: task.conversation_id, research: project.research_id || null, message: task.message_id || null, version: null, diff: null, anchor: null, analysis_id: null, patent: null, chart_id: null });
@@ -146,14 +155,18 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
             {strategyView ?
               <button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>{analysisId&&analysisId!==project.current_analysis_id?"按研究范围生成布局计划":"生成布局计划"}</button> :
               <button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>{working ? "提交中…" : analysisId ? "重算统计" : "生成态势分析"}</button>}
+            {!strategyView && !project.research_id && !project.current_research_id && project.dataset_version_id &&
+              <button className="btn secondary" disabled={working} onClick={() => start("statistics")}>仅统计（无需模型）</button>}
             <details className="wb-run"><summary>更多分析</summary><div className="pc-box">
-              <p>当前研究范围 {history?.scope_application_count??"—"} 件。任务由研究对话发起。</p>
+              <p>当前研究范围 {history?.scope_application_count??"—"} 件。布局计划与语义分析通过研究对话发起。</p>
               {strategyView ? <button className="pc-link" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>统计分析</button> :
                 <button className="pc-link" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>按研究范围生成布局计划</button>}
               <button className="pc-link" disabled={working || !project.dataset_version_id} onClick={() => start(true)}>{working ? "提交中" : "完整语义分析（可选）"}</button>
             </div></details>
           </div>
         </div>
+        {statisticsRun && <TaskCard key={statisticsRun} id={statisticsRun} project={project}
+          onResult={result => { if (result.analysis_id) switchResult(result.analysis_id); }} />}
         <div className="pc-context">
           {analysisId && <strong>{adopted ? "当前" : "正在查看 · "}{selected ? resultName(selected) : "研究成果"}</strong>}
           {selected && <span>{selected.count} 件专利 · {selected.plan_count} 项布局计划</span>}
@@ -281,7 +294,7 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
   const filters = Object.entries(scopeLabels).filter(([key]) => scope[key] != null && scope[key] !== "").map(([key, label]) => [
     label, key === "fixed_selection" ? `${scope.fixed_selection.count.toLocaleString("zh-CN")} 件申请，其他筛选条件在此集合内生效。` : scope[key],
   ]);
-  const upload = async (file?: File) => { if (!file) return; try { setError(undefined); const body = new FormData(); body.append("file", file); body.append("project_id", project.id); if (project.research_id) body.append("research_id", project.research_id); if (merge && project.dataset_version_id) body.append("base_dataset_version_id", project.dataset_version_id); const result = await post("/api/datasets/imports", body); if (result.run_id) { setRun(result.run_id); track(project.id, result.run_id); } if (result.dataset_version_id) setSelection(result.dataset_version_id); await refresh(); } catch (e) { setError(e); } finally { if (fileInput.current) fileInput.current.value = ""; } };
+  const upload = async (file?: File) => { if (!file) return; try { setError(undefined); const body = new FormData(); body.append("file", file); body.append("name", file.name.replace(/\.xlsx$/i, "").trim().slice(0, 300) || "专利数据"); body.append("project_id", project.id); if (project.research_id) body.append("research_id", project.research_id); if (merge && project.dataset_version_id) body.append("base_dataset_version_id", project.dataset_version_id); const result = await post("/api/datasets/imports", body); if (result.run_id) { setRun(result.run_id); track(project.id, result.run_id); } if (result.dataset_version_id) setSelection(result.dataset_version_id); await refresh(); } catch (e) { setError(e); } finally { if (fileInput.current) fileInput.current.value = ""; } };
   const bind = async () => { try { await put(`/api/projects/${project.id}/datasets`, { expected_revision: project.revision, dataset_version_ids: [selection], ...(project.research_id ? { research_id: project.research_id } : {}) }); await refresh(); setConfirm(false); setError(undefined); } catch (e) { setError(e); } };
   const [material, setMaterial] = useState<Json>();
   return <>

@@ -19,8 +19,12 @@ from .reports import DEFAULT_REPORT_LAYOUT, patent_reference
 def _print_option(snapshot):
     # ECharts renders a wide desktop canvas that Word scales down to the text width.
     option = deepcopy(snapshot)
-    if option.get("series") and option["series"][0].get("type") == "sankey":
-        option["title"]["textStyle"] = {"fontSize": 26}
+    # Unfamiliar ECharts layouts keep their frozen configuration.
+    if (not isinstance(option.get("series"), list)
+            or any(not isinstance(option.get(key, {}), dict) for key in ("title", "grid", "xAxis", "yAxis"))):
+        return option
+    if option["series"] and option["series"][0].get("type") == "sankey":
+        option.setdefault("title", {}).setdefault("textStyle", {})["fontSize"] = 26
         option["series"][0].update(top=72, bottom=28, nodeGap=16, nodeWidth=20,
                                     label={"fontSize": 21, "width": 280, "overflow": "truncate"})
     if "xAxis" not in option or "yAxis" not in option:
@@ -33,15 +37,19 @@ def _print_option(snapshot):
         label = spec.setdefault("axisLabel", {})
         label["fontSize"] = 19 if matrix else 22
         if spec.get("type") == "category":
-            if len(spec["data"]) <= 20:
+            if len(spec.get("data", [])) <= 20:
                 label["interval"] = 0
             if axis == "yAxis":
                 label.update(width=300 if matrix else 455, overflow="truncate")
             elif matrix:
                 label.update(width=195, overflow="truncate", rotate=50)
     if matrix:
-        scale = option["visualMap"]
-        scale.update(calculable=False, text=[f"{scale['max']} 件", "0"], textStyle={"fontSize": 18})
+        # Units, endpoints and labels belong to the frozen evidence.
+        scales = option["visualMap"]
+        for scale in scales if isinstance(scales, list) else [scales]:
+            if isinstance(scale, dict):
+                scale["calculable"] = False
+                scale.setdefault("textStyle", {})["fontSize"] = 18
     for series in option["series"]:
         series.setdefault("label", {})["fontSize"] = 18 if matrix else 22
     return option

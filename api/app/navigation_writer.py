@@ -69,7 +69,7 @@ def outline(ctx, source):
             raise ValueError("请按要求给出六项各一次，首项为 decision，末项为 action")
         picks = list(dict.fromkeys(value.get("cases", [])))
         if any(k not in keys for k in picks) or len(picks) < min(3, len(keys)):
-            raise ValueError("cases 依次填首选、备选、反例在 records 的键。有几件选几件，最多三件，不重复")
+            raise ValueError(f"cases 必须从 {list(keys)} 中依次选 {min(3, len(keys))} 个不同的键，不可补造案例")
         selected = [keys[k] for k in picks[:3]]
         topic = decision_topic(source)
         if topic == "choice" and len(selected) > 1:
@@ -91,21 +91,23 @@ def outline(ctx, source):
                 selected = list(dict.fromkeys(pair + other + order))[:3]
         plan = [{"id": item["id"], "title": text(item["title"], 55),
                  "purpose": text(item["purpose"], 280)} for item in sections]
-        for item in plan:
-            if item["id"] == "comparison":
-                item["title"] = COMPARISONS[topic][0]
+        if len({item["title"] for item in plan}) != len(plan):
+            raise ValueError("章节标题重复，请分别点明各节要回答的具体问题")
         title = re.sub(r"([\u4e00-\u9fff]{2,8})\1+", r"\1", text(value["title"], 80))
         return {"title": title, "cases": selected, "topic": topic, "sections": plan}
 
     return checked_json(ctx, "outline",
-        '设计完整专利导航报告的研究问题，不预写结论。返回 {"title":"具体技术与决策对象","cases":["S1","S2","S3"],'
+        '设计完整专利导航报告的研究问题，不预写结论。返回 {"title":"具体技术与决策对象","cases":'
+        + json.dumps(list(keys)[:3]) + ','
         '"sections":[{"id":"decision","title":"章节名","purpose":"该节要回答的问题"}]}。'
         'cases 按相关性选三个不同案例的键，少于三个时全部选入。第一项选直接说明用户核心用途、最值得先验证的一项。'
-        '第二项是待比较的另一种机制。第三项是表面相似但应排除的反例。用户质疑某例是否相关时，优先把它放在反例。'
+        '第二项是待比较的另一种机制。第三项用于核查适用边界。若各例均相关，选其中易误解的条件，不要把整项申请当成反例。用户质疑的案例优先核查。'
         '提供 route_cases 时按验证顺序各选一件支持专利，反例从两组之外选择。比较两家公司时各取一方。年度回顾选择不同年份的个案。'
         'sections 六项各一次。第一项 decision 首页决策。中间四项按需要排序，包括 trend 样本变化与解释，'
-        'landscape 主体差异与技术布局，comparison 两个具体方向的对照，challenge 容易误判的反例。'
+        'landscape 主体差异与技术布局，comparison 两个具体方向的对照，challenge 易误判的适用条件。比较标题只写入入选案例能直接支持的机制。'
         '最后 action 优先级、补证和停止条件。自拟中文短标题，体现委托情境，禁用编号、企业简称和断言。'
+        '标题必须点明本节讨论的对象或机制，不可直接照抄首页决策、表面相似反例等模板标签。'
+        'purpose 是本节可用现有证据回答的具体问题，不写任务指令。反例可以是适用条件差异，不能预设某项方案无效。'
         '报告标题宜在十六个汉字以内，章节标题围绕各自要解决的问题。不预设产业阶段、企业技术重心或优劣。'
         + BOUNDARIES + decision_frame(source), packet, checked)
 
@@ -246,6 +248,13 @@ def check_case(prose, citations, facts):
     terms = {t.casefold() for t in facts.get("query", {}).get("literal", [])}
     sources = " ".join((r.get("title") or "") + " " + (r.get("abstract") or "") for r in citations).casefold()
     check_threshold(prose, sources)
+    if (re.search(r"计数|次数|count(?:er|ing|s)?\b", sources)
+            and not re.search(r"更换|替换|寿命|到期|耗尽|失效|replac|renew|expir|exhaust|service life|end of life", sources)):
+        for clause in re.split(r"[。！？；，]", prose):
+            if (re.search(r"(?:更换|到期|寿命|替换)(?:提醒|提示|预警|指示)(?:的)?(?:依据|基于|由|依靠|通过)|"
+                          r"(?:用于|实现|触发|发出|提供)(?:自动)?(?:更换|到期|寿命|替换)(?:提醒|提示|预警|指示)", clause)
+                    and not re.search(r"未|不|无法|能否|是否|待查|假设|若|需核", clause)):
+                raise ValueError("计数原文未给出到期或更换依据。只写记录或显示的对象，把转换条件列为待核问题。")
     if "relay node" in sources and "继电节点" in prose and re.search(r"network|communication", sources):
         raise ValueError("网络里的 relay node 是中继节点。请按原文核实技术名词。")
     if (re.search(r"control signal to (?:a |the )?(?:holder|mount|gimbal)\b", sources)
@@ -315,7 +324,7 @@ FOCUS = {
                  "系统自动列出每例的署名。另写一段竞争比较小结，说明能比较什么、可能的其他解释及缺什么数据。"
                  "小结只给判断边界，不再引入技术案例。",
     "comparison": "用相同的标准对照所列案例，末段指出改变判断所需的证据。",
-    "challenge": "首段选一个容易被误收的具体反例，写清它实际解决的问题及与目标的差别。"
+    "challenge": "首段检验一种具体误读，先列出与目标直接相关的全部功能，再指出哪一步推论缺证。原文支持部分目标时不得整体排除该例。"
                  "次段提出一种相反解释，给出反向查证方法与足以改变判断的证据。不能把词面命中当成技术归属。",
     "action": "只写未来动作，不复述案例或企业。按优先级给出三段。写清责任团队、要取得的资料和低成本验证步骤。"
               "指明交付物及检查方法。末段写出现什么结果就暂停，什么结果才继续，给出可观察的判据。",
@@ -380,8 +389,9 @@ def annual_section(facts):
 
 def narrative(value, facts, records):
     prose = verify_text(value, facts, records)
-    if re.search(r"\d[\d,.]*\s*(?:件|项专利|%|％|倍)|[两二三四五六七八九十百千万]+(?:件|项专利)", prose):
-        raise ValueError("删去手写统计数和占比，完整数据由统计表和图题提供。只写案例的机制、局限或建议。")
+    if quantity := re.search(r"\d[\d,.]*\s*(?:件|项专利|%|％|倍)|[两二三四五六七八九十百千万]+(?:件|项专利)", prose):
+        raise ValueError(f"删去“{quantity.group()}”及其他数量或比例，包括中文数字。"
+                         "比较案例时直接写机制名称，用“所选案例”指代集合，统计由系统单独展示。")
     if re.search(r"原段落|故删除|前文已|本段仅|原稿|编辑过程|原有文本|审稿人", prose):
         raise ValueError("请直接写研究结论，不提编辑过程")
     if re.search(r"(?:原文|案例|记录|来源)\s*\d+|(?<![A-Za-z0-9])S\d+(?![A-Za-z0-9])|"
@@ -431,6 +441,10 @@ def section_cases(kind, source, outline):
         if named:
             return chosen
         ordered = list(dict.fromkeys(chosen + ordered))
+    if (kind in {"comparison", "decision"} and outline.get("topic") == "choice"
+            and not source.get("route_cases")):
+        # A boundary case may also directly support one of the requested functions.
+        return ordered[:3]
     return [] if kind == "action" else ordered[:2]
 
 
@@ -453,7 +467,9 @@ def decision_topic(source):
         return "region"
     if facts.get("query", {}).get("applicants"):
         return "applicants"
-    if re.search(r"趋势|回顾|增长|一直在涨|申请量|年度变化", request):
+    # A limitation on inferring trends is not a request for trend analysis.
+    objectives = re.sub(r"(?:不能|不得|不可|禁止|不要|不宜|无法|不足以|不用于|不用)[^，。；、！？\n]{0,12}?(?:趋势|增长|申请量|年度变化)", "", request)
+    if re.search(r"趋势|回顾|增长|一直在涨|申请量|年度变化", objectives):
         return "annual"
     if re.search(r"路线|交叉|重合|混淆", request):
         return "overlap"
@@ -477,6 +493,14 @@ FRAMES = {
     "choice": "以委托的主要用途为准，先选直接对应这项功能的验证路径。说明另一条路径能解决什么、为什么暂缓及何时改判。"
               "禁止比较两者的复杂度、验证难度、周期长短和成本，不推测团队资源。优先级只依据问题与原文中实际功能的匹配程度。",
 }
+
+
+def check_local_conclusion(topic, kind, prose):
+    """Reserve cross-case priority decisions for the executive summary and action plan."""
+    if topic != "choice" or kind not in {"comparison", "landscape"}:
+        return
+    if re.search(r"(?:^|[。；])(?:建议|应当|宜|可以)(?:先|优先)(?!后)|(?:路径|路线|方案)(?:应|宜)?暂缓", prose):
+        raise ValueError("局部小结不得另排行动次序。仅列明可比条件、证据缺口和改判依据，把先后顺序留给首页和行动章。")
 
 
 def check_alignment(topic, kind, prose):
@@ -508,7 +532,8 @@ def write_section(ctx, source, outline, section, previous):
     # Do not let a small reading sample become the denominator, or an earlier assertion become evidence.
     data = {"user_brief": source["user_brief"], "title": outline["title"],
             "prior_questions": [relabel(q, keys) for q in source["prior_questions"]],
-            "section": {"id": kind, "title": section["title"]},
+            "section": {"id": kind, "title": section["title"], "question": section.get("purpose", "")},
+            "research_goal": source.get("research_goal", ""),
             "terms": facts["query"].get("literal", []),
             "records": {k: {"title": records[n]["title"], "abstract": excerpts(records[n])} for k, n in keys.items()}}
     if topic == "annual":
@@ -520,6 +545,7 @@ def write_section(ctx, source, outline, section, previous):
     if kind == "action":
         # Action paragraphs have no individual patent references. Case citations follow separately.
         data["recommendation"] = previous.get("decision")
+        data["checks"] = {k: previous[k] for k in ("comparison", "challenge") if previous.get(k)}
         data["saved_directions"] = source.get("saved_directions", [])
         data = json.loads(APPLICATION_NUMBER.sub("该申请", json.dumps(data, ensure_ascii=False)))
     else:
@@ -532,6 +558,7 @@ def write_section(ctx, source, outline, section, previous):
             if not isinstance(value.get("conclusion"), str) or not isinstance(value.get("cases"), dict):
                 raise ValueError(f"顶层必须有 cases 对象和 conclusion 字符串，小结写入顶层 conclusion，案例仅写入 cases 下的 {', '.join(keys)}。")
             conclusion = text(value["conclusion"], 300)
+            check_local_conclusion(topic, kind, conclusion)
             for key, number in keys.items():
                 case = value["cases"][key]
                 sentences = [text(case[k], 180).rstrip("。") + "。" for k in ("point", "fact", "test")]
@@ -540,9 +567,7 @@ def write_section(ctx, source, outline, section, previous):
                     # The cover, chat receipt and targeted edit all use the same linked paragraph.
                     conclusion = conclusion.rstrip("。") + "。" + sentences.pop(1)
                 paragraphs.append({"text": "".join(sentences), "evidence": [quotes[key]]})
-            cited = [quotes["S1"]] if kind == "decision" else []
-            if kind in {"decision", "comparison"} and len(source.get("route_cases", [])) == 2:
-                cited = list(quotes.values())
+            cited = list(quotes.values()) if kind in {"decision", "comparison"} else []
             paragraphs.append({"text": conclusion, "evidence": cited})
         else:
             paragraphs = [{"text": text(item, 300)} for item in value["steps"]]
@@ -572,6 +597,11 @@ def write_section(ctx, source, outline, section, previous):
         format_instruction = ('返回 {"steps":["一段具体行动","另一段行动","决策条件"]}。每段约 100 字。'
                               '只有行动计划，不添加历史判断。没有具体案例时写清为什么应补证及如何核实。')
     focus = FOCUS[kind]
+    if topic == "choice" and kind in {"comparison", "landscape"}:
+        if previous.get("decision"):
+            data["decision_context"] = relabel(APPLICATION_NUMBER.sub("该申请", previous["decision"]), keys)
+        focus += ("本节仅比较条件、缺口和改判依据，不排序或建议暂缓路线。"
+                  "decision_context 只用于与首页保持一致，不能作为证据。")
     if data.get("priorities"):
         if kind == "decision":
             focus += "priorities 是研究建议，用户尚未选定优先项。说明先验证第一项的技术依据、条件与可能改判的证据。"
@@ -587,10 +617,16 @@ def write_section(ctx, source, outline, section, previous):
         focus += ("annual_context 中 applications 按申请日计，names 为各年不同原名数和范围内首现数。"
                   "表格已另附。用这些变化指导核查，不复写数量。原名首次出现不代表新主体。")
     return checked_json(ctx, "write-" + kind, format_instruction +
+        '只回答 section.question，先给判断，再指出可在原文定位的动作与条件，最后说明缺什么证据、如何核验。'
+        '不能用用户目标、章节问题或前文建议代替原始证据。若不同方案的作用对象不同，明确区分可比维度与不可比维度。'
+        '行动建议中的 checks 仅用于衔接待查问题。区分原文所述、待验证的推断和建议的停止条件。'
         '只写指定章节。不要小标题、缩写代号、项目符号、申请号、企业名、统计数量或比例。系统自动加署名、引用和统计图表。'
+        '数量禁令包括中文数字。即使在结论中也不要用“两件”“三件”等数量词，改用“所选案例”或直接写机制名称。'
         '这里给的是选读材料，不能据此推断样本构成、行业趋势或企业偏好。提纲的问题不可当成事实。'
         '只讨论原文直接描述的用途。不能仅据摘要断言另一方案无法解决问题。不得把研究目标当成专利已解决的问题。相邻案例必须写明缺口。效果只能表述为申请人希望达到的目的，不能说已经证实。'
-        '不能断言性能、成本、技术优劣或专利保护。不能由缺少记载推出某功能不存在。准确保留触发条件的方向和等号。'
+        '不能断言性能、成本、技术优劣或专利保护。不能由缺少记载推出某功能不存在。'
+        '不得将用户期望的用途写成摘要已披露的功能。若原文只记录或显示状态，不能推定它会触发提醒或其他动作。'
+        '仅在原文含阈值时核对不等号方向和边界。'
         '原文表示减少或降低的，不得写成消除或彻底避免。核对信号实际发送对象与动作，按语境翻译技术术语。'
         '直接写判断、依据与行动，不重复研究范围、样本限制或免责声明。区分实测结果和技术主张，具体缺口与验证办法合写。'
         '不要写“样本内支持”“待验证”等状态标记，不把用户的猜想当成结论。'
@@ -607,7 +643,9 @@ def review(ctx, source, outline, sections):
                   for at, (k, i) in locations.items()}
     order = {str(i): at for i, at in enumerate(locations, 1)}
     cited = list(dict.fromkeys(n for p in manuscript.values() for n in p["sources"]))
-    pages = {pos: {"chapter": titles[locations[at][0]], **manuscript[at]} for pos, at in order.items()}
+    pages = {pos: {"chapter": titles[locations[at][0]], **manuscript[at],
+                   "quoted": [ref["quote"] for ref in sections[locations[at][0]][locations[at][1]]["evidence"]]}
+             for pos, at in order.items()}
 
     def check(value):
         if not isinstance(value["issues"], list) or not isinstance(value.get("changes", []), list):
@@ -651,11 +689,16 @@ def review(ctx, source, outline, sections):
             corrections[at] = {"text": prose, "phrase": phrase, "reason": reason}
         revised = apply_review(sections, corrections, facts, records)
         for kind, body in revised.items():
+            if body:
+                check_local_conclusion(decision_topic(source), kind, body[-1]["text"])
             check_alignment(decision_topic(source), kind, "".join(p["text"] for p in body))
         return {"changes": corrections, "issues": []}
 
     return checked_json(ctx, "review",
         '你是独立的终审编辑。读整份 manuscript 和各段来源，逐处核对原文、研究任务、取舍与反例。'
+        '核对首页与行动章对同一目标的验证次序，修正相互冲突的建议。技术选型的局部对照小结只解释证据差异，不另排优先级。'
+        '对照每段的 quoted 和 records，不可把计量、显示或监测直接当作已经触发提醒、执行或改善性能。'
+        '结论超出引文时收窄到可证范围。尤其检查是否把用户期望的用途写成已披露功能。'
         '准确就返回 {"issues":[],"changes":[]}。不为各章凑意见，不写过程或褒贬。'
         'issues 只接受确实缺证且无法通过说明局限修复的原因字符串。可修正的事项必须放入 changes。'
         '只修会误导判断的错误。每项格式 {"at":1,"reason":"具体错误及依据，限50字",'
@@ -876,8 +919,18 @@ def figure_note(kind, facts):
         years = sorted((int(y), v) for y, v in facts["yearly"].items())
         if not years:
             return None
-        high = max(years, key=lambda p: p[1])
-        return (f"按申请日归年，范围内共 {total} 件申请。{high[0]} 年有 {high[1]} 件，位于样本高点。"
+        maximum = max(n for _, n in years)
+        peaks = [str(y) for y, count in years if count == maximum]
+        if len(years) == 1:
+            detail = f"仅收录 {peaks[0]} 年的申请，无法比较年度变化。"
+        elif len(peaks) == len(years):
+            detail = f"有记录的 {len(years)} 个申请年各有 {maximum} 件，数量相同。"
+        elif len(peaks) > 1:
+            names = "、".join(peaks) + " 年" if len(peaks) <= 5 else f"包括 {peaks[0]} 年在内的 {len(peaks)} 个申请年"
+            detail = f"{names}各有 {maximum} 件，并列最多。"
+        else:
+            detail = f"{peaks[0]} 年有 {maximum} 件，位于样本高点。"
+        return (f"按申请日归年，范围内共 {total} 件申请。" + detail
                 + ("这里统计全部样本，原词命中量另见检索条件表。" if facts.get("literal") else ""))
     if kind == "landscape" and facts.get("applicants"):
         names = facts["query"].get("applicants") or sorted(
@@ -1044,7 +1097,9 @@ def compose(facts, outline, basis, sections, records=None):
     for number, ref in quotes.items():
         row = evidence[number]["content"]
         field = "摘要" if ref["field"] == "abstract" else "标题"
-        index.append(paragraph(f"{number} · {row['source_sheet']} 第 {row['source_row']} 行 · {field}",
+        publication = row.get("publication_number")
+        locator = f"{number} · {publication}" if publication else number
+        index.append(paragraph(f"{locator} · {row['source_sheet']} 第 {row['source_row']} 行 · {field}",
                                sources=[evidence[number]["id"]], bold=True))
         index.append(paragraph(ref["quote"]))
     assembled["sources"] = index or [paragraph("按本报告所列条件未获得足以支持技术判断的原文，需补检后再作技术选择。")]

@@ -160,7 +160,8 @@ def build_docx(content, version_number, *, renderer=None, render_chart_callable=
                 usable_width = layout["page_width_inches"] - margins["left"] - margins["right"]
                 width = min(layout["chart_width_inches"], usable_width) * chart_layout["width_percent"] / 100
                 paragraph.add_run().add_picture(str(path), width=Inches(width))
-                document.add_paragraph(block.get("caption", ""), "Caption")
+                caption = document.add_paragraph(block.get("caption", ""), "Caption")
+                caption.paragraph_format.keep_with_next = True
                 document.add_paragraph("来源：当前报告固定分析样本；计数单位为申请记录。", "Caption")
     for paragraph in document.paragraphs:
         for run in paragraph.runs:

@@ -315,6 +315,7 @@ export default function Workspace() {
     </button>
     <button title="新建对话" aria-label="新建对话" onClick={draft}><Plus size={17} /></button>
   </div>;
+  const datasetId = researchId ? context?.dataset_version_id : project?.dataset_version_id;
   const fixedCount = scopedProject?.scope?.content?.fixed_selection?.count;
   return <div className={`pc-v2 ${collapsed ? "sidebar-is-collapsed" : ""} ${mobile ? "mobile-sidebar-open" : ""} ${side ? "assistant-open" : ""} workspace-view-${management ? "management" : view}`}>
     <button className="pc-mobile-nav" onClick={() => setMobile(true)} aria-label="打开项目导航" aria-expanded={mobile}>
@@ -388,7 +389,13 @@ export default function Workspace() {
             </details>
             {research?.number && <span className="pc-version">研究 V{research.number}</span>}
             <span className="pc-spacer" />
-            <button className="pc-scope" title="范围与目标" disabled={!project || contextLoading} onClick={() => openSection("scope")}>
+            {!contextLoading && project && <span className="pc-version" title={datasetId ? "数据版本 " + datasetId : undefined}>{datasetId ? "数据 " + String(datasetId).slice(0, 8) : "未绑定数据"}</span>}
+              {view !== "report" && <button className="btn secondary pc-report-entry" disabled={!project || contextLoading}
+                title={researchId ? "查看本研究的导航报告" : "查看项目导航报告"} aria-label="查看导航报告"
+                onClick={() => navigate({ view: "report", research: researchId || null, conversation: null, version: null, diff: null, anchor: null, message: null, tab: null })}>
+                <FileText size={16} /><span>查看报告</span>
+              </button>}
+              <button className="pc-scope" title="范围与目标" disabled={!project || contextLoading} onClick={() => openSection("scope")}>
               <Database size={16} />{typeof fixedCount === "number" ? `${fixedCount} 件申请` : "范围与目标"}
             </button>
             {view === "chat" ? <>
@@ -398,7 +405,7 @@ export default function Workspace() {
               onClick={() => resume(true)}><MessagesSquare size={17} />问助手</button>}
           </>}
         </header>
-        <ErrorNotice error={projectsError || projectError || conversationError || researchError || threadError} />
+        <ErrorNotice error={projectsError || projectError || conversationError || (view !== "report" && researchError) || threadError} />
         <ProjectCovers projects={items}>
           {view === "projects" || view === "reports" ? <ProjectLibrary key={view} items={items} reports={view === "reports"} navigate={navigate}
             create={() => setCreating(true)} actions={item => <ProjectMenu project={item} onDelete={requestDelete} />} />

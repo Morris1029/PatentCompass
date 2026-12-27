@@ -23,7 +23,10 @@ export function Empty({ title, children }: { title: string; children?: React.Rea
   return <div className="empty-state compact"><span className="empty-mark" aria-hidden="true" /><h3>{title}</h3>{children && <div className="empty-copy">{children}</div>}</div>;
 }
 export function ErrorNotice({ error }: { error: unknown }) {
-  return error ? <p className="notice error-notice" role="alert">{error instanceof Error ? error.message : String(error)}</p> : null;
+  if (!error) return null;
+  const message = error instanceof Error ? error.message : String(error);
+  const offline = /^(Failed to fetch|Load failed|NetworkError when attempting to fetch resource\.?)$/i.test(message);
+  return <p className="notice error-notice" role="alert">{offline ? "暂时无法连接服务，请检查网络和服务状态。若刚提交任务，请先核对任务记录，避免重复提交。" : message}</p>;
 }
 export function Modal({ title, children, close, wide = false }: { title: string; children: React.ReactNode; close: () => void; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -121,7 +124,7 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
   }, [id, run, onResult, presentation, hasReply, reply, historical]);
   const action = async (name: string, body = {}) => {
     if (actionBusy) return;
-    try { setActionBusy(true); setError(undefined); const result = await post(`/api/runs/${id}/${name}`, body); if (name === "retry") { if (project) track(project.id, result.run_id); if (presentation === "chat") setId(result.run_id); } await mutate(); await refresh(); if (name === "inputs" && result.conversation_id && result.conversation_id !== run?.conversation_id && navigate) navigate({ view: "chat", conversation: result.conversation_id, research: result.research_id || run?.input_request?.target_research_id || null, message: result.message_id || null, version: null, diff: null, anchor: null }); }
+    try { setActionBusy(true); setError(undefined); const result = await post(`/api/runs/${id}/${name}`, body); if (name === "retry") { if (project) track(project.id, result.run_id); setId(result.run_id); } await mutate(); await refresh(); if (name === "inputs" && result.conversation_id && result.conversation_id !== run?.conversation_id && navigate) navigate({ view: "chat", conversation: result.conversation_id, research: result.research_id || run?.input_request?.target_research_id || null, message: result.message_id || null, version: null, diff: null, anchor: null }); }
     catch (e) { setError(e); }
     finally { setActionBusy(false); }
   };

@@ -60,7 +60,11 @@ def build_report_content(snapshot, *, default_layout=None):
     scope_values = {**snapshot["scope"], **(snapshot["scope"].get("filters") or {})}
     scope_description = "；".join(f"{label}：{scope_values[key]}" for key, label in scope_labels.items()
                                   if scope_values.get(key))
-    add("scope", "paragraph", text="确认范围：" + (scope_description or "采用本次已确认范围内的全部已导入记录"))
+    if snapshot["scope"].get("fixed_selection"):
+        origin = (snapshot.get("selection_origin") or {}).get("label")
+        selection = "已确认的固定申请集合" + (f"（{origin}）" if origin else "")
+        scope_description = "；".join(filter(None, [selection, scope_description]))
+    add("scope", "paragraph", text="确认范围：" + (scope_description or "按本次冻结的研究范围统计"))
     for index, source in enumerate(snapshot["sources"]):
         metadata, quality = source["source_metadata"], source["quality"]
         conditions = "；".join(f"{label}：{metadata[key]}" for key, label in (
@@ -84,16 +88,32 @@ def build_report_content(snapshot, *, default_layout=None):
         add(f"{key}-heading", "heading", text=heading, level=1)
         rows = summary.get(field, [])
         label = {"yearly": "year", "applicants": "name", "ipc": "code"}[key]
+        question, caveat = {
+            "yearly": ("各申请年的样本量有何差异？", "未列出的年份不能直接视为零申请，近期公开可能尚不完整。"),
+            "applicants": ("哪些申请人在样本中出现较多？", "共同申请分别计数，申请量不能代替市场份额。"),
+            "ipc": ("样本集中在哪些 IPC 分类？", "一件申请可归入多个分类，低频分类不能据此认定为技术空白。"),
+        }[key]
+        add(f"{key}-question", "paragraph", text=question + "按已确认范围内的申请记录计数，数据来源见首节。")
+        if not rows:
+            add(f"{key}-missing", "paragraph", text="缺少可统计的分组记录，暂不判断分布。")
+            continue
         limit = len(rows) if key == "yearly" else 15
         add(f"{key}-table", "table", columns=columns,
             rows=[[str(row.get(label, "")), str(row["count"])] for row in rows[:limit]],
-            caption="全部入选记录统计" if limit == len(rows) else f"按数量展示前 {min(limit, len(rows))} 项")
+            caption="全部入选记录统计" if limit >= len(rows) else f"按数量展示前 {min(limit, len(rows))} 项")
         for chart in snapshot["charts"]:
-            if chart["kind"] == key:
+            if chart["kind"] == key and len(rows) > 1:
                 add(f"{key}-chart", "chart", chart=deepcopy(chart),
                     chart_id=chart["id"], chart_version_id=chart["version_id"],
                     caption=chart["data"].get("title", heading),
                     layout={"width_percent": 100, "alignment": "center"})
+        maximum = max(row["count"] for row in rows)
+        leaders = [str(row[label]) for row in rows if row["count"] == maximum and row.get(label) is not None]
+        if leaders:
+            names = "、".join(leaders[:3]) + (f"等 {len(leaders)} 项" if len(leaders) > 3 else "")
+            finding = f"{names}对应的申请数为 {maximum} 件。" if len(rows) == 1 else (
+                f"{names}各有 {maximum} 件，并列最多。" if len(leaders) > 1 else f"{names}最多，共 {maximum} 件。")
+            add(f"{key}-finding", "paragraph", text=finding + caveat)
     technology = snapshot.get("views", {}).get("technology", {})
     semantic_ready = technology.get("status") == "ready" and technology.get("data", {}).get("classification") == "semantic"
     strategy_ready = bool((snapshot.get("views", {}).get("opportunities", {}).get("data") or {}).get("items"))
@@ -184,7 +204,7 @@ def build_report_content(snapshot, *, default_layout=None):
     add("representatives-heading", "heading", text="样本记录与原文证据附录", level=1)
     add("representatives-method", "paragraph", text=(
         "以下按申请日期从新到旧列出最多五条样本记录，仅用于追溯原文，不代表技术重要性排名。"
-        "保留英文摘要原文，不据此推断授权或法律状态。"))
+        "保留样本摘要原文，不据此推断授权或法律状态。"))
     for i, record in enumerate(snapshot["representatives"], 1):
         key = record["application_id"]
         add(f"patent-{key}", "heading", level=2,

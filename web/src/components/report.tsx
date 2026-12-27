@@ -17,7 +17,7 @@ export default function Report({ project, navigate, ask }: { project: Json; navi
   const params = useSearchParams(); const reportId = project.report_id;
   const { data: linkedVersion } = useReportVersion(reportId, params.get("version"));
   const researchId = linkedVersion?.research_id || params.get("research") || project.current_research_id;
-  const { data: research, error: researchError } = useApi(researchId ? `/api/research-versions/${researchId}` : null);
+  const { data: research, error: researchError, mutate: retryResearch } = useApi(researchId ? `/api/research-versions/${researchId}` : null);
   const [editingVersionId, setEditingVersionId] = useState<string>();
   const [moreOpen, setMoreOpen] = useState(false);
   const [editorTools, setEditorTools] = useState<HTMLDivElement | null>(null);
@@ -35,7 +35,7 @@ export default function Report({ project, navigate, ask }: { project: Json; navi
   const [versionPages, setVersionPages] = useState<Page[]>([]); const [directoryBusy, setDirectoryBusy] = useState(false);
   const directoryRef = useRef(versions); directoryRef.current = versions;
   useEffect(() => { setVersionPages([]); }, [directoryPath, versions]);
-  const { data: version, error: versionError } = useReportVersion(reportId, selectedVersion);
+  const { data: version, error: versionError, mutate: retryVersion } = useReportVersion(reportId, selectedVersion);
   const compareSelection = params.get("diff"); const compareId = compareSelection === "parent" ? version?.parent_id : compareSelection;
   const { data: comparison, error: comparisonError } = useReportVersion(reportId, compareId);
   const versionItems = Array.from(new Map([...(versions?.items || []), ...versionPages.flatMap(page => page.items), ...[version, comparison].filter((item): item is Json => !!item && item.research_id === researchId)].map(item => [item.id, item])).values()).sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -87,7 +87,13 @@ export default function Report({ project, navigate, ask }: { project: Json; navi
       }
     } catch (failure) { setError(failure); } finally { setBusy(false); }
   };
-  const exportWord = async () => { if (!version) return; try { const task = await post(`/api/reports/${reportId}/exports`, { report_version_id: version.id, format: "docx" }); setRun(task.run_id); track(project.id, task.run_id); } catch (e) { setError(e); } };
+  const [exporting, setExporting] = useState(false);
+  const exportWord = async () => {
+    if (!version || exporting || editorDirty) return;
+    setExporting(true); setError(undefined);
+    try { const task = await post(`/api/reports/${reportId}/exports`, { report_version_id: version.id, format: "docx" }); setRun(task.run_id); track(project.id, task.run_id); }
+    catch (e) { setError(e); } finally { setExporting(false); }
+  };
   const enterMain = async (selected: { ids: string[]; text: string }, content?: string) => {
     if (!version || !researchId) return;
     if (editorDirty) { setError(new Error("请先保存正文修改，再引用到主对话。")); return; }
@@ -113,8 +119,8 @@ export default function Report({ project, navigate, ask }: { project: Json; navi
       <button className="text-button reader-origin" disabled={!researchId} onClick={openMain} aria-label="来源对话" title="来源对话"><MessagesSquare size={17} /><span>来源对话</span></button>
       {compareSelection ? <button className="text-button" onClick={() => navigate({ diff: null })}>关闭比较</button> : <button className="text-button" aria-label="更多报告操作" title="研究版本、跨研究比较及其他操作" aria-expanded={moreOpen} aria-controls="report-options" onClick={() => setMoreOpen(!moreOpen)}><Ellipsis size={18} /></button>}
       <div className="reader-tools" ref={setEditorTools} />
-      <button className="btn primary" disabled={editorDirty || busy} title={editorDirty ? "请先保存修改后导出" : undefined} onClick={exportWord}>
-        <Download size={16} />导出 Word
+      <button className="btn primary" disabled={editorDirty || busy || exporting} title={editorDirty ? "请先保存修改后导出" : undefined} onClick={exportWord}>
+        <Download size={16} />{exporting ? "正在提交导出…" : "导出 Word"}
       </button>
     </div> : <div className="section-head report-page-head"><div><span className="label">{research?.number ? `研究 V${research.number}${researchId === project.current_research_id ? " · 当前采用" : ""}` : research?.status === "draft" ? "新研究 · 尚未生成报告" : "项目报告"}</span><h1>导航报告</h1></div><div className="actions">{reportId ? <><button className="btn secondary" disabled={busy || !researchId} onClick={openMain}>来源对话 →</button><button className="btn primary" disabled={busy} onClick={newResearch}>开启新一轮研究</button></> : <><button className="btn secondary" disabled={busy || !project.dataset_version_id} onClick={() => generate(false)}>生成统计简报</button><button className="btn primary" disabled={busy || !project.dataset_version_id} onClick={() => generate(true)}>生成 AI 导航报告</button></>}</div></div>}
     {version?.selection_id && <div className="pc-report-link">本次修订引用了固定的专利集合 <button type="button" onClick={() => navigate({view: "workbench", tab: "search", research: version.research_id, set: version.selection_id, classId: null, pg: null, within: null, group: null, year: null, version: null, diff: null})}>查看原始申请 →</button></div>}
@@ -123,7 +129,10 @@ export default function Report({ project, navigate, ask }: { project: Json; navi
     {reportId && <div id="report-options" hidden={!!version && !moreOpen}><div className="report-version-toolbar"><label>研究版本 <select value={researchId || ""} onChange={e => navigate({ research: e.target.value, version: null, diff: null, anchor: null, message: null })}>{researchItems.map(item => <option value={item.id} key={item.id}>{item.number ? `V${item.number}` : "新研究 · 未完成"}{item.title ? ` · ${item.title}` : ""}{item.id === project.current_research_id ? " · 当前采用" : ""}</option>)}</select></label>{!version && currentId && <button className="text-button" onClick={() => setHistoryOpen(true)}>修改记录</button>}{research?.status === "published" && researchId !== project.current_research_id && <button className="text-button" onClick={() => setAdopting(true)}>采用 V{research.number}</button>}{version && <><label>跨研究比较 <select value={comparison?.research_id !== researchId ? comparison?.research_id || "" : ""} onChange={e => { const item = researchItems.find(item => item.id === e.target.value); navigate({ diff: item?.current_revision_id || item?.current_version_id || null }); }}><option value="">选择另一研究版本</option>{researchItems.filter(item => item.status === "published" && item.id !== researchId).map(item => <option key={item.id} value={item.id}>V{item.number}{item.title ? ` · ${item.title}` : ""}{item.id === project.current_research_id ? " · 当前采用" : ""}</option>)}</select></label><button className="text-button" disabled={busy} onClick={newResearch}>开启新一轮研究</button></>}{researchCursor && <button className="text-button" disabled={researchBusy} onClick={moreResearches}>{researchBusy ? "正在读取…" : "更早研究版本"}</button>}</div>
       {version && <p className="small muted report-meta">{revisionLabel(version)} · {version.summary}{version.source_conversation_id && <button className="text-button" onClick={() => navigate({ view: "chat", conversation: version.source_conversation_id, research: researchId || null, message: version.source_message_id || null, version: null, diff: null, anchor: null })}>{version.source_message_id ? "来源消息 →" : "来源对话 →"}</button>}</p>}
     </div>}
-    {!reportId ? <Empty title="项目尚无导航报告"><p>完成数据绑定并确认范围后，可生成导航报告，日常调整将保存在同一研究版本的修改记录中。</p></Empty> : research?.status === "draft" && !selectedVersion ? <Empty title="新研究尚未生成报告"><p>在研究主对话中完善目标与范围，成功生成报告后才会获得新的 V 编号。已有报告继续保留。</p><button className="btn primary" onClick={openMain}>继续新研究 →</button></Empty> : !version ? <p className="notice" role="status">{versionError ? "无法读取此报告内容。" : "正在读取报告…"}</p> : <>
+    {!reportId ? <Empty title="项目尚无导航报告"><p>完成数据绑定并确认范围后，可生成导航报告，日常调整将保存在同一研究版本的修改记录中。</p></Empty> : research?.status === "draft" && !selectedVersion ? <Empty title="新研究尚未生成报告"><p>在研究主对话中完善目标与范围，成功生成报告后才会获得新的 V 编号。已有报告继续保留。</p><button className="btn primary" onClick={openMain}>继续新研究 →</button></Empty> : !version ? (versionError || researchError ? <Empty title="无法读取报告">
+      <button className="btn secondary" onClick={() => { if (researchError) void retryResearch(); if (versionError) void retryVersion(); }}>重试读取</button>
+      { (params.get("research") || params.get("version")) && <button className="text-button" onClick={() => navigate({ research: null, version: null, diff: null, anchor: null, conversation: null })}>查看当前采用的报告</button>}
+    </Empty> : <p className="notice" role="status">正在读取报告…</p>) : <>
       {!isCurrent && <p className="notice">{editingVersionId && editorDirty ? "本研究已有新内容，你尚未保存的输入已保留。回到最新内容将放弃这些输入。" : "正在查看一条历史修改记录。"}<button className="text-button" onClick={() => { setEditingVersionId(undefined); navigate({ version: null, diff: null, anchor: null }); }}>回到 {researchLabel(version)} 最新内容</button><button className="text-button" onClick={() => setRestoreTarget(version)}>恢复此内容</button></p>}
       {isCurrent && researchId !== project.current_research_id && <p className="notice">正在查看 {researchLabel(version)}。在此修改仅更新该研究，不会替换当前采用的报告。</p>}
       {compareSelection && (comparisonError ? <ErrorNotice error={comparisonError} /> : comparison ? <ReportComparison key={`${comparison.id}:${version.id}`} current={version} previous={comparison} projectId={project.id} navigate={navigate} /> : compareId ? <p className="notice" role="status">正在读取比较版本…</p> : <p className="notice">此版本为首版，没有父版本可比较。</p>)}

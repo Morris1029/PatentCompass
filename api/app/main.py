@@ -502,7 +502,7 @@ def create_app(start_dispatcher=True):
     @app.post("/api/datasets/imports", response_model=schemas.TaskResponse, status_code=202, tags=["datasets"])
     def import_dataset(request: Request, response: Response, session: DB,
                        file: UploadFile | None = File(None), source_file_id: UUID | None = Form(None),
-                       name: str = Form("无人机专利样本", min_length=1, max_length=300), source_metadata: str = Form("{}"),
+                       name: str | None = Form(None, min_length=1, max_length=300), source_metadata: str = Form("{}"),
                        base_dataset_version_id: UUID | None = Form(None), research_id: UUID | None = Form(None)):
         if research_id:
             owned(session, ResearchVersion, research_id)
@@ -517,6 +517,10 @@ def create_app(start_dispatcher=True):
         content = file.file.read(20 * 1024 * 1024 + 1) if file else None
         if file and (not file.filename or not file.filename.lower().endswith(".xlsx") or len(content) > 20 * 1024 * 1024):
             raise AppError(422, "INVALID_IMPORT_FILE", "请上传不超过 20MB 的 .xlsx 文件")
+        if not name or not name.strip():
+            filename = file.filename if file else owned(session, StoredFile, source_file_id).original_name
+            stem = filename.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].strip()
+            name = stem[:300] or "专利数据"
         payload = {"source_file_id": str(source_file_id) if source_file_id else None,
                    "sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
                    "name": name, "source_metadata": metadata,

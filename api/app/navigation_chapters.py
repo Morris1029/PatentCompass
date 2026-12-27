@@ -1,13 +1,62 @@
 """Bind the navigation report's chapter structure to a single analysis snapshot."""
+from app.errors import AppError
 from app.navigation_writer import paragraph, table
 from app.study_evidence import selection_hash
 
 
-def chapters(basis, brief, sections, outline):
-    total = basis["summary"]["application_count"]
+def verify_chart_counts(chart, summary):
+    """Validate standard count charts only. Matrices and semantic charts use different encodings."""
+    kind = chart["kind"]
+    if kind not in {"yearly", "ipc", "applicants"}:
+        return
+    data = chart["data"]
+    rows = data["rows"]
+    all_rows = data.get("all_rows") or rows
+    members = chart.get("selections", {}).get("values", {})
+    allowed = set(chart["provenance"]["application_ids"])
+    counts = {str(r["label"]): r["count"] for r in all_rows}
+    if kind == "yearly" and "yearly" in summary:
+        years = {str(r["year"]): r["count"] for r in summary["yearly"]}
+        if counts != years:
+            raise AppError(409, "REPORT_CHART_MISMATCH", "年度图与冻结统计不一致，请重新分析。")
+    for row in all_rows:
+        ids = members.get(str(row.get("value", row["label"])))
+        if ids is not None and (not set(ids) <= allowed or len(set(ids)) != row["count"]):
+            raise AppError(409, "REPORT_CHART_MISMATCH", "图表分组与申请清单不一致，请重新分析。")
+    option = chart.get("option") or {}
+    if not option:
+        return
+    axis = option.get("xAxis" if kind == "yearly" else "yAxis") or {}
+    series = option.get("series") or []
+    labels = [str(row["label"]) for row in rows]
+    values = [row["count"] for row in rows]
+    if (len(series) != 1 or not isinstance(axis, dict)
+            or [str(label) for label in axis.get("data", [])] != labels
+            or [x.get("value") if isinstance(x, dict) else x for x in series[0].get("data", [])] != values
+            or any(counts.get(label) != value for label, value in zip(labels, values))):
+        raise AppError(409, "REPORT_CHART_MISMATCH", "图表坐标或数值与冻结数据行不一致，请核对图表版本。")
+
+
+def verified_charts(basis):
     charts = {c["kind"]: c for c in basis["charts"]
               if c["data"].get("rows") and c.get("provenance", {}).get("application_ids")
               and selection_hash(c["provenance"]["application_ids"]) == basis["selection_sha256"]}
+    for chart in charts.values():
+        verify_chart_counts(chart, basis["summary"])
+    return charts
+
+
+def _leader_text(rows):
+    shown = rows[:3]
+    result = "、".join(f"「{r['label']}」{r['count']} 件" for r in shown)
+    if len(rows) > 3 and rows[3]["count"] == shown[-1]["count"]:
+        result += "（末位并列，仅列部分同件数项）"
+    return result
+
+
+def chapters(basis, brief, sections, outline):
+    total = basis["summary"]["application_count"]
+    charts = verified_charts(basis)
     titles = {item["id"]: item["title"] for item in outline["sections"]}
     directory, content = [], {}
 
@@ -31,7 +80,7 @@ def chapters(basis, brief, sections, outline):
         return sorted(rows(kind), key=lambda row: (-row["count"], row["label"]))
 
     def leaders(kind):
-        return "、".join(f"「{r['label']}」{r['count']} 件" for r in ranked(kind)[:3])
+        return _leader_text(ranked(kind))
 
     def without_figures(key):
         return [node for node in sections[key] if node["type"] != "reportChart"]
@@ -64,10 +113,15 @@ def chapters(basis, brief, sections, outline):
         index.append(paragraph(quote))
         return patent["id"]
 
-    section("overview", "研究概况", [paragraph("研究需求　" + brief.strip().removesuffix("本次不使用缓存。").rstrip()),
+    scope = basis.get("scope") or {}
+    objective = str(scope.get("goal") or "").strip() or brief.strip().removesuffix("本次不使用缓存。").rstrip()
+    section("overview", "研究概况", [paragraph("研究需求　" + objective),
         paragraph("先按申请日、署名和技术分支定位样本中的差异，再以标题和摘要核对方案的作用对象、动作和条件。"
                   "比较时区分直接依据、相邻方案和反例，最后提出可改变判断的验证条件。")], 1)
     methods = list(sections["methods"])
+    coverage = "。".join(str(scope[k]).strip().rstrip("。") for k in ("source_region", "coverage") if scope.get(k))
+    if coverage:
+        methods.insert(1, paragraph("来源与覆盖说明　" + coverage + "。"))
     semantic = basis["summary"].get("semantic")
     if semantic:
         methods.insert(1, paragraph(f"语义分类共处理 {semantic['total_count']} 件，其中 {semantic['classified_count']} 件已归类，"
@@ -79,9 +133,14 @@ def chapters(basis, brief, sections, outline):
     section("decision", titles["decision"], sections["decision"])
 
     trend = without_figures("trend")
-    if "yearly" in charts:
-        trend.insert(1, figure("yearly", "各申请年收录量"))
-    section("trend", "现状与发展趋势", trend, 1)
+    years = sorted(int(r["year"]) for r in basis["summary"].get("yearly", []) if r.get("year"))
+    sparse = bool(years) and (len(years) == 1 or years[-1] - years[0] + 1 != len(years))
+    if "yearly" in charts and len(rows("yearly")) > 1:
+        series = (charts["yearly"].get("option") or {}).get("series") or []
+        # Older snapshots can contain a line connecting years without observations.
+        if not (sparse and series and series[0].get("type") == "line"):
+            trend.insert(1, figure("yearly", "有记录的申请年分布" if sparse else "各申请年收录量"))
+    section("trend", "申请年份与样本边界" if sparse else "现状与发展趋势", trend, 1)
     if "annual_theme" in charts:
         periods = {}
         for r in rows("annual_theme"):
@@ -112,11 +171,20 @@ def chapters(basis, brief, sections, outline):
                     f"在「{name}」分支，{first['year']} 年的方案采用「{early[3]}」，"
                     f"{last['year']} 年的方案采用「{late[3]}」。", sources=[cite(early), cite(late)]))
 
-    navigation = [paragraph("将分类体系与具体技术动作交叉核对。IPC 反映分类位置，语义标签反映标题或摘要中可定位的部件、方法和用途。"
-                            "同件申请可以命中多个分支，分支之和可能大于样本总量。")]
+    navigation = [paragraph("IPC 反映分类位置，同件申请可以命中多个分类，分类件数之和可能大于样本总量。"
+                            + ("语义标签反映标题或摘要中可定位的部件、方法和用途。" if semantic else ""))]
     if "ipc" in charts:
-        navigation.extend([paragraph("样本中件数靠前的分类号包括" + leaders("ipc") + "。可将这些分类号与方法特征组合补检，"
-                                     "检查仅用产品名称是否遗漏了以部件命名的申请。"), figure("ipc", "主要 IPC 分类号分布")])
+        groups = rows("ipc")
+        if len(groups) <= 15 and len({r["count"] for r in groups}) == 1:
+            navigation.append(paragraph(f"共收录 {len(groups)} 个 IPC 分类号，每个涉及 {groups[0]['count']} 件申请。"
+                                        "仅凭频次无法判断技术重点。"))
+            navigation.append(table(["IPC 分类号", "申请数（件）"],
+                                    [[r["label"], r["count"]] for r in ranked("ipc")]))
+        else:
+            navigation.extend([paragraph("样本中件数靠前的分类号包括" + leaders("ipc") + "。可将这些分类号与方法特征组合补检，"
+                                         "检查仅用产品名称是否遗漏了以部件命名的申请。"), figure("ipc", "主要 IPC 分类号分布")])
+    if "ipc" not in charts and not semantic:
+        navigation.append(paragraph("当前快照缺少可核查的分类分布，以下仅比较选读的题名与摘要，不能据此判断技术密度。"))
     section("technology", "技术分支与专利导航分析", navigation, 1)
     branches = []
     if "theme_profile" in charts:
@@ -159,10 +227,14 @@ def chapters(basis, brief, sections, outline):
         covered = len(set().union(*(members("applicants", r) for r in top)))
         landscape[:0] = [paragraph(f"按署名件数排序，前 {len(top)} 个署名去重后覆盖 {covered} 件申请，占本集合的 {covered / total:.1%}。"
                                     "同一申请的多方署名只在该覆盖率中合并一次。并列时按名称选取，不能据此认定市场地位。"),
-                         figure("applicants", "主要申请人署名分布"),
+                         *([figure("applicants", "主要申请人署名分布")]
+                           if len({row["count"] for row in top}) > 1 else []),
                          table(["申请人全称", "署名件数", "占样本比例"],
                                [[r["label"], r["count"], f"{r['count'] / total:.1%}"] for r in top])]
-    section("landscape", "竞争主体与地域布局", landscape, 1)
+    if "country" not in charts:
+        landscape.append(paragraph("缺少同一研究范围内可核对的地域分布图，暂不比较地域布局。"
+                                   "公开机构与申请人所在地均不能单独证明权利保护范围。"))
+    section("landscape", "竞争主体与地域布局" if "country" in charts else "申请人署名与可比性", landscape, 1)
     if "subject_matrix" in charts:
         cells = charts["subject_matrix"]["data"]["rows"]
         peak = max(cells, key=lambda x: x["count"])

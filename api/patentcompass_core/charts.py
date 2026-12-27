@@ -22,13 +22,16 @@ def build_chart_options(input: dict) -> dict:
     horizontal = kind != "yearly"
     option = {"animation": False, "backgroundColor": "#ffffff", "title": {"text": title, "left": "center"},
             "tooltip": {"trigger": "axis"}, "grid": {"left": "5%", "right": "7%", "bottom": "8%", "top": "15%", "containLabel": True},
-            "xAxis": {"type": "value"} if horizontal else {"type": "category", "data": labels},
+            "xAxis": {"type": "value", "minInterval": 1} if horizontal else {"type": "category", "data": labels},
             "yAxis": {"type": "category", "data": labels, "inverse": True,
                       "axisLabel": {"width": 260, "overflow": "truncate"}} if horizontal else {"type": "value", "minInterval": 1},
             "series": [{"type": "bar", "data": values, "label": {"show": True, "position": "right" if horizontal else "top"},
                         "itemStyle": {"color": "#236b8e"}}]}
 
-    if kind == "yearly":
+    # Connecting non-adjacent observations implies continuity through missing years.
+    if (kind == "yearly" and len(labels) > 1
+            and all(label.isdecimal() and len(label) == 4 for label in labels)
+            and all(int(right) == int(left) + 1 for left, right in zip(labels, labels[1:]))):
         option["series"][0].update(type="line", symbolSize=9, lineStyle={"width": 3},
                                    areaStyle={"color": "#b8dfdf", "opacity": .5})
     return option

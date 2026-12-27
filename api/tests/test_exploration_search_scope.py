@@ -1,6 +1,34 @@
+from io import BytesIO
+
+import openpyxl
+import pytest
+
+from app.jobs import execute_run
 from app.main import update_scope
 from app.models import Evidence, Project
-from test_api import api_dataset, client
+from test_api import client
+
+
+@pytest.fixture
+def api_dataset(client):
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(["申请号", "发明名称", "摘要", "申请日", "公开（公告）号", "公开（公告）日", "申请（专利权）人", "IPC分类号"])
+    for year, number, title in [(2020, "WO2020CN12345", "water filtration"), (2024, "WO2024CN12346", "heat recovery")]:
+        sheet.append([number, title, "Synthetic " + title, f"{year}-01-02", f"WO{year}000123A1", f"{year}-09-01", "合成企业", "F28D1/00"])
+    stream = BytesIO()
+    book.save(stream)
+    project = client.post("/api/projects", json={"name": "合成水处理", "scope": {}}).json()
+    response = client.post("/api/datasets/imports", files={"file": ("合成水处理.xlsx", stream.getvalue())})
+    assert response.status_code == 202, response.text
+    task = response.json()
+    dataset = next(row for row in client.get("/api/datasets").json()["items"] if row["id"] == task["dataset_id"])
+    assert dataset["name"] == "合成水处理"
+    execute_run(task["run_id"])
+    bound = client.put(f"/api/projects/{project['id']}/datasets", json={"expected_revision": 0,
+                       "dataset_version_ids": [task["dataset_version_id"]]})
+    assert bound.status_code == 200, bound.text
+    return {"project": bound.json(), "import": task}
 
 
 def set_narrow_scope(client, project):
@@ -38,7 +66,7 @@ def test_dataset_exploration_does_not_change_research_scope(client, api_dataset)
     args = {"version": research["version"], "scope": research["scope"]}
     filtered = client.post(path, json={**args, "search_scope": "research", "start": 2024}).json()
     assert filtered["count"] == 0
-    whole = client.post(path, json={**args, "search_scope": "dataset", "ipc": "B64U10/13"}).json()
+    whole = client.post(path, json={**args, "search_scope": "dataset", "ipc": "F28D1/00"}).json()
     assert whole["count"] == 2
     for offset, expected in enumerate((outside, inside)):
         saved_page = client.get(path, params={"selection_id": whole["id"], "offset": offset, "limit": 1}).json()
@@ -99,13 +127,13 @@ def test_dataset_semantic_results_keep_rank_and_neighbor_metadata(client, api_da
     monkeypatch.setattr(settings, "embedding_base_url", "https://test.invalid/v1")
     monkeypatch.setattr(settings, "embedding_api_key", "controlled-key")
     monkeypatch.setattr(settings, "embedding_model", "controlled-explore-test")
-    monkeypatch.setattr(data_service, "embed", lambda texts: [[1., 0.] if "landing" in text.lower() else [0., 1.] for text in texts])
+    monkeypatch.setattr(data_service, "embed", lambda texts: [[1., 0.] if "filtration" in text.lower() else [0., 1.] for text in texts])
     indexed = run(client, project["id"], "index")
     assert indexed["status"] == "succeeded", indexed
     path = f"/api/projects/{project['id']}/explore"
     root = client.get(path).json()
     group = client.post(path, json={"version": root["version"], "scope": root["scope"], "search_scope": "dataset",
-                                   "mode": "semantic", "q": "landing"}).json()
+                                   "mode": "semantic", "q": "filtration"}).json()
     assert group["count"] == 2
     first = client.get(path, params={"selection_id": group["id"], "limit": 1}).json()
     second = client.get(path, params={"selection_id": group["id"], "offset": 1, "limit": 1}).json()
