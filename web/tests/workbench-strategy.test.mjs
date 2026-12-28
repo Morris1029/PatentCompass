@@ -95,6 +95,34 @@ for (const tab of ["tab=layout", "tab=analysis&analysis=opportunity"]) {
   });
 }
 
+test("layout direction switcher shows short names and keeps the selected proposal details", () => {
+  query("tab=layout");
+  const items = [
+    { id: "d1", priority: "P1", support_count: 1, title: "方向一：排气前升温时序（EP21172457.0，验证顺序第 1 位）" },
+    { stable_id: "d2", priority: "P2", support_count: 1, title: "方向二：热泵回风（EP19859438.4，验证顺序第 2 位）" },
+    { id: "d3", priority: "P3", support_count: 4, title: "方向三：硬件型申请的边界与证据缺口（不列入先行验证）" },
+    { id: "d4", direction: "P4: 智能温控（PID）" },
+  ];
+  response({ analysis_id: "strategy", data: { status: "ready", data: { items } } });
+  const render = () => nodes(Workbench({ project, navigate() {} }));
+  const directions = tree => nodes(tree.find(node => node.props["aria-label"] === "候选方向"))
+    .filter(node => node.type === "button");
+  const selected = tree => tree.find(node => node.type?.name === "Strategy").props.item;
+  setReviewPage("");
+  try {
+    const first = render();
+    const buttons = directions(first);
+    assert.deepEqual(buttons.map(text), ["排气前升温时序", "热泵回风", "硬件型申请的边界与证据缺口", "智能温控（PID）"]);
+    assert.deepEqual(buttons.map(button => button.props["aria-pressed"]), [true, false, false, false]);
+    assert.equal(selected(first), items[0]);
+    buttons[1].props.onClick();
+    const second = render();
+    assert.deepEqual(directions(second).map(button => button.props["aria-pressed"]), [false, true, false, false]);
+    assert.equal(selected(second), items[1]);
+    assert.equal(requests.length, 0);
+  } finally { setReviewPage(undefined); }
+});
+
 test("layout offers a saved plan rather than a newer classification with no plans", () => {
   query("tab=layout&analysis_id=stats");
   response({ analysis_id: "stats", data: { status: "unavailable" }, choices: [

@@ -16,6 +16,15 @@ import ResearchStrategy from "./research-strategy";
 import PatentEvidenceDialog from "./patent-evidence-dialog";
 
 const perspectives = [["technology", "年度 × 方法"], ["branches", "方法 × 场景"], ["competition", "主体 × 方法"]];
+
+function directionLabel(title: string) {
+  const label = title.replace(/^\s*(?:(?:候选)?方向\s*[一二三四五六七八九十百两\d]+|P\s*\d+)\s*[:：、.．—-]\s*/i, "")
+    .replace(/[（(]([^()（）]*)[）)]/g, (part, note) =>
+      /(?:\b(?:EP|CN|US|WO|JP|KR)\s*\d{5,}|验证顺序|验证优先级|先行验证)/i.test(note) ? "" : part)
+    .trim();
+  return label || title;
+}
+
 export default function Workbench({ project, navigate, overviewArt, ask }: { project: Json; navigate: Navigate; overviewArt?: ReactNode; ask?: (conversationId: string | null) => void }) {
   const params = useSearchParams(); const perspective = params.get("analysis") || "technology";
   const tab = params.get("tab") === "analysis" && perspective === "opportunity" ? "layout" : params.get("tab") || "overview";
@@ -196,11 +205,10 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
         {isLoading ? <p role="status">正在核对分析版本与样本范围…</p> : error&&!analysis ? null : !analysis?.analysis_id ? strategyView ? strategyEmpty : <Empty title="研究结果尚未生成">{project.dataset_version_id ? <p>点击“生成态势分析”或在对话中发起分析。</p> : <button className="btn secondary" onClick={() => navigate({ tab: "data" })}>选择专利数据</button>}</Empty> : <>
           {wrapper?.status === "unavailable" ? strategyView ? strategyEmpty : <Empty title="此分析视角暂不可用"><p>{wrapper.reason}</p></Empty> : <>
             {strategyView ? !selectedPlan ? strategyEmpty : <div className="wb-plan">
-              <nav className="pc-box wb-picks" aria-label="候选方向"><h2>候选方向 · {data.items.length}</h2>
-                {data.items.map((item:Json,i:number)=><button key={item.id||item.stable_id||i} aria-pressed={selectedPlan===item}
-                  onClick={()=>setDirection(item.id||item.stable_id)}>
-                  <small>{item.priority||("方向 "+(i+1))}　{item.basis==="mock"?"模拟方案":(item.support_count??0)+" 件支持"}</small>
-                  <b>{item.title||item.direction}</b></button>)}
+              <nav className="wb-directions" aria-label="候选方向"><span>候选方向</span>
+                <div className="wb-direction-options">{data.items.map((item:Json,i:number)=><button type="button" key={item.id||item.stable_id||i}
+                  aria-pressed={selectedPlan===item} onClick={()=>setDirection(item.id||item.stable_id)}>
+                  {directionLabel(item.title||item.direction||"候选方向")}</button>)}</div>
               </nav>
               <ResearchStrategy key={selectedPlan.id||selectedPlan.stable_id} item={selectedPlan}>
                 <DirectionEvidence item={selectedPlan} open={openDirectionPatent} />

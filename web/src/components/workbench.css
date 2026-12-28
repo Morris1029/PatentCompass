@@ -32,7 +32,15 @@
 .pc-work .wb-patent summary:hover {color:#007468;}
 .pc-work .wb-patent summary small {display:block;font:12px/1.7 Consolas,monospace;color:#087464;}
 .wb-patent p {margin-top:6px;line-height:1.8;}
-.wb-plan,.wb-datasets {display:grid;grid-template-columns:minmax(244px,31%) minmax(0,1fr);gap:16px;align-items:start;}
+.wb-plan,.wb-datasets {display:grid;gap:16px;align-items:start;}
+.wb-plan {grid-template-columns:minmax(0,1fr);}
+.wb-datasets {grid-template-columns:minmax(244px,31%) minmax(0,1fr);}
+.wb-directions {display:flex;min-width:0;align-items:flex-start;flex-wrap:wrap;gap:8px 14px;}
+.wb-directions>span {font-size:13px;font-weight:600;color:#536e78;line-height:36px;}
+.wb-direction-options {display:flex;flex:1 1 240px;min-width:0;flex-wrap:wrap;gap:8px;}
+.wb-direction-options button {max-width:100%;padding:7px 12px;border:1px solid #d3e3e1;border-radius:8px;background:white;color:#436066;font-size:14px;line-height:1.5;text-align:left;overflow-wrap:anywhere;}
+.wb-direction-options button:hover {border-color:#82c7b6;background:#f4f9f8;}
+.wb-direction-options button[aria-pressed=true] {border-color:#82c7b6;background:#e3f4ef;color:#045e55;font-weight:600;}
 .pc-work .wb-picks {display:grid;min-width:0;grid-template-columns:minmax(0,1fr);gap:6px;padding:14px;max-height:600px;overflow:auto;}
 .wb-picks h2 {padding:4px 8px 8px;}
 .wb-picks button {text-align:left;display:grid;gap:4px;line-height:1.55;padding:12px;border-radius:8px;background:#f7f9fa;overflow-wrap:anywhere;border:1px solid transparent;}
@@ -63,7 +71,7 @@
 .pc-work .compact-details {min-width:0;overflow-wrap:anywhere;}
 .pc-work .pc-box {overflow-wrap:anywhere;}
 @media(max-width:1020px) {
-  .wb-plan,.wb-datasets {grid-template-columns:minmax(0,1fr);}
+  .wb-datasets {grid-template-columns:minmax(0,1fr);}
   .pc-work .wb-picks {max-height:245px;}
   .wb-chart .pc-proof {position:static;}
 }

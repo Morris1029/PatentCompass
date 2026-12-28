@@ -151,7 +151,7 @@
 .pc-v2 .pc-drawer::backdrop { background: #0c212b40; backdrop-filter: blur(2px); }
 .pc-v2 .pc-drawer .pc-body p.pc-abstract { background: transparent; padding: 0; line-height: 2; }
 @container research (max-width: 855px) {
-  .pc-v2 .study-panels, .pc-v2 .pc .pc-grid, .pc-v2 .pc .wb-plan, .pc-v2 .pc .wb-datasets { grid-template-columns: minmax(0,1fr); }
+  .pc-v2 .study-panels, .pc-v2 .pc .pc-grid, .pc-v2 .pc .wb-datasets { grid-template-columns: minmax(0,1fr); }
   .pc-v2 .pc .pc-proof { position: static; }
   .pc-v2 .pc .pc-box { padding: 18px; }
   .pc-v2 .study-insight p { width: 74%; }
