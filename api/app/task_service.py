@@ -23,11 +23,19 @@ def research_record(session, research):
                         "current_analysis_id": context.get("analysis_id"), "revision": research.revision}}
 
 
+def public_step_query(run_id):
+    from app.capability_service import SOURCE_STEP_PREFIX
+    from app.semantic_service import HOST_TAXONOMY_CHECKPOINT_PREFIX, HYBRID_CHECKPOINT_PREFIX
+    private = (SOURCE_STEP_PREFIX, HOST_TAXONOMY_CHECKPOINT_PREFIX, HYBRID_CHECKPOINT_PREFIX)
+    return select(RunStep).where(RunStep.run_id == run_id,
+        *(~RunStep.key.startswith(prefix, autoescape=True) for prefix in private)).order_by(RunStep.created_at)
+
+
 def get_run(session, run_id, view="full"):
     from app.conversation_execution import activities_for_run, scope_editable_for_run
     from app.chat_streaming import stream_for_run
     run = owned(session, ResearchRun, run_id)
-    statement = select(RunStep).where(RunStep.run_id == run.id).order_by(RunStep.created_at)
+    statement = public_step_query(run.id)
     if view == "progress":
         statement = statement.options(defer(RunStep.result))
     steps = session.scalars(statement).all()
@@ -89,7 +97,9 @@ def get_run_events(session, run_id, after=0, limit=200):
 
 
 def cancel_run(session, run_id):
-    run = owned(session, ResearchRun, run_id, lock=True)
+    # Changing task state does not modify a key. Remain compatible with the
+    # artifact publisher's foreign-key KEY SHARE lock while serializing claims.
+    run = owned(session, ResearchRun, run_id, lock=True, no_key_update=True)
     if run.status not in TERMINAL:
         run.cancellation_requested = True
         run.status = "cancelling" if run.status in {"running", "cancelling"} else "cancelled"

@@ -2,11 +2,17 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
+import hashlib
 from io import BytesIO
+from itertools import chain, islice
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic, time
+from uuid import uuid4
 
 from docx import Document
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
@@ -24,20 +30,232 @@ class RendererConfig:
     node_binary: str | Path
     script_path: str | Path
     timeout_seconds: float = 60
+    cache_directory: Path | None = None
+
+
+_BATCH_SIZE = 10
+_CACHE_LIMIT = 64 * 1024 * 1024
+_CACHE_TTL = 7 * 24 * 60 * 60
+
+
+def _require_renderer(renderer):
+    if not renderer.node_binary or not Path(renderer.script_path).is_file():
+        raise CapabilityError(503, "CHART_RENDERER_UNAVAILABLE", "图表导出环境尚未就绪")
+
+
+def _chart_payload(option):
+    if "visualMap" in option and isinstance(option.get("yAxis"), dict):
+        rows = len(option["yAxis"].get("data", []))
+        if rows > 12:
+            return {"option": option, "height": min(1500, 335 + 28 * rows)}
+    return option
+
+
+def _renderer_signature(renderer):
+    script = Path(renderer.script_path)
+    digest = hashlib.sha256(script.read_bytes())
+    for relative in ("node_modules/echarts/package.json", "node_modules/sharp/package.json"):
+        path = script.parent / relative
+        if path.is_file():
+            digest.update(path.read_bytes())
+    node = Path(renderer.node_binary)
+    if node.is_file():
+        info = node.stat()
+        digest.update(f"{info.st_size}:{info.st_mtime_ns}".encode())
+    for key in ("FONTCONFIG_FILE", "FONTCONFIG_PATH", "LANG"):
+        digest.update(os.environ.get(key, "").encode())
+    # The production container includes system Noto fonts. Include their installation
+    # in the cache version so a worker image change cannot reuse an obsolete rendering.
+    fonts = [Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), Path.home() / ".local/share/fonts"]
+    if os.name == "nt":
+        fonts.append(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts")
+    for directory in fonts:
+        if directory.is_dir():
+            for path in sorted(directory.rglob("*")):
+                if path.suffix.lower() in {".ttf", ".ttc", ".otf"} and path.is_file():
+                    info = path.stat()
+                    digest.update(f"{path}:{info.st_size}:{info.st_mtime_ns}".encode())
+    return digest.digest()
+
+
+def _prune_cache(directory, incoming=0):
+    entries = []
+    cutoff = time() - _CACHE_TTL
+    for path in directory.glob("*.png"):
+        try:
+            info = path.stat()
+            if info.st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+            else:
+                entries.append((info.st_mtime, info.st_size, path))
+        except FileNotFoundError:
+            continue
+    for temporary in directory.glob("*.tmp"):
+        try:
+            if temporary.stat().st_mtime < cutoff:
+                temporary.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+    total = sum(size for _, size, _ in entries)
+    for _, size, path in sorted(entries):
+        if total + incoming <= _CACHE_LIMIT:
+            break
+        path.unlink(missing_ok=True)
+        total -= size
+
+
+def _restore_cache(directory, key, target):
+    source = directory / f"{key}.png"
+    try:
+        with source.open("rb") as stream:
+            valid = stream.read(8) == b"\x89PNG\r\n\x1a\n"
+        if not valid:
+            source.unlink(missing_ok=True)
+            return False
+        shutil.copyfile(source, target)
+        os.utime(source, None)
+        return True
+    except OSError:
+        return False
+
+
+def _save_cache(directory, key, source):
+    temporary = directory / f"{key}.{uuid4().hex}.tmp"
+    try:
+        size = source.stat().st_size
+        if size <= _CACHE_LIMIT:
+            _prune_cache(directory, incoming=size)
+            shutil.copyfile(source, temporary)
+            temporary.replace(directory / f"{key}.png")
+            _prune_cache(directory)
+    except OSError:
+        # Cache errors are recoverable; the newly rendered chart remains available.
+        pass
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _render_batch(entries, renderer, check_cancelled):
+    with TemporaryDirectory(prefix="patentcompass-chart-batch-") as temporary:
+        root = Path(temporary)
+        manifest = []
+        for index, (payload, target) in enumerate(entries):
+            source = root / f"option-{index}.json"
+            source.write_bytes(payload)
+            manifest.append({"input": str(source), "output": str(target.resolve())})
+        path = root / "manifest.json"
+        path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        command = [str(renderer.node_binary), str(renderer.script_path), "--batch", str(path)]
+        timeout = renderer.timeout_seconds
+        check_cancelled()
+        try:
+            progress_path = root / "progress.log"
+            error_path = root / "error.log"
+            with progress_path.open("wb") as output, progress_path.open("rb") as progress, error_path.open("wb") as errors:
+                with subprocess.Popen(command, stdout=output, stderr=errors) as process:
+                    deadline = monotonic() + timeout
+                    try:
+                        while True:
+                            left = deadline - monotonic()
+                            if left <= 0:
+                                raise subprocess.TimeoutExpired(command, timeout)
+                            try:
+                                process.wait(timeout=min(1, left))
+                                break
+                            except subprocess.TimeoutExpired:
+                                check_cancelled()
+                                # The renderer emits one line after each sequential image.
+                                # Preserve the configured timeout for every chart in the batch.
+                                if b"\n" in progress.read():
+                                    deadline = monotonic() + timeout
+                        if process.returncode:
+                            with error_path.open("rb") as diagnostic:
+                                diagnostic.seek(max(0, error_path.stat().st_size - 4096))
+                                raise subprocess.CalledProcessError(process.returncode, command, stderr=diagnostic.read())
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CapabilityError(502, "CHART_RENDER_FAILED", "图表渲染失败，请检查导出服务日志") from error
+        check_cancelled()
+        if any(not target.is_file() for _, target in entries):
+            raise CapabilityError(502, "CHART_RENDER_FAILED", "图表渲染未生成图片")
+
+
+def render_charts(items, *, renderer: RendererConfig, check_cancelled=lambda: None):
+    """Render a report's chart files in bounded batches, processing each chart sequentially."""
+    items = iter(items)
+    batch_items = list(islice(items, _BATCH_SIZE))
+    if not batch_items:
+        return
+    _require_renderer(renderer)
+    directory = renderer.cache_directory
+    signature = b""
+    if directory is not None:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            _prune_cache(directory)
+            signature = _renderer_signature(renderer)
+        except OSError:
+            directory = None
+    while batch_items:
+        pending = {}
+        for option, target in batch_items:
+            check_cancelled()
+            target = Path(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(_chart_payload(option), ensure_ascii=False).encode()
+            key = hashlib.sha256(signature + payload).hexdigest()
+            if directory is not None and _restore_cache(directory, key, target):
+                continue
+            if key not in pending:
+                pending[key] = (payload, [])
+            pending[key][1].append(target)
+        if pending:
+            batch = list(pending.items())
+            _render_batch([(payload, paths[0]) for _, (payload, paths) in batch], renderer, check_cancelled)
+            for key, (_, paths) in batch:
+                if directory is not None:
+                    _save_cache(directory, key, paths[0])
+                for target in paths[1:]:
+                    shutil.copyfile(paths[0], target)
+        batch_items = list(islice(items, _BATCH_SIZE))
+
+
+def render_report_charts(items, *, renderer=None, render_chart_callable=None, check_cancelled=lambda: None):
+    items = iter(items)
+    first = next(items, None)
+    if first is None:
+        return
+    items = chain((first,), items)
+    if render_chart_callable is not None:
+        batch = getattr(render_chart_callable, "render_many", None)
+        if batch is not None:
+            batch(items, check_cancelled=check_cancelled)
+        else:
+            for option, target in items:
+                check_cancelled()
+                render_chart_callable(option, target)
+    elif renderer is not None:
+        render_charts(items, renderer=renderer, check_cancelled=check_cancelled)
+    else:
+        raise CapabilityError(503, "CHART_RENDERER_UNAVAILABLE", "图表导出需要显式提供渲染器")
 
 
 def render_chart(option, output_path=None, *, renderer: RendererConfig):
     """Return PNG bytes and optionally write them to an explicit destination."""
-    if not renderer.node_binary or not Path(renderer.script_path).is_file():
-        raise CapabilityError(503, "CHART_RENDERER_UNAVAILABLE", "图表导出环境尚未就绪")
+    _require_renderer(renderer)
     with TemporaryDirectory(prefix="patentcompass-chart-") as temporary:
         source = Path(temporary) / "option.json"
         target = Path(output_path) if output_path is not None else Path(temporary) / "chart.png"
-        payload = option
-        if "visualMap" in option and isinstance(option.get("yAxis"), dict):
-            rows = len(option["yAxis"].get("data", []))
-            if rows > 12:
-                payload = {"option": option, "height": min(1500, 335 + 28 * rows)}
+        if renderer.cache_directory is not None:
+            render_charts([(option, target)], renderer=renderer)
+            return target.read_bytes()
+        payload = _chart_payload(option)
         source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         try:
             subprocess.run([str(renderer.node_binary), str(renderer.script_path), "--input", str(source), "--output", str(target)],
@@ -57,12 +275,13 @@ def _font(run, size, family):
 
 
 def build_docx(content, version_number, *, renderer=None, render_chart_callable=None,
-               default_layout=None, check_cancelled=lambda: None, load_image_callable=None):
+               default_layout=None, check_cancelled=lambda: None, load_image_callable=None, output_path=None):
     """Render solely from a report version's deep snapshot, including chart options."""
     if content.get("schema_version") == 2:
         from .rich_rendering import build_rich_docx
         return build_rich_docx(content, version_number, renderer=renderer, render_chart_callable=render_chart_callable,
-            default_layout=default_layout, check_cancelled=check_cancelled, load_image_callable=load_image_callable)
+            default_layout=default_layout, check_cancelled=check_cancelled, load_image_callable=load_image_callable,
+            output_path=output_path)
     defaults = DEFAULT_REPORT_LAYOUT if default_layout is None else default_layout
     layout = {**deepcopy(defaults), **content.get("layout", {})}
     margins = {**defaults["margins_inches"], **layout["margins_inches"]}
@@ -95,6 +314,10 @@ def build_docx(content, version_number, *, renderer=None, render_chart_callable=
     footer._p.append(field)
     footer.add_run(" 页")
     with TemporaryDirectory(prefix="patentcompass-export-") as temporary:
+        render_report_charts(((block["chart"]["option"], Path(temporary) / f"chart-{index}.png")
+                              for index, block in enumerate(content["blocks"]) if block["type"] == "chart"),
+                             renderer=renderer, render_chart_callable=render_chart_callable,
+                             check_cancelled=check_cancelled)
         for index, block in enumerate(content["blocks"]):
             check_cancelled()
             kind = block["type"]
@@ -146,12 +369,6 @@ def build_docx(content, version_number, *, renderer=None, render_chart_callable=
                                 paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
             elif kind == "chart":
                 path = Path(temporary) / f"chart-{index}.png"
-                if render_chart_callable is not None:
-                    render_chart_callable(block["chart"]["option"], path)
-                elif renderer is not None:
-                    render_chart(block["chart"]["option"], path, renderer=renderer)
-                else:
-                    raise CapabilityError(503, "CHART_RENDERER_UNAVAILABLE", "图表导出需要显式提供渲染器")
                 paragraph = document.add_paragraph()
                 chart_layout = {"width_percent": 100, "alignment": "center", **block.get("layout", {})}
                 paragraph.alignment = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER,
@@ -175,6 +392,9 @@ def build_docx(content, version_number, *, renderer=None, render_chart_callable=
                 for paragraph in cell.paragraphs:
                     for run in paragraph.runs:
                         _font(run, body_size - 1, family)
+    if output_path is not None:
+        document.save(output_path)
+        return Path(output_path)
     output = BytesIO()
     document.save(output)
     return output.getvalue()

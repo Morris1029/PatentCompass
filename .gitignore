@@ -1,5 +1,6 @@
 # PatentCompass local configuration and runtime artifacts.
 api/.env
+deploy/prod.env
 api/.venv/
 api/**/__pycache__/
 api/.pytest_cache/

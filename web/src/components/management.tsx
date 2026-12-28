@@ -181,7 +181,7 @@ function Runs({ projects, search, go, overview }: { projects?: Page; search: URL
   if (status) params.set("status", status);
   if (cursor) params.set("cursor", cursor);
   const { data, error, mutate, isValidating } = useSWR<Page>(`/api/management/runs?${params}`, api, {
-    refreshInterval: cursor ? 0 : 15000,
+    refreshInterval: data => cursor ? 0 : data?.items.some(item => ["queued", "running", "cancelling"].includes(item.status)) ? 5000 : 30000,
   });
   const rows = overview ? data?.items.slice(0, 5) : data?.items;
   function filter(projectId: string, state: string) {

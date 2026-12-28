@@ -6,7 +6,7 @@ import json
 
 from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app import model_provider, tool_service
 from app.chat_streaming import stream_response
@@ -183,11 +183,14 @@ def _prepare(ctx, arguments):
             proposed["semantic_mode"] = decision["mode"]
         elif proposed.get("semantic_mode") == "full" and not route.get("complete_study"):
             _require_data_scope(ctx)
-            from app.data_service import search_patents
+            from app.data_service import patent_search_statement
             with session_scope() as session:
-                total = len(search_patents(session, session.get(Project, ctx.project_id), basis)["items"])
+                statement = patent_search_statement(session, session.get(Project, ctx.project_id), basis)
+                total = session.scalar(select(func.count()).select_from(
+                    statement.with_only_columns(PatentApplication.id).subquery()))
             wait_for_input(ctx, "semantic_analysis_confirmation", "选择分析深度", total_count=total,
-                           model_requests=(total + 9) // 10 + 3, concurrency=4)
+                           model_requests=(total + 9) // 10 + 3,
+                           concurrency=get_settings().semantic_extraction_concurrency)
         elif not route.get("complete_study"):
             proposed["semantic_mode"] = "off"
     plan = prepare_execution(ctx, proposed)
@@ -474,6 +477,13 @@ def _invoke(ctx, state, name, arguments, call_id):
         action = arguments.get("request", {}).get("action", "analyze")
         ctx.emit("activity.updated", {"id": child_id, "kind": action, "status": "running"})
         execute_run(child_id)
+    elif child_id in state["children"] and name in {"get_run", "get_run_events"} and get_settings().dispatch_max_inflight:
+        # Recovered queued children must not wait for the parent's own slot.
+        from app.jobs import execute_run
+        execute_run(child_id)
+        with session_scope() as session:
+            ctx.guard(session)
+            value = public_value(jsonable_encoder(tool_service.invoke(session, name, arguments)))
     if child_id and child_id in state["children"] and name in {"start_semantic_analysis", "start_agent_task", "finish_semantic_analysis", "finish_report_draft", "save_research_strategy", "generate_report_image", "retry_run", "get_run", "get_run_events"}:
         _collect_child(ctx, state, child_id)
         if name in {"start_semantic_analysis", "save_research_strategy"}:

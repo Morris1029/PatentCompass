@@ -48,6 +48,20 @@ function ReportResultCard({ report, navigate }: { report: Json; navigate?: Navig
   const summary = Object.entries(report.change_summary || {}).filter(([, count]) => Number(count) > 0).map(([kind, count]) => `${summaryLabels[kind] || "内容"} ${count} 处`).join(" · ");
   return <button type="button" className="report-result-card" onClick={() => navigate?.({ view: "report", research: report.research_id || null, version: report.report_version_id, diff: report.parent_id || null, anchor: null, message: null })}><span className="report-result-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M7 3h7l4 4v14H6V3h1Zm7 0v5h4M9 12h6m-6 4h6" strokeLinecap="round" strokeLinejoin="round" /></svg></span><span className="report-result-copy"><strong>报告{report.research_number ? ` ${researchLabel(report)}` : ""} · {initial ? "新增报告" : report.change_count !== undefined ? `改动 ${report.change_count} 处` : "修改已保存"}</strong><span>{initial ? "报告已保存，可打开阅读全文。" : summary || "打开报告，查看本次改动与原文对照。"}</span><span className="report-result-link">{initial ? "打开报告" : "查看改动"} →</span></span></button>;
 }
+function resultPaths(run?: Json, project?: Json) {
+  const paths = ["/api/projects?limit=200", "/api/conversation-notifications", "/api/management/runs"];
+  const projectId = run?.project_id || project?.id;
+  const researchId = run?.research_id || project?.research_id;
+  const reportId = run?.result?.report_id || project?.report_id;
+  if (projectId) paths.push(`/api/projects/${projectId}`);
+  if (run?.conversation_id) paths.push(`/api/conversations/${run.conversation_id}`);
+  if (researchId) paths.push(`/api/research-versions/${researchId}`);
+  if (reportId) paths.push(`/api/reports/${reportId}`);
+  if (run?.result?.chart_id) paths.push(`/api/charts/${run.result.chart_id}`);
+  if (["import", "merge_import", "index", "index_embeddings"].includes(run?.kind)) paths.push("/api/datasets", "/api/exploration/versions");
+  return paths;
+}
+
 export function TaskCard({ id: initialId, project, onResult, kinds, presentation, hasReply, navigate, artifacts = [], reply, replyExtras, targetMessageId, isAnswerVersion = false, historical = false }: { id: string; project?: Json; onResult?: (result: Json) => void; kinds?: string[]; presentation?: "chat"; hasReply?: boolean; navigate?: Navigate; artifacts?: Json[]; reply?: Json; replyExtras?: React.ReactNode; targetMessageId?: string | null; isAnswerVersion?: boolean; historical?: boolean }) {
   const [id, setId] = useState(initialId);
   useEffect(() => { setId(initialId); }, [initialId]);
@@ -55,7 +69,7 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
   const [connected, setConnected] = useState(false);
   const archived = historical && reply && !artifacts.some(card => card.type !== "task") && !expanded;
   const { data: run, error: runError, mutate } = useApi(archived ? null : `/api/runs/${id}?view=progress`,
-    state => terminal(state?.status) ? 0 : connected ? 15000 : 2000);
+    state => terminal(state?.status) ? 0 : state?.status === "waiting_input" ? 5000 : connected ? 15000 : 2000);
   const researchId = run?.input_request?.target_research_id || run?.research_id;
   const { data: research } = useApi(researchId && run?.status === "waiting_input" ? `/api/research-versions/${researchId}` : null, 6000);
   const context = withResearchContext(project || {}, research || (researchId ? { id: researchId } : undefined), research?.context || run?.context);
@@ -73,10 +87,13 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
     if (!run || run.id !== id || terminal(run.status) || run.status === "waiting_input" || (kinds && !kinds.includes(run.kind))) return;
     let source: EventSource | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
     let cursor = useStore.getState().cursors[id] || 0;
     const disconnect = () => {
       if (timer) clearTimeout(timer);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = undefined;
       source?.close();
       source = undefined;
       setConnected(false);
@@ -95,8 +112,12 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
         useStore.getState().cursor(id, seq);
         setEvents(old => [...old.filter(item => item.seq !== seq), event].slice(-30));
         if (["run.completed", "run.failed", "run.waiting_input", "input.required"].includes(event.event_type)) {
+          if (refreshTimer) clearTimeout(refreshTimer);
+          refreshTimer = undefined;
           source?.close(); setConnected(false); mutate();
-        } else if (["agent.phase.changed", "plan.ready", "evidence.ready", "activity.updated", "artifact.ready"].includes(event.event_type)) mutate();
+        } else if (["agent.phase.changed", "plan.ready", "evidence.ready", "activity.updated", "artifact.ready"].includes(event.event_type) && !refreshTimer) {
+          refreshTimer = setTimeout(() => { refreshTimer = undefined; void mutate(); }, 250);
+        }
       };
       for (const type of ["agent.phase.changed", "agent.tool.called", "agent.tool.completed", "message.phase_completed", "step.updated", "run.started", "run.completed", "run.failed", "run.waiting_input", "input.required", "message.started", "message.delta", "message.reset", "message.completed", "analysis.ready", "analysis.progress", "report.ready", "report.progress", "chart.ready", "evidence.ready", "plan.ready", "activity.updated", "artifact.ready", "progress", "semantic.progress"]) source.addEventListener(type, handle as EventListener);
       source.onerror = event => {
@@ -119,12 +140,12 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
   useEffect(() => {
     if (run?.id !== id || !terminal(run.status) || completed.current) return;
     completed.current = true;
-    if (presentation !== "chat" || (!hasReply && !reply && !historical)) refresh();
+    if (presentation !== "chat" || (!hasReply && !reply && !historical)) refresh(...resultPaths(run, project));
     if (run.status === "succeeded") onResult?.(run.result);
   }, [id, run, onResult, presentation, hasReply, reply, historical]);
   const action = async (name: string, body = {}) => {
     if (actionBusy) return;
-    try { setActionBusy(true); setError(undefined); const result = await post(`/api/runs/${id}/${name}`, body); if (name === "retry") { if (project) track(project.id, result.run_id); setId(result.run_id); } await mutate(); await refresh(); if (name === "inputs" && result.conversation_id && result.conversation_id !== run?.conversation_id && navigate) navigate({ view: "chat", conversation: result.conversation_id, research: result.research_id || run?.input_request?.target_research_id || null, message: result.message_id || null, version: null, diff: null, anchor: null }); }
+    try { setActionBusy(true); setError(undefined); const result = await post(`/api/runs/${id}/${name}`, body); if (name === "retry") { if (project) track(project.id, result.run_id); setId(result.run_id); } await mutate(); await refresh(...resultPaths(run, project)); if (name === "inputs" && result.conversation_id && result.conversation_id !== run?.conversation_id && navigate) navigate({ view: "chat", conversation: result.conversation_id, research: result.research_id || run?.input_request?.target_research_id || null, message: result.message_id || null, version: null, diff: null, anchor: null }); }
     catch (e) { setError(e); }
     finally { setActionBusy(false); }
   };

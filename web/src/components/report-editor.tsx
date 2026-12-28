@@ -197,8 +197,8 @@ export default function ReportEditor({ project, version, currentId, editable, on
   const [chartChoice, setChartChoice] = useState(""); const [assets, setAssets] = useState<Json>(version.content.assets || {});
   const [diagram, setDiagram] = useState<{ spec: Diagram; position?: number }>(); const [prompt, setPrompt] = useState("");
   const [imageRun, setImageRun] = useState<string>(); const [imageBusy, setImageBusy] = useState(false); const [instruction, setInstruction] = useState("");
-  const { data: task } = useApi(run ? `/api/runs/${run}` : null, value => ["succeeded", "failed", "cancelled"].includes(value?.status) ? 0 : 1500);
-  const { data: imageTask } = useApi(imageRun ? `/api/runs/${imageRun}` : null, value => ["succeeded", "failed", "cancelled"].includes(value?.status) ? 0 : 1500);
+  const { data: task } = useApi(run ? `/api/runs/${run}?view=progress` : null);
+  const { data: imageTask } = useApi(imageRun ? `/api/runs/${imageRun}?view=progress` : null, value => mode !== "image" && !["succeeded", "failed", "cancelled"].includes(value?.status) ? 2000 : 0);
   const dirty = JSON.stringify(doc) !== JSON.stringify(initial.current);
   const latest = useRef({ doc, dirty }); latest.current = { doc, dirty };
   const editor = useEditor({ extensions, content: initial.current, immediatelyRender: false,

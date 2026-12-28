@@ -67,14 +67,14 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
   const fileInput = useRef<HTMLInputElement>(null);
   const chat = useRef<HTMLElement>(null); const scroll = useRef<HTMLDivElement>(null); const scrollContent = useRef<HTMLDivElement>(null); const textarea = useRef<HTMLTextAreaElement>(null); const followBottom = useRef(!targetMessage);
   useChatViewport(chat);
-  const { data: messages, error: messagesError } = useApi<Page>(conversationId ? `/api/conversations/${conversationId}/messages?limit=200&latest=true` : null, 20000);
+  const { data: messages, error: messagesError } = useApi<Page>(conversationId ? `/api/conversations/${conversationId}/messages?limit=200&latest=true` : null);
   const { data: messageContext, error: contextError } = useApi<Page & { target_message_id: string }>(conversationId && targetMessage ? `/api/conversations/${conversationId}/messages/${targetMessage}/context` : null);
   const target = messageContext?.target_message_id || targetMessage;
   const versionPath = conversationId ? `/api/conversations/${conversationId}/answer-versions` : null;
-  const { data: versions, error: versionsError } = useApi<AnswerVersions>(versionPath, value => value?.active_run_id ? 3000 : 20000);
+  const { data: versions, error: versionsError } = useApi<AnswerVersions>(versionPath, value => value?.active_run_id ? 3000 : 0);
   const conflictingSources = !!draft?.selection && (!!draft.reference || patents.length > 0);
   const blocked = busy || !!versions?.active_run_id || conflictingSources;
-  const { data: materials } = useApi<Page>(project ? `/api/projects/${project.id}/materials?limit=200` : null, attachments.length ? 2000 : 0);
+  const { data: materials } = useApi<Page>(project ? `/api/projects/${project.id}/materials?limit=200` : null, attachments.some(item => ["uploading", "pending", "parsing"].includes(item.status)) ? 2000 : 0);
   useEffect(() => {
     setOlder([]); setError(undefined); setEdit(undefined); setVersionError(undefined); setPatentEvidence(undefined);
     fileCache.current.clear(); versionRequest.current = undefined;
@@ -103,7 +103,7 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
       }
       setAttachments(current => current.map(item => item.localId === attachment.localId ? { ...item, materialId: result.material_id || result.id || item.materialId, runId: result.run_id, status: result.status === "ready" ? "ready" : "parsing", error: undefined } : item));
       if (result.run_id) track(project.id, result.run_id);
-      await refresh();
+      await refresh(`/api/projects/${project.id}/materials`, `/api/projects/${project.id}`, "/api/management/runs");
     } catch (e) { setAttachments(current => current.map(item => item.localId === attachment.localId ? { ...item, status: "failed", error: e instanceof Error ? e.message : "上传失败" } : item)); }
   };
   const selectFiles = (files: FileList | null) => {
@@ -416,9 +416,9 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
             }}>改写并重发</button>}
         </div> : replyActions(message)}
         {!message.run_id && (message.cards || []).filter((card: Json) => card.type !== "task").map((card: Json, i: number) => <div className="artifact-card" key={card.id || i}><strong>{card.report_version_id ? `导航报告${card.research_number ? ` · ${researchLabel(card)}` : ""}` : card.title || card.summary || (card.analysis_id ? "研究分析已完成" : card.chart_version_id ? "图表新版本" : "研究成果")}</strong><p className="small muted">{card.description}</p><div className="actions">{card.type === "forward" && card.conversation_id && <button className="text-button" onClick={() => navigate({ view: "chat", conversation: card.conversation_id, research: card.research_id || null, message: card.message_id || null, version: null, diff: null, anchor: null })}>前往报告主对话 →</button>}{(card.report_version_id || card.version_id) && <button className="text-button" onClick={() => navigate({ view: "report", research: card.research_id || null, version: card.report_version_id || card.version_id, diff: card.parent_id || "parent", anchor: card.block_id || null, message: null })}>查看改动 →</button>}{card.analysis_id && <AnalysisLink item={card} researchId={project?.research_id} navigate={navigate} />}</div></div>)}
-        {message.role !== "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" hasReply navigate={navigate} artifacts={message.cards || []} />}
-      </div></article>{message.role === "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" navigate={navigate} historical={message.id !== latest?.id} reply={replies.get(message.run_id)} artifacts={replies.get(message.run_id)?.cards || []} replyExtras={<>{citations(replies.get(message.run_id))}{replyActions(replies.get(message.run_id))}</>} targetMessageId={target} />}</Fragment>)}
-      {versions?.active_run_id && <TaskCard key={versions.active_run_id} id={versions.active_run_id}
+        {message.role !== "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" hasReply navigate={navigate} artifacts={message.cards || []} isAnswerVersion={versions?.active_run_id === message.run_id} />}
+      </div></article>{message.role === "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" navigate={navigate} historical={message.id !== latest?.id} reply={replies.get(message.run_id)} artifacts={replies.get(message.run_id)?.cards || []} replyExtras={<>{citations(replies.get(message.run_id))}{replyActions(replies.get(message.run_id))}</>} targetMessageId={target} isAnswerVersion={versions?.active_run_id === message.run_id} />}</Fragment>)}
+      {versions?.active_run_id && !taskOwners.has(versions.active_run_id) && <TaskCard key={versions.active_run_id} id={versions.active_run_id}
         project={project} presentation="chat" isAnswerVersion />}
       {versions?.failed_run && !versions.active_run_id && <p role="status" className="notice"
         data-run-id={versions.failed_run.run_id} data-run-status="failed">重新回答未完成：{versions.failed_run.message}</p>}

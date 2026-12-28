@@ -4,6 +4,7 @@ import json
 import re
 
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.db import session_scope
 from app.errors import AppError
@@ -445,6 +446,8 @@ def _artifact_details(session, activity):
 
 
 def activities_for_run(session, run):
+    from app.task_service import public_step_query
+
     # Retry attempts remain one conversation turn, including work already completed by an earlier attempt.
     chain, seen, current = [], set(), run
     while current and current.id not in seen:
@@ -453,7 +456,7 @@ def activities_for_run(session, run):
         current = session.get(ResearchRun, current.retry_of_id) if current.retry_of_id else None
     activities = {}
     for attempt in reversed(chain):
-        steps = session.scalars(select(RunStep).where(RunStep.run_id == attempt.id).order_by(RunStep.created_at)).all()
+        steps = session.scalars(public_step_query(attempt.id).options(defer(RunStep.result))).all()
         by_key = {step.key: step for step in steps}
         events = session.scalars(select(RunEvent).where(RunEvent.run_id == attempt.id,
                                     RunEvent.event_type.in_(["activity.updated", "analysis.progress"]))

@@ -4,10 +4,10 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import Text, cast, func, select
 
 from app.config import get_settings
-from app.data_service import _filtered_statement, search_patents, validate_scope
+from app.data_service import _filtered_statement, embedding_index_condition as index_condition, search_patents, validate_scope
 from app.errors import AppError
 from app.models import (AnalysisResult, Dataset, DatasetVersion, Evidence, PatentApplication as Patent,
                         PatentEmbedding as Vector, PatentPublication, ResearchRun, ScopeVersion, SemanticMembership)
@@ -88,8 +88,11 @@ def research_member_ids(session, project_id, version, scope):
 
 
 def require_research_members(session, project_id, selection):
-    allowed = research_member_ids(session, project_id, selection["version"], selection["scope"])
-    if not set(selection["ids"]).issubset(allowed):
+    requested = set(selection["ids"])
+    statement = research_scope_statement(session, project_id, selection["version"], selection["scope"])
+    members = _filtered_statement([selection["version"]], {"application_ids": list(requested)}, statement=statement)
+    count = session.scalar(select(func.count()).select_from(members.with_only_columns(Patent.id).subquery()))
+    if count != len(requested):
         raise AppError(409, "OUTSIDE_RESEARCH_SCOPE", "所选集合含研究范围外的申请，请先更新研究范围")
 
 
@@ -145,13 +148,14 @@ def create_selection(session, project, research, body):
         body.q, body.applicant, body.application_number, body.publication_number, body.ipc, body.start, body.end
     )):
         # Explicit selections need membership and ordering, not full patent documents.
-        statement = base.with_only_columns(Patent.id).where(Patent.id.in_(filters["application_ids"]))
+        statement = _filtered_statement([version], {"application_ids": filters["application_ids"]},
+                                        statement=base).with_only_columns(Patent.id)
         ids = list(session.scalars(statement.order_by(Patent.application_date.desc(), Patent.id)))
         result = {"mode": "field", "requested_mode": body.mode}
     else:
         result = search_patents(session, project, {**search, "scope_version_id": scope if search_scope == "research" else None,
-                                                   "dataset_version_ids": [version]})
-        ids = [r.id for r in result["items"]]
+                                                   "dataset_version_ids": [version]}, ids_only=True)
+        ids = result["items"]
     if body.ids:
         chosen = set(ids)
         if chosen != set(filters["application_ids"]):
@@ -177,13 +181,6 @@ def create_selection(session, project, research, body):
     session.add(entry)
     session.flush()
     return {"id": entry.id, "count": len(ids)}
-
-
-def index_condition():
-    text = Patent.title + "\n" + Patent.abstract
-    return (Vector.model == get_settings().embedding_model) & (
-        Vector.text_sha256 == func.encode(func.sha256(func.convert_to(text, "UTF8")), "hex")
-    ) & (Vector.dimension == func.vector_dims(Vector.embedding)) & (func.vector_norm(Vector.embedding) > 0)
 
 
 def versions(session):
@@ -258,14 +255,16 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
     if not scope_row or scope_row.project_id != project.id:
         raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
     dataset = _filtered_statement([version], {})
-    dataset_count = session.scalar(select(func.count()).select_from(dataset.subquery()))
-    research_ids = research_member_ids(session, project.id, version, scope)
-    research_count = len(research_ids)
+    dataset_count = session.scalar(select(func.count()).select_from(dataset.with_only_columns(Patent.id).subquery()))
+    research_source = _filtered_statement([version], scope_row.content)
+    research_ids = research_source.with_only_columns(Patent.id)
+    research_count = session.scalar(select(func.count()).select_from(research_ids.subquery()))
     if saved:
         search_scope = selection_search_scope(saved)
-        ids = set(saved["ids"])
-        total_count = session.scalar(select(func.count()).select_from(
-            _filtered_statement([version], {"application_ids": saved["ids"]}).subquery()))
+        saved_members = select(func.jsonb_array_elements_text(Evidence.content["ids"])).where(
+            Evidence.id == str(identifier), Evidence.kind == "explore_set")
+        members = dataset.where(cast(Patent.id, Text).in_(saved_members)).with_only_columns(Patent.id)
+        total_count = session.scalar(select(func.count()).select_from(members.subquery()))
         if total_count != len(saved["ids"]):
             raise AppError(409, "INCOMPLETE_SELECTION", "原集合存在不可访问记录，不能使用其他版本代替")
         base_count = saved.get("base_count")
@@ -274,15 +273,18 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
                           if saved.get("parent") else research_count)
         page_ids = saved["ids"][offset:offset + limit if limit is not None else None]
         source = _filtered_statement([version], {"application_ids": page_ids})
+        research_overlap_count = session.scalar(select(func.count()).select_from(
+            research_ids.where(Patent.id.in_(members)).subquery()))
     elif search_scope == "dataset":
-        ids = None
+        members = None
         source = dataset
         total_count = base_count = dataset_count
+        research_overlap_count = research_count
     else:
-        ids = research_ids
-        source = _filtered_statement([version], scope_row.content)
+        members = research_ids
+        source = research_source
         total_count = base_count = research_count
-    research_overlap_count = research_count if ids is None else len(ids.intersection(research_ids))
+        research_overlap_count = research_count
     # Fetch list metadata only. Narrative text is loaded on opening a record.
     statement = list_metadata(source)
     if saved:
@@ -292,20 +294,26 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
     else:
         statement = statement.order_by(Patent.application_date.desc(), Patent.id).offset(offset).limit(limit)
         items = [dict(r) for r in session.execute(statement).mappings()]
+    page_ids = [item["id"] for item in items]
+    page_research_ids = set(session.scalars(research_ids.where(Patent.id.in_(page_ids))))
     for item in items:
-        item["in_research"] = item["id"] in research_ids
+        item["in_research"] = item["id"] in page_research_ids
     from app.patent_bibliography import add_publications
     add_publications(session, items)
-    histories = session.execute(select(AnalysisResult.id, AnalysisResult.created_at, AnalysisResult.patent_ids,
+    member_id = func.jsonb_array_elements_text(AnalysisResult.patent_ids).column_valued("member_id")
+    intersection = select(func.count(func.distinct(member_id))).correlate(AnalysisResult)
+    if members is not None:
+        intersection = intersection.where(member_id.in_(members.with_only_columns(cast(Patent.id, Text))))
+    histories = session.execute(select(AnalysisResult.id, AnalysisResult.created_at,
+        func.jsonb_array_length(AnalysisResult.patent_ids), intersection.scalar_subquery(),
         AnalysisResult.summary["semantic"]["review_count"])
         .where(AnalysisResult.project_id == project.id, AnalysisResult.scope_version_id == scope,
                AnalysisResult.dataset_version_ids == [version], AnalysisResult.summary["semantic"].isnot(None))
         .order_by(AnalysisResult.created_at.desc()))
     choices = []
-    for key, dt, members, review_count in histories:
-        count = len(set(members)) if ids is None else len(ids.intersection(members))
+    for key, dt, member_count, count, review_count in histories:
         if count:
-            exact = count == total_count == len(members)
+            exact = count == total_count == member_count
             choices.append({"id": key, "date": dt, "count": count, "same_set": exact,
                             "review_count": review_count if exact else None})
     active = analysis_id or saved.get("analysis_id")
@@ -319,12 +327,11 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
         row = analysis_for(session, project.id, active, version, scope)
         taxonomy = (row.views.get("technology", {}).get("data") or {}).get("taxonomy", {})
         coverage = select(SemanticMembership.status, func.count()).where(SemanticMembership.analysis_id == row.id)
-        if ids is not None:
-            coverage = coverage.where(SemanticMembership.application_id.in_(ids))
+        if members is not None:
+            coverage = coverage.where(SemanticMembership.application_id.in_(members))
         counts = dict(session.execute(coverage.group_by(SemanticMembership.status)).all())
         classification_counts = {"classified": counts.get("classified", 0), "review": counts.get("review", 0),
                                  "unprocessed": total_count - counts.get("classified", 0) - counts.get("review", 0)}
-        page_ids = [item["id"] for item in items]
         members = {m.application_id: m for m in session.scalars(select(SemanticMembership)
                    .where(SemanticMembership.analysis_id == row.id, SemanticMembership.application_id.in_(page_ids)))}
         for item in items:
@@ -468,8 +475,11 @@ def task_filters(session, ctx):
 
 def message_selection(session, project, identifier):
     group = frozen(session, project.id, identifier)
-    rows = {p.id: p for p in session.scalars(select(Patent).where(
-        Patent.dataset_version_id == group["version"], Patent.id.in_(group["ids"])))}
+    fields = [Patent.id, Patent.application_number, Patent.title]
+    if len(group["ids"]) <= 30:
+        fields.append(Patent.abstract)
+    statement = _filtered_statement([group["version"]], {"application_ids": group["ids"]}).with_only_columns(*fields)
+    rows = {p.id: p for p in session.execute(statement)}
     if not rows or len(rows) != len(group["ids"]):
         raise AppError(409, "INCOMPLETE_SELECTION", "所选证据为空或无法完整访问")
     return [{"selection_id": str(identifier), "application_id": p.id, "application_number": p.application_number,

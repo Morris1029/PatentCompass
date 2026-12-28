@@ -6,7 +6,7 @@ import logging
 import threading
 from datetime import timedelta
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.config import get_settings
@@ -98,10 +98,14 @@ class RunContext:
             self.kind = row.kind
             self.conversation_id = row.conversation_id
 
-    def guard(self, session):
+    def guard(self, session, *, lock=True):
         with session.no_autoflush:
-            row = session.scalar(select(ResearchRun).where(ResearchRun.id == self.run_id)
-                                 .with_for_update().execution_options(populate_existing=True))
+            if lock:
+                row = session.scalar(select(ResearchRun).where(ResearchRun.id == self.run_id)
+                                     .with_for_update().execution_options(populate_existing=True))
+            else:
+                row = session.execute(select(ResearchRun.lease_token, ResearchRun.lease_expires_at,
+                    ResearchRun.cancellation_requested, ResearchRun.status).where(ResearchRun.id == self.run_id)).first()
         if not row or row.lease_token != self.lease_token or not row.lease_expires_at or row.lease_expires_at <= utcnow():
             raise LeaseLost()
         if row.cancellation_requested or row.status == "cancelling":
@@ -127,11 +131,14 @@ class RunContext:
                     emit_event(session, parent.id, "activity.updated", {"id": self.run_id,
                         "kind": "analyze", "status": "running", "phase": phase, **payload})
 
-    def step(self, key, callback):
+    def step_fingerprint(self):
         payload = {key: value for key, value in self.payload.items() if key not in CONTROL_FIELDS}
-        fingerprint = hashlib.sha256(json.dumps({"pipeline": 1, "kind": self.kind, "payload": payload,
+        return hashlib.sha256(json.dumps({"pipeline": 1, "kind": self.kind, "payload": payload,
                                                 "scope": self.scope_version_id, "datasets": self.dataset_version_ids},
                                                sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def step(self, key, callback):
+        fingerprint = self.step_fingerprint()
         with session_scope() as session:
             run = self.guard(session)
             step = session.scalar(select(RunStep).where(RunStep.run_id == self.run_id, RunStep.key == key))
@@ -340,8 +347,14 @@ def execute_run(run_id: str):
 
 
 def dispatch_pending():
-    from app.worker import celery_app
+    from app.worker import broker_has_waiting_tasks, celery_app
+    settings = get_settings()
     with session_scope() as session:
+        if settings.dispatch_max_inflight:
+            # Serialize admission across API replicas, without holding a lock
+            # between dispatcher ticks or during the actual task execution.
+            if not session.scalar(select(func.pg_try_advisory_xact_lock(214905791))):
+                return
         expired = session.scalars(select(ResearchRun).where(ResearchRun.status.in_(["running", "cancelling"]),
                                                           ResearchRun.lease_expires_at < utcnow())
                                   .with_for_update(skip_locked=True).limit(20)).all()
@@ -352,11 +365,38 @@ def dispatch_pending():
             run.status = "cancelled" if run.cancellation_requested else "queued"
             run.dispatch_pending = not run.cancellation_requested
             emit_event(session, run.id, "step.updated", {"step": "recovery", "status": run.status})
-        pending = session.scalars(select(ResearchRun).where(ResearchRun.status == "queued")
-                                  .order_by(ResearchRun.created_at).with_for_update(skip_locked=True).limit(20)).all()
+        retry_before = utcnow() - timedelta(seconds=settings.dispatch_retry_seconds)
+        queued = ResearchRun.status == "queued"
+        eligible = or_(ResearchRun.dispatch_pending.is_(True), ResearchRun.dispatched_at.is_(None),
+                       ResearchRun.dispatched_at <= retry_before)
+        limit = 20
+        if settings.dispatch_max_inflight:
+            # Nested tasks run in their parent's existing worker slot. Counting
+            # them here is conservative and prevents adding more root work.
+            active = session.scalar(select(func.count()).select_from(ResearchRun).where(or_(
+                ResearchRun.status.in_(["running", "cancelling"]),
+                and_(queued, ResearchRun.dispatch_pending.is_(False),
+                     ResearchRun.dispatched_at > retry_before))))
+            limit = min(limit, settings.dispatch_max_inflight - active)
+            if limit <= 0:
+                return
+        order = [ResearchRun.created_at, ResearchRun.id]
+        if settings.dispatch_max_inflight:
+            # Explicit chat may be picked ahead of recent bulk jobs. Age the
+            # entire backlog into FIFO to avoid indefinitely postponing work.
+            order.insert(0, case((ResearchRun.created_at <= utcnow() - timedelta(seconds=120), 0),
+                                 (ResearchRun.kind == "chat", 1), else_=2))
+        pending = session.scalars(select(ResearchRun).where(queued, eligible)
+                                  .order_by(*order)
+                                  .with_for_update(skip_locked=True).limit(limit)).all()
+        if pending and settings.dispatch_max_inflight:
+            try:
+                if broker_has_waiting_tasks():
+                    return
+            except Exception:
+                logger.warning("Queue unavailable; pending runs remain in the database")
+                return
         for run in pending:
-            if not run.dispatch_pending and run.dispatched_at and run.dispatched_at > utcnow() - timedelta(seconds=30):
-                continue
             try:
                 celery_app.send_task("patentcompass.execute_run", args=[run.id], task_id=run.id, retry=False)
             except Exception:

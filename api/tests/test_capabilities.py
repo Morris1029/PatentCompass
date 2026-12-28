@@ -204,14 +204,19 @@ def test_dataset_reference_checks_ownership_and_freezes_selected_records(client,
     assert task.status_code == 202, task.text
     run = db_session.get(ResearchRun, task.json()["run_id"])
     assert run.payload["source_dataset_version_ids"] == [version.id]
-    assert run.payload["input"]["dataset_version_ids"] is None
-    assert [record["id"] for record in run.payload["input"]["records"]] == [rows[0].id]
+    assert run.payload["input"]["dataset_version_ids"] == [version.id]
+    assert run.payload["input"]["records"] is None
+    assert run.payload["source_snapshot"] == {"run_id": run.id, "count": 1, "chunks": 1}
+    frozen = db_session.scalar(select(RunStep).where(RunStep.run_id == run.id,
+        RunStep.key == capability_service.SOURCE_STEP_PREFIX + "00000000"))
+    assert [record["id"] for record in frozen.result["records"]] == [rows[0].id]
     original_title = rows[0].title
     rows[0].title = "MUTATED AFTER SUBMISSION"
     db_session.flush()
     completed = _complete(client, task.json())
     snapshot = completed["result"]["content"]["representative_snapshot"]
     assert len(snapshot) == 1 and snapshot[0]["title"] == original_title
+    assert all(not step["key"].startswith(capability_service.SOURCE_STEP_PREFIX) for step in completed["steps"])
     owner.owner_id = "other-owner"
     db_session.flush()
     assert _invoke(client, "compute_statistics", payload).status_code == 404
@@ -225,6 +230,40 @@ def test_not_ready_dataset_cannot_be_submitted(client, db_session, dataset):
     response = _invoke(client, "build_report", {"dataset_version_ids": [version.id]}, "not-ready")
     assert response.status_code == 409 and response.json()["code"] == "DATASET_NOT_READY"
     assert db_session.scalar(select(func.count()).select_from(ResearchRun)) == 0
+
+
+def test_dataset_snapshot_chunks_and_search_match_explicit_contract(client, db_session, dataset, monkeypatch):
+    _, version, rows = dataset
+    monkeypatch.setattr(capability_service, "SOURCE_BATCH_SIZE", 1)
+    payload = {"dataset_version_ids": [version.id], "queries": ["landing", "battery"], "mode": "keywords", "limit": 1}
+    request = capability_service.validate("search_patents", payload)
+    original = capability_service._search_patents(db_session, request, capability_service._patents(db_session, request), None)
+    response = _invoke(client, "search_patents", payload)
+    assert response.status_code == 200
+    assert response.json() == original
+
+    submitted = _invoke(client, "build_report", {"dataset_version_ids": [version.id]}, "chunked-source")
+    run = db_session.get(ResearchRun, submitted.json()["run_id"])
+    assert run.payload["source_snapshot"]["chunks"] == 2
+    assert run.payload["source_snapshot"]["count"] == 2
+    assert run.payload["input"]["records"] is None
+    titles = {row.title for row in rows}
+    for row in rows:
+        row.title = "changed after submission"
+    db_session.flush()
+    completed = _complete(client, submitted.json())
+    assert {row["title"] for row in completed["result"]["content"]["representative_snapshot"]} == titles
+
+
+def test_dataset_source_id_filters_preserve_detached_nonmatches(client, dataset):
+    _, version, rows = dataset
+    source = {"dataset_version_ids": [version.id], "scope": {"application_ids": ["not-a-uuid", "{" + rows[0].id + "}"]}}
+    statistics = _invoke(client, "compute_statistics", source)
+    assert statistics.status_code == 200
+    assert statistics.json()["summary"]["application_count"] == 0
+    search = _invoke(client, "search_patents", {**source, "mode": "field"})
+    assert search.status_code == 200
+    assert search.json()["candidate_count"] == 0
 
 
 def test_embedding_task_updates_only_explicit_dataset_index(client, db_session, dataset, monkeypatch):
@@ -379,12 +418,19 @@ def test_classification_composes_into_independent_semantic_report(client, record
     def generate(messages, tools=None):
         value = json.loads(messages[-1]["content"])
         if "records" in value:
-            result = {"records": [{"id": row["id"], **{dimension: [{"label": dimension, "field": "abstract",
-                "quote": row["abstract"], "confidence": 0.9}] for dimension in ("elements", "methods", "scenarios")}}
-                for row in value["records"]]}
+            results = []
+            for row in value["records"]:
+                tags = ({"elements": ("摄像头", "camera"), "methods": ("自主降落", "autonomous landing"),
+                         "scenarios": ("移动平台", "moving platform")} if "camera" in row["abstract"] else
+                        {"elements": ("电池", "Battery"), "methods": ("电池充电", "Battery charging"),
+                         "scenarios": ("无人机充电", "charging for drones")})
+                results.append({"id": row["id"], **{dimension: [{"label": label, "field": "abstract",
+                    "quote": quote, "confidence": 0.9}] for dimension, (label, quote) in tags.items()}})
+            result = {"records": results}
         else:
             dimension = next(iter(value))
-            result = {dimension: [{"label": dimension, "members": [row["id"] for row in value[dimension]]}]}
+            assert dimension in {"elements", "methods", "scenarios"}
+            result = {dimension: [{"label": row["label"], "members": [row["id"]]} for row in value[dimension]]}
         return {"content": json.dumps(result)}
 
     monkeypatch.setattr(model_provider, "chat", generate)

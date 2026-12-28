@@ -3,6 +3,7 @@
 from patentcompass_agent import read_prompt
 
 import hashlib
+import heapq
 import json
 import re
 from collections import Counter, defaultdict
@@ -28,8 +29,13 @@ SCHEMA_VERSION = "semantic-v1"
 BATCH_SIZE = 20
 
 
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+def _digest(value, *, stream=False):
+    if not stream:
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256()
+    for part in json.JSONEncoder(ensure_ascii=False, sort_keys=True).iterencode(value):
+        digest.update(part.encode())
+    return digest.hexdigest()
 
 
 
@@ -500,29 +506,30 @@ def candidate_directions(patents, assignments, taxonomy):
     for index, ((method, scenario), support) in enumerate(sorted(pairs.items(), key=lambda pair: (-len(pair[1]), pair[0]))[:3]):
         direction_id = "direction-" + _digest([method, scenario])[:16]
         # Original English evidence supplies retrieval terms; translated labels do not pretend to match English abstracts.
-        quotes = [evidence["quote"] for application_id in support for evidence in
-                  assignments[application_id]["assignment"]["evidence"] if evidence["theme_id"] in {method, scenario}]
+        support_ids = set(support)
+        quotes = (evidence["quote"] for application_id in support for evidence in
+                  assignments[application_id]["assignment"]["evidence"] if evidence["theme_id"] in {method, scenario})
         words = Counter(word for quote in quotes for word in re.findall(r"[A-Za-z]{4,}", quote.lower())
                         if word not in {"that", "with", "from", "which", "there", "where", "said", "comprising", "method", "device", "system", "includes", "according",
                                         "unmanned", "aerial", "vehicle", "vehicles", "control", "based", "using", "provided", "present", "invention", "first", "second"})
         terms = [word for word, _ in words.most_common(8)]
-        comparisons = []
-        for patent in patents:
-            if patent.id in support:
-                continue
-            text = f"{patent.title}\n{patent.abstract}".lower()
-            matches = [word for word in terms if word in text]
-            assignment = assignments[patent.id]["assignment"]
-            shared = [dimension for dimension, theme in (("methods", method), ("scenarios", scenario)) if theme in assignment[dimension]]
-            if matches or shared:
-                comparisons.append((10 * len(shared) + len(matches), patent.id, matches, shared))
+        def comparisons():
+            for patent in patents:
+                if patent.id in support_ids:
+                    continue
+                text = f"{patent.title}\n{patent.abstract}".lower()
+                matches = [word for word in terms if word in text]
+                assignment = assignments[patent.id]["assignment"]
+                shared = [dimension for dimension, theme in (("methods", method), ("scenarios", scenario)) if theme in assignment[dimension]]
+                if matches or shared:
+                    yield (10 * len(shared) + len(matches), patent.id, matches, shared)
         comparison_rows = [{"application_id": application_id, "title": by_id[application_id].title,
                             "application_number": by_id[application_id].application_number,
                             "applicants": by_id[application_id].applicants,
                             "quote": (by_id[application_id].abstract or by_id[application_id].title)[:280], "matched_terms": matches,
                             "shared_semantic_dimensions": shared,
                             "status": "candidate_requires_review"}
-                           for _, application_id, matches, shared in sorted(comparisons, key=lambda row: (-row[0], row[1]))[:5]]
+                           for _, application_id, matches, shared in heapq.nsmallest(5, comparisons(), key=lambda row: (-row[0], row[1]))]
         priority = f"P{index + 1}"
         conditions = ["逐条核对相近记录的差异点", "补充权利要求、法律状态及外部完整检索"]
         actions = [{"id": direction_id + "-review", "title": "核对样本与本地对照记录", "status": "pending", "owner": "待分配"},
@@ -554,7 +561,7 @@ def candidate_directions(patents, assignments, taxonomy):
 
 
 def classification_source(records):
-    patents = [PatentRecord.model_validate(record) for record in records]
+    patents = (PatentRecord.model_validate(record) for record in records)
     return {"version": 1, "record_fingerprints": {
         patent.id: _digest(patent.model_dump(mode="json")) for patent in patents}}
 
@@ -609,11 +616,13 @@ def _validate_classification(patents, classification):
     return assignments, taxonomy
 
 
-def analysis_draft(records, classification, versions=None, publications=None):
+def analysis_draft(records, classification, versions=None, publications=None, *, include_row_details=True):
     """Compose checked classification into report-ready views, charts and original evidence.
 
     IDs are stable for a detached draft. A database publisher assigns its own IDs
     to a saved analysis while retaining the same pure content and counting rules.
+    Database publishers can omit the per-application detail arrays when those
+    records are persisted in their own normalized membership relation.
     """
     patents = [PatentRecord.model_validate(record) for record in records]
     assignments, taxonomy = _validate_classification(patents, classification)
@@ -628,7 +637,7 @@ def analysis_draft(records, classification, versions=None, publications=None):
                 "taxonomy_version": taxonomy["version"], "model": supplied_coverage.get("model", ""),
                 "counting_note": "按通过原文核验的各维度归属分别统计；待复核记录中已有可靠依据的维度仍计入，其余归属不计入。"}
     summary["semantic"] = coverage
-    identity = _digest({"source": classification["source"], "taxonomy": taxonomy, "assignments": assignments})
+    identity = _digest({"source": classification["source"], "taxonomy": taxonomy, "assignments": assignments}, stream=True)
     analysis_id = str(uuid5(NAMESPACE_URL, "patentcompass:analysis:" + identity))
     stable_id = lambda kind: str(uuid5(NAMESPACE_URL, f"{analysis_id}:{kind}"))
     themes = deepcopy(taxonomy["themes"])
@@ -665,7 +674,8 @@ def analysis_draft(records, classification, versions=None, publications=None):
                         "selections": {"dimension": dimension, "values": dict(theme_selections[kind]) if kind in DIMENSIONS else selections[kind]}}
     for dimension, title in (("annual_theme", "年度 × 技术方法"), ("subject_matrix", "主体 × 技术方法（前20申请人）")):
         charts[dimension] = {"kind": dimension, **heatmap_snapshot(dimension, title,
-            [patent.model_dump(mode="json") for patent in patents], assignments, themes["methods"])}
+            ({"id": patent.id, "application_date": patent.application_date, "applicants": patent.applicants}
+             for patent in patents), assignments, themes["methods"])}
     for kind in ("theme_profile", "method_scene"):
         chart = theme_snapshot(kind, assignments, themes)
         if chart["data"]["rows"]:
@@ -694,10 +704,16 @@ def analysis_draft(records, classification, versions=None, publications=None):
     def ready(data, kinds):
         return {"status": "ready", "data": data, "chart_ids": [charts[kind]["id"] for kind in kinds], "evidence_ids": list(evidence_ids)}
 
-    reviews = [{"application_id": application_id, "reasons": row["assignment"]["review_reasons"],
-                "descriptions": [DIMENSION_LABELS.get(reason.split(":")[0], "分类") + "：" +
-                    REVIEW_LABELS.get(reason.split(":")[-1], "需要复核") for reason in row["assignment"]["review_reasons"]]}
-               for application_id, row in assignments.items() if row["status"] == "review"]
+    technology = {"classification": "semantic", "taxonomy": themes, "taxonomy_version": taxonomy["version"],
+                  "unmapped_labels": taxonomy.get("unmapped_labels", {}), "coverage": coverage}
+    if include_row_details:
+        technology["review_records"] = [
+            {"application_id": application_id, "reasons": row["assignment"]["review_reasons"],
+             "descriptions": [DIMENSION_LABELS.get(reason.split(":")[0], "分类") + "：" +
+                 REVIEW_LABELS.get(reason.split(":")[-1], "需要复核") for reason in row["assignment"]["review_reasons"]]}
+            for application_id, row in assignments.items() if row["status"] == "review"]
+        technology["memberships"] = [{"application_id": application_id, **row} for application_id, row in assignments.items()]
+    technology["ipc"] = summary["ipc"]
     findings = [{"id": "finding-" + theme["id"], "text": f"{theme['label']}：样本内 {theme['count']} 条申请涉及该方法。",
                  "theme_id": theme["id"], "application_ids": theme_selections["methods"][theme["id"]]}
                 for theme in sorted(themes["methods"], key=lambda theme: (-theme["count"], theme["id"]))[:4]]
@@ -705,10 +721,8 @@ def analysis_draft(records, classification, versions=None, publications=None):
         "overview": ready({**summary, "findings": findings, "directions": directions,
             "risks": [risk for direction in directions for risk in direction["risks"]],
             "actions": [action for direction in directions for action in direction["actions"]]}, list(charts)),
-        "technology": ready({"classification": "semantic", "taxonomy": themes, "taxonomy_version": taxonomy["version"],
-            "unmapped_labels": taxonomy.get("unmapped_labels", {}), "coverage": coverage, "review_records": reviews,
-            "memberships": [{"application_id": application_id, **row} for application_id, row in assignments.items()],
-            "ipc": summary["ipc"]}, ["elements", "methods", "scenarios", "ipc"] + [k for k in ("theme_profile", "method_scene") if k in charts]),
+        "technology": ready(technology, ["elements", "methods", "scenarios", "ipc"] +
+                            [k for k in ("theme_profile", "method_scene") if k in charts]),
         "landscape": ready({"yearly": summary["yearly"], "applicants": summary["applicants"], "theme_dimension": "methods",
             "annual_theme": [{"year": year, "theme_id": theme_id, "count": count} for (year, theme_id), count in sorted(annual.items())],
             "subject_matrix": [{"applicant": applicant, "theme_id": theme_id, "count": count} for (applicant, theme_id), count in sorted(matrix.items())]},
@@ -723,11 +737,18 @@ def analysis_draft(records, classification, versions=None, publications=None):
 
 def classify_patents(records, generate_callable, hooks=None):
     """Run the same extraction, evidence checks, taxonomy and directions without application state."""
-    patents = [PatentRecord.model_validate(record) for record in records]
+    patents, fingerprints = [], {}
+    for record in records:
+        patent = PatentRecord.model_validate(record)
+        if patent.id in fingerprints:
+            raise CapabilityError(422, "DUPLICATE_PATENT_ID", "待分类记录的标识不能重复")
+        fingerprints[patent.id] = _digest(patent.model_dump(mode="json"))
+        # Extraction and directions use the original title, abstract, application
+        # number and applicants. Full records remain represented by their hashes.
+        patents.append(PatentRecord(id=patent.id, title=patent.title, abstract=patent.abstract,
+                                    application_number=patent.application_number, applicants=patent.applicants))
     if not patents:
         raise CapabilityError(422, "NO_SELECTED_PATENTS", "当前范围没有可分析的申请，请调整范围")
-    if len({patent.id for patent in patents}) != len(patents):
-        raise CapabilityError(422, "DUPLICATE_PATENT_ID", "待分类记录的标识不能重复")
     execution = hooks or InlineExecution()
     extractions = {}
     for offset in range(0, len(patents), BATCH_SIZE):
@@ -757,5 +778,5 @@ def classify_patents(records, generate_callable, hooks=None):
                 "classified_count": sum(row["status"] == "classified" for row in assignments.values()),
                 "review_count": sum(row["status"] == "review" for row in assignments.values()),
                 "total_count": len(patents), "taxonomy_version": taxonomy["version"]}
-    return {"source": classification_source(patents), "extractions": extractions, "taxonomy": taxonomy, "assignments": assignments,
+    return {"source": {"version": 1, "record_fingerprints": fingerprints}, "extractions": extractions, "taxonomy": taxonomy, "assignments": assignments,
             "directions": candidate_directions(patents, assignments, taxonomy), "coverage": coverage}

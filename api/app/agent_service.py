@@ -1,18 +1,17 @@
 """Portable-agent operations over the existing project and durable task services."""
 
 from collections import Counter
-from copy import deepcopy
 from dataclasses import dataclass
 import math
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app import agent_contracts as inputs, research_service
 from app.config import get_settings
 from app.errors import AppError
 from app.jobs import create_run, emit_event
-from app.models import (AnalysisResult, Chart, Dataset, DatasetVersion, Project, Report,
+from app.models import (AnalysisResult, Chart, Dataset, DatasetVersion, PatentApplication, Project, Report,
                         ReportVersion, ResearchRun, ResearchVersion, RunStep, ScopeVersion)
 from app.resource_service import idempotent, owned, record
 from patentcompass_core import semantics
@@ -120,22 +119,56 @@ def _run(session, identifier, *, writing=False):
     return run
 
 
-def _records(session, run):
-    from app.models import PatentApplication
-    identifiers = [item["id"] for item in run.payload["sources"]]
-    rows = {row.id: row for row in session.scalars(select(PatentApplication).where(PatentApplication.id.in_(identifiers)))}
+def _source_digest():
+    return PatentApplication.search_text_sha256
+
+
+def _records(session, run, sources=None):
+    from app.semantic_service import semantic_records
+
+    sources = run.payload["sources"] if sources is None else sources
     result = []
-    for item in run.payload["sources"]:
-        row = rows.get(item["id"])
-        if not row or row.dataset_version_id not in run.dataset_version_ids or text_hash(row) != item["sha256"]:
-            raise AppError(409, "AGENT_SOURCE_CHANGED", "冻结原文已变化，请重新开始分析")
-        result.append(row)
+    for offset in range(0, len(sources), 500):
+        batch = sources[offset:offset + 500]
+        rows = {row.id: row for row in semantic_records(session, select(PatentApplication).where(
+            PatentApplication.id.in_([item["id"] for item in batch])))}
+        for item in batch:
+            row = rows.get(item["id"])
+            if not row or row.dataset_version_id not in run.dataset_version_ids or text_hash(row) != item["sha256"]:
+                raise AppError(409, "AGENT_SOURCE_CHANGED", "冻结原文已变化，请重新开始分析")
+            result.append(row)
     return result
 
 
+def _check_sources(session, run):
+    sources = run.payload["sources"]
+    for offset in range(0, len(sources), 500):
+        batch = sources[offset:offset + 500]
+        rows = {row.id: row for row in session.execute(select(PatentApplication.id,
+            PatentApplication.dataset_version_id, _source_digest().label("sha256")).where(
+            PatentApplication.id.in_([item["id"] for item in batch])))}
+        for item in batch:
+            row = rows.get(item["id"])
+            if not row or row.dataset_version_id not in run.dataset_version_ids or row.sha256 != item["sha256"]:
+                raise AppError(409, "AGENT_SOURCE_CHANGED", "冻结原文已变化，请重新开始分析")
+
+
+def _step_rows(session, run, prefix, *, keys_only=False):
+    columns = [RunStep.key] if keys_only else [RunStep.key, RunStep.result]
+    return session.execute(select(*columns).where(
+        RunStep.run_id == run.id, RunStep.key.startswith(prefix, autoescape=True), RunStep.status == "succeeded")
+        .execution_options(yield_per=32))
+
+
 def _steps(session, run, prefix):
-    return {row.key: row.result for row in session.scalars(select(RunStep).where(
-        RunStep.run_id == run.id, RunStep.key.startswith(prefix), RunStep.status == "succeeded"))}
+    return {key: value for key, value in _step_rows(session, run, prefix)}
+
+
+def _check_batch_keys(session, run):
+    count = math.ceil(len(run.payload["sources"]) / semantics.BATCH_SIZE)
+    if set(_step_rows(session, run, "agent_batch_", keys_only=True).scalars()) != {
+            f"agent_batch_{index}" for index in range(count)}:
+        raise AppError(409, "SEMANTIC_BATCHES_INCOMPLETE", "请先提交全部原文批次")
 
 
 def _save_step(session, run, key, result):
@@ -152,11 +185,17 @@ def _save_step(session, run, key, result):
 
 
 def _extractions(session, run):
-    batches = _steps(session, run, "agent_batch_")
-    count = math.ceil(len(run.payload["sources"]) / semantics.BATCH_SIZE)
-    if set(batches) != {f"agent_batch_{index}" for index in range(count)}:
-        raise AppError(409, "SEMANTIC_BATCHES_INCOMPLETE", "请先提交全部原文批次")
-    return {key: value for batch in batches.values() for key, value in batch.items()}
+    _check_batch_keys(session, run)
+    return {key: value for _, batch in _step_rows(session, run, "agent_batch_") for key, value in batch.items()}
+
+
+def _taxonomy_labels(session, run):
+    _check_batch_keys(session, run)
+    labels = {dimension: set() for dimension in semantics.DIMENSIONS}
+    for _, batch in _step_rows(session, run, "agent_batch_"):
+        for dimension, values in semantics.taxonomy_labels(batch).items():
+            labels[dimension].update(values)
+    return {dimension: sorted(values) for dimension, values in labels.items()}
 
 
 def check_context(session, ctx):
@@ -269,12 +308,14 @@ def _execute(session, name, request):
     if name == "start_semantic_analysis" or request.action in {"analyze", "generate_report"}:
         _ready(session, context)
     if name == "start_semantic_analysis":
-        from app.data_service import search_patents
-        rows = search_patents(session, project, {"scope_version_id": context["scope_version_id"],
-            "dataset_version_ids": context["dataset_version_ids"]})["items"]
-        if not rows:
+        from app.data_service import patent_search_statement
+        statement = patent_search_statement(session, project, {"scope_version_id": context["scope_version_id"],
+            "dataset_version_ids": context["dataset_version_ids"]})
+        sources = [{"id": row.id, "sha256": row.sha256} for row in session.execute(statement.with_only_columns(
+            PatentApplication.id, _source_digest().label("sha256"))
+            .order_by(PatentApplication.application_date.desc(), PatentApplication.id).execution_options(yield_per=500))]
+        if not sources:
             raise AppError(422, "NO_SELECTED_PATENTS", "当前范围没有申请记录")
-        sources = [{"id": row.id, "sha256": text_hash(row)} for row in rows]
         previous = _run(session, request.reuse_run_id) if request.reuse_run_id else None
         if previous:
             if (previous.status != "succeeded" or previous.project_id != project.id
@@ -282,7 +323,7 @@ def _execute(session, name, request):
                     or previous.dataset_version_ids != context["dataset_version_ids"]
                     or previous.payload["sources"] != sources):
                 raise AppError(409, "SEMANTIC_REUSE_MISMATCH", "只能复用本项目相同范围与冻结原文的已完成任务")
-            _extractions(session, previous)
+            _check_batch_keys(session, previous)
         run = create_run(session, "agent_analysis", project, {"research_id": research.id if research else None,
             "external_agent": True, "agent_model": request.agent_model, "skill_version": request.skill_version,
             "expected_revision": context["revision"], "expected_analysis_id": context["analysis_id"],
@@ -292,20 +333,19 @@ def _execute(session, name, request):
         run.status, run.dispatch_pending = "waiting_input", False
         run.scope_version_id, run.dataset_version_ids = context["scope_version_id"], list(context["dataset_version_ids"])
         if previous:
-            for key, value in _steps(session, previous, "agent_batch_").items():
-                _save_step(session, run, key, deepcopy(value))
+            for key, value in _step_rows(session, previous, "agent_batch_"):
+                _save_step(session, run, key, value)
         run.input_request = {"id": run.id, "kind": "agent_semantics", "prompt": "由外部 Agent 分批提交语义标签和主题"}
         emit_event(session, run.id, "input.required", run.input_request)
-        return {**_batch_progress(session, run, rows, 0),
-                "batch_size": semantics.BATCH_SIZE, "batch_count": math.ceil(len(rows) / semantics.BATCH_SIZE)}
+        return {**_batch_progress(session, run, sources, 0), "batch_size": semantics.BATCH_SIZE}
     return _project_task(session, project, research, context, request)
 
 
 def _batch_progress(session, run, rows, index):
     count = math.ceil(len(rows) / semantics.BATCH_SIZE)
-    completed = sorted(int(key.rsplit("_", 1)[1]) for key in _steps(session, run, "agent_batch_"))
+    completed = {int(key.rsplit("_", 1)[1]) for key in _step_rows(session, run, "agent_batch_", keys_only=True).scalars()}
     return {"run_id": run.id, "status": run.status, "batch_index": index, "batch_count": count,
-        "total_count": len(rows), "completed_batches": completed,
+        "total_count": len(rows), "completed_batches": sorted(completed),
         "batch_status": "completed" if index in completed else "pending",
         "next_batch_index": next((value for value in range(count) if value not in completed), None),
         "processed_count": sum(min(semantics.BATCH_SIZE, len(rows) - value * semantics.BATCH_SIZE) for value in completed)}
@@ -313,15 +353,15 @@ def _batch_progress(session, run, rows, index):
 
 def _semantic_step(session, name, request):
     run = _run(session, request.run_id, writing=not TOOLS[name].read_only)
-    rows = _records(session, run)
+    sources = run.payload["sources"]
     if name in {"get_semantic_batch", "submit_semantic_batch"}:
         start = request.batch_index * semantics.BATCH_SIZE
-        batch = rows[start:start + semantics.BATCH_SIZE]
+        batch = _records(session, run, sources[start:start + semantics.BATCH_SIZE])
         if not batch:
             raise AppError(422, "BATCH_NOT_FOUND", "批次不存在")
         mapping = {f"p{index}": row for index, row in enumerate(batch)}
         if name == "get_semantic_batch":
-            return {**_batch_progress(session, run, rows, request.batch_index),
+            return {**_batch_progress(session, run, sources, request.batch_index),
                 "records": [{"id": key, "application_number": row.application_number,
                     "title": row.title, "abstract": row.abstract} for key, row in mapping.items()]}
         submitted = [item.model_dump() for item in request.records]
@@ -329,10 +369,10 @@ def _semantic_step(session, name, request):
             raise AppError(422, "SEMANTIC_COVERAGE_MISMATCH", "必须恰好提交本批全部短ID，不可重复、遗漏或新增")
         result = {mapping[item["id"]].id: semantics.validate_extraction(mapping[item["id"]], item) for item in submitted}
         _save_step(session, run, f"agent_batch_{request.batch_index}", result)
-        return {**_batch_progress(session, run, rows, request.batch_index),
+        return {**_batch_progress(session, run, sources, request.batch_index),
                 "review": {key: value["review_reasons"] for key, value in result.items() if value["review_reasons"]}}
-    extractions = _extractions(session, run)
-    labels = semantics.taxonomy_labels(extractions)
+    _check_sources(session, run)
+    labels = _taxonomy_labels(session, run)
     if name in {"get_semantic_taxonomy", "submit_semantic_taxonomy"}:
         dimension = request.dimension
         ids = {f"{dimension[0]}{index}": label for index, label in enumerate(labels[dimension])}
@@ -353,7 +393,7 @@ def _semantic_step(session, name, request):
     if set(dimensions) != {"agent_taxonomy_" + dimension for dimension in semantics.DIMENSIONS}:
         raise AppError(409, "TAXONOMY_INCOMPLETE", "请先提交全部三个维度的归并结果，空维度提交空主题列表")
     run.payload = {**run.payload, "taxonomy": semantics.assemble_taxonomy(labels,
-        {d: dimensions["agent_taxonomy_" + d] for d in semantics.DIMENSIONS}), "extractions": extractions}
+        {d: dimensions["agent_taxonomy_" + d] for d in semantics.DIMENSIONS}), "extraction_checkpoint_run_id": run.id}
     run.status, run.dispatch_pending, run.input_request = "queued", True, None
     emit_event(session, run.id, "step.updated", {"step": "agent_submissions_complete", "status": "queued"})
     return {"run_id": run.id, "status": run.status}
@@ -368,10 +408,18 @@ def execute_analysis(ctx):
     with session_scope() as session:
         run = session.get(ResearchRun, ctx.run_id)
         rows = _records(session, run)
-        for row in rows:
-            session.expunge(row)
+        # Legacy queued runs already carry extractions. New runs and their
+        # retries reference the originating immutable batch checkpoints.
+        extractions = ctx.payload.get("extractions")
+        if extractions is None:
+            checkpoint = _run(session, ctx.payload.get("extraction_checkpoint_run_id", run.id))
+            if (checkpoint.project_id != run.project_id or checkpoint.scope_version_id != run.scope_version_id
+                    or checkpoint.dataset_version_ids != run.dataset_version_ids
+                    or checkpoint.payload["sources"] != run.payload["sources"]):
+                raise AppError(409, "SEMANTIC_REUSE_MISMATCH", "语义检查点不属于当前冻结任务")
+            extractions = _extractions(session, checkpoint)
     taxonomy = ctx.payload["taxonomy"]
-    assignments = semantics.assign_themes(ctx.payload["extractions"], taxonomy)
+    assignments = semantics.assign_themes(extractions, taxonomy)
     return ctx.step("persist_agent_analysis", lambda: _persist(ctx, rows, assignments, taxonomy,
         len(rows) if ctx.payload.get("extraction_source_run_id") else 0))
 

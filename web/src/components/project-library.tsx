@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ArrowUpRight, Check, FileText, Plus, Search } from "lucide-react";
-import { Json, useApi } from "@/lib/api";
-import { ErrorNotice, Empty } from "./shared";
+import { Json } from "@/lib/api";
+import { Empty } from "./shared";
 import { ProjectArt } from "./project-art";
 import type { Navigate } from "./workspace";
 
@@ -11,10 +11,7 @@ type ProjectListProps = {
 };
 
 function ReportRow({ project, navigate }: { project: Json; navigate: Navigate }) {
-  const { data, error } = useApi(`/api/projects/${project.id}`);
-  if (error) return <ErrorNotice error={error} />;
-  if (!data) return <span className="library-pending">正在核对「{project.name}」的报告…</span>;
-  if (!data.current_report_version_id) return null;
+  if (!project.current_report_version_id) return null;
   return <button className="library-report" onClick={() => navigate({ project: project.id, view: "report", conversation: null })}>
     <FileText size={23} /><span><strong>{project.name}</strong><small>导航报告 · 当前采用版本</small></span><ArrowUpRight size={17} />
   </button>;

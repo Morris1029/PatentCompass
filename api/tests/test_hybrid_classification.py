@@ -12,6 +12,26 @@ def patent(key):
     return PatentRecord(id=key, title="薄膜清洗设备", abstract="采用超声振动去除表面颗粒。", ipc_codes=["H01L21/00"])
 
 
+def test_hybrid_executor_only_submits_the_configured_window():
+    from concurrent.futures import Future
+
+    submitted = []
+
+    class Executor:
+        def submit(self, callback, value):
+            submitted.append(value)
+            future = Future()
+            future.set_result(callback(value))
+            return future
+
+    results = hybrid._bounded_map(Executor(), lambda value: value * 2, range(10), 2)
+    assert next(results) == 0
+    assert submitted == [0, 1]
+    assert next(results) == 2
+    assert submitted == [0, 1, 2]
+    assert list(results) == [value * 2 for value in range(2, 10)]
+
+
 def test_cluster_requires_mutual_similarity_and_ipc(monkeypatch):
     from contextlib import nullcontext
 
@@ -20,12 +40,72 @@ def test_cluster_requires_mutual_similarity_and_ipc(monkeypatch):
     pairs = [("a", "b", .55), ("b", "a", .55), ("c", "a", .90), ("d", "a", .49),
              ("a", "d", .49), ("e", "b", .91), ("b", "e", .91)]
     monkeypatch.setattr(hybrid, "get_settings", lambda: SimpleNamespace(embedding_model="test"))
+
+    def execute(statement, parameters):
+        assert statement.get_execution_options()["yield_per"] == 500
+        return iter(pairs)
+
     monkeypatch.setattr(hybrid, "session_scope", lambda: nullcontext(
-        SimpleNamespace(execute=lambda *args: SimpleNamespace(all=lambda: pairs))))
+        SimpleNamespace(execute=execute)))
     graph, clusters = hybrid.neighbours(records)
     assert graph["a"] == {"b": .55}
     assert not graph["c"] and not graph["d"] and not graph["e"]
     assert clusters == {"a": "a", "b": "a"}
+
+
+def test_large_neighbour_lookup_keeps_global_candidate_pool_and_current_scope(db_session, project, monkeypatch):
+    import math
+    from datetime import date
+
+    from sqlalchemy import text
+
+    from app.config import get_settings
+    from app.models import Dataset, DatasetVersion, PatentApplication, PatentEmbedding, StoredFile, new_id
+    from patentcompass_core.retrieval import text_hash
+
+    model = "controlled-large-neighbours"
+    monkeypatch.setattr(get_settings(), "embedding_model", model)
+    file = StoredFile(owner_id=project.owner_id, kind="upload", key="upload/neighbours.xlsx", original_name="neighbours.xlsx",
+                      media_type="application/octet-stream", sha256="b" * 64, size=1)
+    dataset = Dataset(owner_id=project.owner_id, name="Neighbour sample", source_sha256="b" * 64)
+    db_session.add_all([file, dataset])
+    db_session.flush()
+    version = DatasetVersion(dataset_id=dataset.id, source_file_id=file.id, status="ready")
+    db_session.add(version)
+    db_session.flush()
+
+    def add_row(index, angle, *, stale=False):
+        row = PatentApplication(dataset_version_id=version.id, application_number=f"N{index}", application_date=date(2020, 1, 1),
+                                title="薄膜清洗设备", abstract=f"采用超声振动去除表面颗粒。{index}", ipc_codes=["H01L21/00"],
+                                source_sheet="Sheet1", source_row=index + 2)
+        db_session.add(row)
+        db_session.flush()
+        db_session.add(PatentEmbedding(application_id=row.id, model=model, dimension=1024,
+                                      text_sha256="0" * 64 if stale else text_hash(row),
+                                      embedding=[math.cos(angle), math.sin(angle), *([0.] * 1022)]))
+        return row
+
+    first, second, stale = add_row(0, 0.), add_row(1, .6), add_row(2, .1, stale=True)
+    add_row(3, .2)  # A current but out-of-scope candidate must not vote.
+    db_session.flush()
+    scoped = [first, second, stale]
+    padded = scoped + [patent(new_id()) for _ in range(1198)]
+    small_graph, small_clusters = hybrid.neighbours(scoped)
+    large_graph, large_clusters = hybrid.neighbours(padded)
+    assert large_graph == small_graph == {first.id: {second.id: .8253}, second.id: {first.id: .8253}}
+    assert large_clusters == small_clusters
+    assert db_session.scalar(text("select to_regclass('pg_temp.pc_valid_embeddings')")) is None
+
+    # Sixty-five global neighbours closer than either in-scope seed exclude the
+    # other seed from the original nearest-64 pool. Filtering scope before that
+    # pool would invent a connection and change the existing hybrid algorithm.
+    for index in range(4, 69):
+        add_row(index, .3 + index / 10000)
+    db_session.flush()
+    graph, clusters = hybrid.neighbours(padded)
+    assert graph == {first.id: {}, second.id: {}}
+    assert clusters == {}
+    assert db_session.scalar(text("select to_regclass('pg_temp.pc_valid_embeddings')")) is None
 
 
 @pytest.mark.parametrize("override,approve,valid", [

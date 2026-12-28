@@ -1,6 +1,5 @@
 """Word source parsing with original-file retention and stable source locations."""
 
-import hashlib
 import shutil  # Preserve the existing converter-discovery override surface.
 
 from sqlalchemy import select
@@ -9,7 +8,7 @@ from patentcompass_core.documents import parse_docx, parse_document as _parse_so
 
 from app.db import session_scope
 from app.errors import AppError
-from app.files import resolve_file
+from app.files import file_sha256, resolve_file
 from app.models import Material, MaterialBlock, StoredFile
 
 
@@ -23,7 +22,7 @@ def parse_material(ctx) -> dict:
                 raise AppError(404, "MATERIAL_NOT_FOUND", "资料不存在")
             source = session.get(StoredFile, material.file_id)
             path = resolve_file(source.key)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != source.sha256:
+            if file_sha256(path) != source.sha256:
                 raise AppError(409, "SOURCE_FILE_CHANGED", "原始文件校验失败")
         return {"blocks": _parse_source(path)}
 

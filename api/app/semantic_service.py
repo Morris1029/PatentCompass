@@ -1,7 +1,7 @@
 """Full-population, evidence-checked semantic classification with reusable checkpoints."""
 
-import copy
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import islice
 
 from patentcompass_agent import prompt_version
 
@@ -13,6 +13,7 @@ from patentcompass_core.semantics import (
     group_dimension, taxonomy_examples, taxonomy_labels, validate_extraction as _valid_extraction,
 )
 from patentcompass_core.statistics import compute_statistics
+from patentcompass_core.contracts import PatentRecord
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -20,11 +21,28 @@ from sqlalchemy.dialects.postgresql import insert
 from app import model_provider
 from app.chart_service import ensure_versions
 from app.config import get_settings
-from app.data_service import _analysis_result, _text_hash, _update_analysis_context, search_patents
+from app.data_service import _analysis_result, _text_hash, _update_analysis_context, patent_search_statement
 from app.db import session_scope
 from app.errors import AppError
 from app.models import (AnalysisResult, Chart, DatasetVersion, Evidence, PatentApplication, PatentPublication,
-                        Project, ResearchRun, SemanticCache, SemanticMembership, new_id)
+                        Project, ResearchRun, RunStep, SemanticCache, SemanticMembership, new_id)
+
+
+HYBRID_CHECKPOINT_PREFIX = "semantic_hybrid_v1_"
+HOST_TAXONOMY_CHECKPOINT_PREFIX = "host_semantic_taxonomy_"
+
+
+def semantic_records(session, statement):
+    """Read the fields needed for internal classification, statistics and saved citations."""
+    patent = PatentApplication
+    selected = statement.with_only_columns(
+        patent.id, patent.dataset_version_id, patent.application_number, patent.application_date,
+        patent.title, patent.abstract, patent.applicants, patent.ipc_codes, patent.countries,
+        patent.source_sheet, patent.source_row, patent.raw_record["_geo"].label("geo"))
+    for row in session.execute(selected.execution_options(yield_per=256)).mappings():
+        values = dict(row)
+        geo = values.pop("geo")
+        yield PatentRecord(**values, raw_record={"_geo": geo} if geo else {})
 
 
 def _cache_key(patent, model):
@@ -86,7 +104,7 @@ def _taxonomy(ctx, extractions, generate_callable=None, *, fresh=False):
         return group_dimension(dimension, labels, generate_callable or model_provider.chat, examples[dimension])
 
     errors = []
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=get_settings().semantic_taxonomy_concurrency) as executor:
         futures = {executor.submit(request, dimension): dimension for dimension in DIMENSIONS if dimension not in results}
         for future in as_completed(futures):
             dimension = futures[future]
@@ -129,25 +147,90 @@ def _statistics(patents, publications, versions):
     return result["summary"], result["selections"]
 
 
+def hybrid_assignments(ctx, patents, extractions, taxonomy, generate):
+    """Save a completed hybrid review in bounded, ordered checkpoint chunks."""
+    settings = get_settings()
+    digest = _digest({"source": classification_source(patents), "extractions": extractions, "taxonomy": taxonomy,
+                      "embedding_model": settings.embedding_model, "llm_model": settings.llm_model,
+                      "llm_extra_body": settings.llm_extra_body}, stream=True)[:24]
+    prefix = HYBRID_CHECKPOINT_PREFIX + digest
+
+    def chunk_key(generation, index):
+        return f"{prefix}_{generation}_{index:06d}"
+
+    def review():
+        from app.hybrid_classification import resolve
+
+        final_taxonomy = dict(taxonomy)
+        assignments = resolve(ctx, patents, final_taxonomy, _assign(extractions, final_taxonomy), generate)
+        # An incomplete generation is never combined with a later model run.
+        # The manifest is committed only after every chunk has succeeded.
+        generation = new_id().replace("-", "")
+        items = iter(assignments.items())
+        chunk_count = 0
+        while batch := list(islice(items, 200)):
+            ctx.step(chunk_key(generation, chunk_count), lambda: {"rows": batch})
+            chunk_count += 1
+        return {"source_run_id": ctx.run_id, "generation": generation, "chunk_count": chunk_count,
+                "assignment_count": len(assignments), "hybrid": final_taxonomy.get("hybrid")}
+
+    manifest = ctx.step(prefix + "_manifest", review)
+    keys = [chunk_key(manifest["generation"], index) for index in range(manifest["chunk_count"])]
+    assignments = {}
+    with session_scope() as session:
+        ctx.guard(session, lock=False)
+        source = session.execute(select(ResearchRun.project_id, ResearchRun.owner_id, ResearchRun.kind,
+            ResearchRun.scope_version_id, ResearchRun.dataset_version_ids).where(
+            ResearchRun.id == manifest["source_run_id"])).first()
+        if (not source or source.owner_id != get_settings().dev_owner_id or source.project_id != ctx.project_id
+                or source.kind != ctx.kind or source.scope_version_id != ctx.scope_version_id
+                or source.dataset_version_ids != ctx.dataset_version_ids):
+            raise AppError(409, "SEMANTIC_CHECKPOINT_INCOMPLETE", "语义复核检查点不属于当前冻结任务")
+        rows = session.execute(select(RunStep.key, RunStep.result).where(
+            RunStep.run_id == manifest["source_run_id"], RunStep.key.in_(keys), RunStep.status == "succeeded",
+            RunStep.fingerprint == ctx.step_fingerprint()).order_by(RunStep.key).execution_options(yield_per=1))
+        loaded = 0
+        for row in rows:
+            ctx.guard(session, lock=False)
+            if row.key != keys[loaded] or not 0 < len(row.result["rows"]) <= 200:
+                raise AppError(409, "SEMANTIC_CHECKPOINT_INCOMPLETE", "语义复核检查点缺少批次")
+            for identifier, assignment in row.result["rows"]:
+                if identifier in assignments:
+                    raise AppError(409, "SEMANTIC_CHECKPOINT_INCOMPLETE", "语义复核检查点存在重复归属")
+                assignments[identifier] = assignment
+            loaded += 1
+    if (loaded != len(keys) or len(assignments) != manifest["assignment_count"]
+            or set(assignments) != {patent.id for patent in patents}):
+        raise AppError(409, "SEMANTIC_CHECKPOINT_INCOMPLETE", "语义复核检查点覆盖不完整")
+    if manifest["hybrid"] is not None:
+        taxonomy = {**taxonomy, "hybrid": manifest["hybrid"]}
+    return assignments, taxonomy
+
+
 def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=None):
     with session_scope() as session:
-        run = session.get(ResearchRun, ctx.run_id)
-        run_ids = [ctx.run_id] + ([run.retry_of_id] if run and run.retry_of_id else [])
-        existing = session.scalar(select(AnalysisResult).where(AnalysisResult.run_id.in_(run_ids)))
+        retry_of_id = session.scalar(select(ResearchRun.retry_of_id).where(ResearchRun.id == ctx.run_id))
+        run_ids = [ctx.run_id] + ([retry_of_id] if retry_of_id else [])
+        existing = session.execute(select(AnalysisResult.id, AnalysisResult.summary)
+                                   .where(AnalysisResult.run_id.in_(run_ids))).first()
         if existing:
             return {**_analysis_result(session, existing), **existing.summary.get("semantic", {})}
         if ctx.payload.get("external_agent"):
             from app.agent_service import check_context
             check_context(session, ctx)
-        publications = list(session.scalars(select(PatentPublication).where(PatentPublication.application_id.in_([p.id for p in patents]))))
+        publications = (dict(row) for row in session.execute(select(PatentPublication.application_id, PatentPublication.publication_number)
+            .where(PatentPublication.application_id.in_([p.id for p in patents])).execution_options(yield_per=500)).mappings())
         versions = list(session.scalars(select(DatasetVersion).where(DatasetVersion.id.in_(ctx.dataset_version_ids))))
-        base = session.get(AnalysisResult, revision_of_id) if revision_of_id else None
-        source_model = base.summary.get("semantic", {}).get("model", "") if base else get_settings().llm_model
+        source_model = get_settings().llm_model
+        if revision_of_id:
+            source_model = session.scalar(select(AnalysisResult.summary["semantic"]["model"].astext)
+                                          .where(AnalysisResult.id == revision_of_id)) or ""
         if ctx.payload.get("external_agent"):
             source_model = ctx.payload["agent_model"]
         classification = {"source": classification_source(patents), "assignments": assignments, "taxonomy": taxonomy,
                           "coverage": {"cached_count": cached_count, "model": source_model}}
-        draft = analysis_draft(patents, classification, versions, publications)
+        draft = analysis_draft(patents, classification, versions, publications, include_row_details=False)
+        draft["views"]["technology"]["data"]["_normalized_memberships"] = list(assignments)
         coverage = draft["summary"]["semantic"]
         if taxonomy.get("hybrid"):
             coverage["hybrid"] = taxonomy["hybrid"]
@@ -161,9 +244,13 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
                                   summary=draft["summary"], revision_of_id=revision_of_id)
         session.add(analysis)
         session.flush()
-        for application_id, row in assignments.items():
-            session.add(SemanticMembership(analysis_id=analysis.id, application_id=application_id,
-                                          taxonomy_version=taxonomy["version"], **row))
+        members = ({"analysis_id": analysis.id, "application_id": application_id,
+                    "taxonomy_version": taxonomy["version"], **row} for application_id, row in assignments.items())
+        while batch := list(islice(members, 250)):
+            # The analysis FK already holds KEY SHARE on this run. Use the
+            # publishing transaction for the advisory check; fence at commit.
+            ctx.guard(session, lock=False)
+            session.execute(insert(SemanticMembership), batch)
         charts, identifiers = [], {}
         for content in draft["charts"]:
             chart = Chart(id=new_id(), project_id=ctx.project_id, analysis_id=analysis.id, kind=content["kind"],
@@ -174,12 +261,17 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
             charts.append(chart)
             identifiers[content["id"]] = chart.id
         ensure_versions(session, charts)
-        for content in draft["evidence"]:
-            evidence = Evidence(id=new_id(), project_id=ctx.project_id, analysis_id=analysis.id,
-                                application_id=content["application_id"], kind=content["kind"], content=content["content"])
-            session.add(evidence)
-            identifiers[content["id"]] = evidence.id
-        analysis.views = copy.deepcopy(draft["views"])
+        evidence_rows = iter(draft.pop("evidence"))
+        while contents := list(islice(evidence_rows, 250)):
+            batch = []
+            for content in contents:
+                evidence_id = new_id()
+                identifiers[content["id"]] = evidence_id
+                batch.append({"id": evidence_id, "project_id": ctx.project_id, "analysis_id": analysis.id,
+                              "application_id": content["application_id"], "kind": content["kind"], "content": content["content"]})
+            ctx.guard(session, lock=False)
+            session.execute(insert(Evidence), batch)
+        analysis.views = draft["views"]
         for view in analysis.views.values():
             view["chart_ids"] = [identifiers[value] for value in view["chart_ids"]]
             view["evidence_ids"] = [identifiers[value] for value in view["evidence_ids"]]
@@ -198,7 +290,8 @@ def analyze(ctx):
     with session_scope() as session:
         project = session.get(Project, ctx.project_id)
         from app.exploration import task_filters
-        patents = search_patents(session, project, task_filters(session, ctx))["items"]
+        statement = patent_search_statement(session, project, task_filters(session, ctx))
+        patents = list(semantic_records(session, statement.order_by(PatentApplication.application_date.desc(), PatentApplication.id)))
     if not patents:
         raise AppError(422, "NO_SELECTED_PATENTS", "当前范围没有可分析的申请，请调整范围")
     extractions, cached_count = {}, 0
@@ -211,9 +304,10 @@ def analyze(ctx):
         cached_count += result["cached_count"]
         ctx.emit("analysis.progress", {"processed_count": len(extractions), "total_count": len(patents),
                                        "cached_count": cached_count, "stage": "extract"})
-    taxonomy = ctx.step("semantic_taxonomy_" + prompt_version("semantic-taxonomy", TAXONOMY_PROMPT_VERSION) + "_" + _digest(extractions)[:16], lambda: _taxonomy(ctx, extractions))
-    from app.hybrid_classification import resolve
-    assignments = resolve(ctx, patents, taxonomy, _assign(extractions, taxonomy), model_provider.chat)
+    taxonomy = ctx.step("semantic_taxonomy_" + prompt_version("semantic-taxonomy", TAXONOMY_PROMPT_VERSION) + "_" +
+                        _digest(extractions, stream=True)[:16], lambda: _taxonomy(ctx, extractions))
+    assignments, taxonomy = hybrid_assignments(ctx, patents, extractions, taxonomy, model_provider.chat)
+    del extractions
     result = ctx.step("persist_semantic_analysis", lambda: _persist(ctx, patents, assignments, taxonomy, cached_count))
     ctx.emit("analysis.ready", result)
     return result
@@ -221,18 +315,26 @@ def analyze(ctx):
 
 def revise_analysis(ctx):
     with session_scope() as session:
-        base = session.get(AnalysisResult, ctx.payload["base_analysis_id"])
+        technology = AnalysisResult.views["technology"]["data"]
+        base = session.execute(select(AnalysisResult.id, AnalysisResult.project_id, AnalysisResult.scope_version_id,
+            AnalysisResult.dataset_version_ids, AnalysisResult.patent_ids, technology["classification"].astext.label("classification"),
+            technology["taxonomy"].label("taxonomy"), technology["taxonomy_version"].astext.label("taxonomy_version"),
+            technology["unmapped_labels"].label("unmapped_labels"), technology["_normalized_memberships"].label("membership_order"),
+            AnalysisResult.summary["semantic"]["cached_count"].as_integer().label("cached_count"))
+            .where(AnalysisResult.id == ctx.payload["base_analysis_id"])).first()
         if not base or base.project_id != ctx.project_id:
             raise AppError(404, "ANALYSIS_NOT_FOUND", "分析不存在")
-        technology = base.views.get("technology", {}).get("data") or {}
-        if technology.get("classification") != "semantic":
+        if base.classification != "semantic":
             raise AppError(409, "SEMANTIC_ANALYSIS_REQUIRED", "只有完成语义分类的分析才能纠正归属")
-        themes = copy.deepcopy(technology["taxonomy"])
-        taxonomy = {"version": technology["taxonomy_version"], "themes": themes, "mapping": {},
-                    "unmapped_labels": copy.deepcopy(technology.get("unmapped_labels", {}))}
-        memberships = list(session.scalars(select(SemanticMembership).where(SemanticMembership.analysis_id == base.id)))
-        assignments = {row.application_id: {"status": row.status, "assignment": copy.deepcopy(row.assignment)} for row in memberships}
-        patents = list(session.scalars(select(PatentApplication).where(PatentApplication.id.in_(base.patent_ids))
+        themes = base.taxonomy
+        taxonomy = {"version": base.taxonomy_version, "themes": themes, "mapping": {},
+                    "unmapped_labels": base.unmapped_labels or {}}
+        assignments = {row.application_id: {"status": row.status, "assignment": row.assignment} for row in session.execute(
+            select(SemanticMembership.application_id, SemanticMembership.status, SemanticMembership.assignment)
+            .where(SemanticMembership.analysis_id == base.id).execution_options(yield_per=250))}
+        if base.membership_order is not None:
+            assignments = {identifier: assignments[identifier] for identifier in base.membership_order}
+        patents = list(semantic_records(session, select(PatentApplication).where(PatentApplication.id.in_(base.patent_ids))
                                        .order_by(PatentApplication.application_date.desc(), PatentApplication.id)))
     # A correction pins its original data and taxonomy. It cannot silently incorporate a new project scope.
     ctx.scope_version_id, ctx.dataset_version_ids = base.scope_version_id, list(base.dataset_version_ids)
@@ -257,6 +359,6 @@ def revise_analysis(ctx):
                                                                 "source": "user", "base_analysis_id": base.id})
         row["status"] = "review" if row["assignment"]["review_reasons"] else "classified"
     result = ctx.step("persist_analysis_correction", lambda: _persist(ctx, patents, assignments, taxonomy,
-                     base.summary.get("semantic", {}).get("cached_count", 0), revision_of_id=base.id))
+                     base.cached_count or 0, revision_of_id=base.id))
     ctx.emit("analysis.ready", result)
     return result

@@ -13,7 +13,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy import func, select, text, tuple_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from starlette.exceptions import HTTPException
 
 from app import conversation_notices, conversation_versions, db, exploration, patent_evidence, schemas, task_service
@@ -22,7 +22,8 @@ from app.task_service import research_record
 from app.config import get_settings
 from app.data_service import validate_scope
 from app.errors import AppError
-from app.files import resolve_file, store_bytes
+from app.files import resolve_file, store_stream
+from app.upload_service import UPLOAD_LIMIT, upload_metadata
 from app.jobs import TERMINAL, create_run, dispatch_pending, emit_event
 from app.models import (AnalysisResult, Chart, Conversation, Dataset, DatasetVersion, Evidence,
                         Message, PatentApplication, PatentPublication, Project,
@@ -39,6 +40,10 @@ def session_dependency():
 
 DB = Annotated[Session, Depends(session_dependency, scope="function")]
 
+
+ANALYSIS_CONTEXT_COLUMNS = (AnalysisResult.id, AnalysisResult.project_id, AnalysisResult.run_id,
+                            AnalysisResult.scope_version_id, AnalysisResult.dataset_version_ids)
+CHART_CONTEXT_COLUMNS = (Chart.id, Chart.project_id, Chart.analysis_id, Chart.kind, Chart.version_id)
 
 
 
@@ -64,22 +69,27 @@ def paginate(rows, limit, cursor=None, reverse=False):
             "total": len(rows), "returned_count": len(selected)}
 
 
-def ranked_page(found, limit, cursor):
-    rows = sorted(found["items"], key=lambda row: (-found["scores"][row.id], row.id))
+def _directory_page(session, model, limit, cursor=None):
+    conditions = [model.owner_id == get_settings().dev_owner_id]
+    total = session.scalar(select(func.count()).select_from(model).where(*conditions))
     if cursor:
         try:
             point = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-            rank = (-float(point["score"]), str(UUID(point["id"])))
+            created_at = datetime.fromisoformat(point["created_at"])
+            identifier = UUID(point["id"])
+            conditions.append(tuple_(model.created_at, model.id) < tuple_(created_at, identifier))
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
-            raise AppError(422, "INVALID_CURSOR", "语义检索分页游标无效")
-        rows = [row for row in rows if (-found["scores"][row.id], row.id) > rank]
+            raise AppError(422, "INVALID_CURSOR", "分页游标无效")
+    rows = session.scalars(select(model).where(*conditions)
+                          .order_by(model.created_at.desc(), model.id.desc()).limit(limit + 1)).all()
     selected = rows[:limit]
     next_cursor = None
     if len(rows) > limit:
         last = selected[-1]
-        next_cursor = base64.urlsafe_b64encode(json.dumps({"score": found["scores"][last.id], "id": last.id}).encode()).decode()
+        next_cursor = base64.urlsafe_b64encode(json.dumps({"created_at": last.created_at.isoformat(),
+                                                         "id": last.id}).encode()).decode()
     return {"items": [record(row) for row in selected], "next_cursor": next_cursor,
-            "total": None, "returned_count": len(selected)}
+            "total": total, "returned_count": len(selected)}
 
 
 def mutate(session, request, response, payload, callback, status_code=200):
@@ -451,8 +461,13 @@ def create_app(start_dispatcher=True):
 
     @app.get("/api/projects", response_model=schemas.Page[schemas.ProjectResponse], tags=["projects"])
     def projects(session: DB, limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
-        rows = session.scalars(select(Project).where(Project.owner_id == get_settings().dev_owner_id)).all()
-        return paginate(rows, limit, cursor, reverse=True)
+        page = _directory_page(session, Project, limit, cursor)
+        ids = [item["id"] for item in page["items"]]
+        reports = dict(session.execute(select(Report.project_id, Report.current_version_id)
+                                       .where(Report.project_id.in_(ids))).all()) if ids else {}
+        for item in page["items"]:
+            item["current_report_version_id"] = reports.get(item["id"])
+        return page
 
     @app.get("/api/projects/{id}", response_model=schemas.ProjectResponse, tags=["projects"])
     def project_detail(id: UUID, session: DB):
@@ -492,11 +507,14 @@ def create_app(start_dispatcher=True):
 
     @app.get("/api/datasets", response_model=schemas.Page[schemas.DatasetResponse], tags=["datasets"])
     def datasets(session: DB, limit: int = Query(50, ge=1, le=200), cursor: str | None = None):
-        rows = session.scalars(select(Dataset).where(Dataset.owner_id == get_settings().dev_owner_id)).all()
-        result = paginate(rows, limit, cursor, reverse=True)
+        result = _directory_page(session, Dataset, limit, cursor)
+        grouped = {item["id"]: [] for item in result["items"]}
+        if grouped:
+            for version in session.scalars(select(DatasetVersion).where(DatasetVersion.dataset_id.in_(grouped))
+                                           .order_by(DatasetVersion.created_at)):
+                grouped[version.dataset_id].append(record(version))
         for item in result["items"]:
-            item["versions"] = [record(version) for version in session.scalars(select(DatasetVersion)
-                                .where(DatasetVersion.dataset_id == item["id"]).order_by(DatasetVersion.created_at))]
+            item["versions"] = grouped[item["id"]]
         return result
 
     @app.post("/api/datasets/imports", response_model=schemas.TaskResponse, status_code=202, tags=["datasets"])
@@ -514,15 +532,15 @@ def create_app(start_dispatcher=True):
                 raise ValueError()
         except ValueError:
             raise AppError(422, "INVALID_SOURCE_METADATA", "来源说明需要 JSON 对象")
-        content = file.file.read(20 * 1024 * 1024 + 1) if file else None
-        if file and (not file.filename or not file.filename.lower().endswith(".xlsx") or len(content) > 20 * 1024 * 1024):
+        size, digest = upload_metadata(file.file) if file else (0, None)
+        if file and (not file.filename or not file.filename.lower().endswith(".xlsx") or size > UPLOAD_LIMIT):
             raise AppError(422, "INVALID_IMPORT_FILE", "请上传不超过 20MB 的 .xlsx 文件")
         if not name or not name.strip():
             filename = file.filename if file else owned(session, StoredFile, source_file_id).original_name
             stem = filename.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0].strip()
             name = stem[:300] or "专利数据"
         payload = {"source_file_id": str(source_file_id) if source_file_id else None,
-                   "sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
+                   "sha256": digest,
                    "name": name, "source_metadata": metadata,
                    "base_dataset_version_id": str(base_dataset_version_id) if base_dataset_version_id else None}
         def action():
@@ -544,7 +562,7 @@ def create_app(start_dispatcher=True):
                         run = create_run(session, "merge_import", payload=dict(run.payload), retry_of_id=run.id)
                     return task_result(run, dataset_id=base.dataset_id, dataset_version_id=version.id,
                                        source_file_id=version.source_file_id, reused=True)
-                source = source or store_bytes(session, content, file.filename, "raw")
+                source = source or store_stream(session, file.file, file.filename, "raw")
                 version = DatasetVersion(dataset_id=base.dataset_id, source_file_id=source.id, status="pending",
                     base_version_id=base.id, merge_fingerprint=fingerprint,
                     source_metadata={**base.source_metadata, **metadata})
@@ -569,7 +587,7 @@ def create_app(start_dispatcher=True):
                         version.quality = {key: value for key, value in version.quality.items() if key != "error"}
                 return task_result(run, dataset_id=dataset.id, dataset_version_id=version.id,
                                    source_file_id=version.source_file_id, reused=True)
-            source = source or store_bytes(session, content, file.filename, "raw")
+            source = source or store_stream(session, file.file, file.filename, "raw")
             dataset = Dataset(owner_id=get_settings().dev_owner_id, name=name, source_sha256=source.sha256)
             session.add(dataset)
             session.flush()
@@ -681,30 +699,28 @@ def create_app(start_dispatcher=True):
             filters.update(scope_version_id=research.scope_version_id, dataset_version_ids=list(research.dataset_version_ids))
         analysis = None
         if analysis_id:
-            analysis = owned(session, AnalysisResult, analysis_id)
+            analysis = owned(session, AnalysisResult, analysis_id, columns=ANALYSIS_CONTEXT_COLUMNS)
             if analysis.project_id != project.id:
                 raise AppError(404, "ANALYSIS_NOT_FOUND", "分析不属于此项目")
         if chart_id:
-            from app.chart_service import snapshot
-            chart = owned(session, Chart, chart_id)
+            from app.chart_service import dimension_members, validate_version
+            chart = owned(session, Chart, chart_id, columns=CHART_CONTEXT_COLUMNS)
             if chart.project_id != project.id:
                 raise AppError(404, "CHART_NOT_FOUND", "图表或版本不属于此项目")
-            selected_chart = snapshot(session, chart, str(chart_version_id) if chart_version_id else None)
-            chart_analysis = session.get(AnalysisResult, chart.analysis_id)
+            selected_version = validate_version(session, chart, str(chart_version_id) if chart_version_id else None)
+            chart_analysis = session.get(AnalysisResult, chart.analysis_id, options=[load_only(*ANALYSIS_CONTEXT_COLUMNS)])
             if analysis and analysis.id != chart_analysis.id:
                 raise AppError(409, "SNAPSHOT_CONFLICT", "图表与指定分析版本不一致")
             analysis = chart_analysis
             if dimension_value is not None:
-                if dimension_value not in selected_chart["selections"].get("values", {}):
-                    raise AppError(422, "UNKNOWN_DIMENSION_VALUE", "图表中不存在此维度值")
-                filters["application_ids"] = selected_chart["selections"]["values"][dimension_value]
+                filters["application_ids"] = dimension_members(session, selected_version, dimension_value)
         if analysis:
             filters.update(scope_version_id=analysis.scope_version_id, dataset_version_ids=analysis.dataset_version_ids)
             if "application_ids" not in filters:
                 filters["application_ids"] = analysis.patent_ids
-        found = search_patents(session, project, filters)
-        page = (ranked_page(found, limit, cursor) if found["mode"] in {"semantic", "hybrid"}
-                else paginate(found["items"], limit, cursor))
+        found = search_patents(session, project, filters, page_size=limit, cursor=cursor)
+        page = {"items": [record(row) for row in found["items"]], "next_cursor": found["next_cursor"],
+                "total": found["total"], "returned_count": len(found["items"])}
         from app.patent_bibliography import add_publications
         add_publications(session, page["items"])
         page.update(mode=found["mode"], candidate_count=found["candidate_count"],
@@ -724,8 +740,9 @@ def create_app(start_dispatcher=True):
         if research:
             allowed_versions = list(research.dataset_version_ids)
         if analysis_id:
-            analysis = owned(session, AnalysisResult, analysis_id)
-            if analysis.project_id != project.id or str(patent_id) not in analysis.patent_ids:
+            analysis = owned(session, AnalysisResult, analysis_id, columns=ANALYSIS_CONTEXT_COLUMNS)
+            if analysis.project_id != project.id or not session.scalar(select(AnalysisResult.patent_ids.contains([str(patent_id)]))
+                                                                       .where(AnalysisResult.id == analysis.id)):
                 raise AppError(404, "PATENT_NOT_FOUND", "记录不在指定分析中")
             allowed_versions = analysis.dataset_version_ids
         if not application or application.dataset_version_id not in allowed_versions:
@@ -880,6 +897,9 @@ def create_app(start_dispatcher=True):
                                            .order_by(RunEvent.seq).limit(200)).all()
                     state = inner.scalar(select(ResearchRun.status).where(ResearchRun.id == run_id))
                     return [public_value(record(event)) for event in events], state
+            delay = 0.25
+            last_heartbeat = -float("inf")
+            loop = asyncio.get_running_loop()
             while True:
                 events, state = await asyncio.to_thread(batch)
                 for event in events:
@@ -887,9 +907,14 @@ def create_app(start_dispatcher=True):
                     yield f"id: {after}\nevent: {event['event_type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
                 if state in TERMINAL | {"waiting_input"} and len(events) < 200:
                     break
-                if not events:
+                if events:
+                    delay = 0.25
+                else:
+                    delay = min(delay * 2, 1.5)
+                if not events and loop.time() - last_heartbeat >= 15:
                     yield ": heartbeat\n\n"
-                await asyncio.sleep(0.25)
+                    last_heartbeat = loop.time()
+                await asyncio.sleep(delay)
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.post("/api/runs/{id}/inputs", response_model=schemas.TaskResponse, status_code=202, tags=["runs"])
@@ -1000,49 +1025,74 @@ def create_app(start_dispatcher=True):
 
     @app.get("/api/projects/{id}/analysis", response_model=schemas.AnalysisResponse, tags=["analysis"])
     def analysis_view(id: UUID, session: DB, run_id: UUID | None = None, view: str = "overview", analysis_id: UUID | None = None,
-                      research_id: UUID | None = None):
+                      research_id: UUID | None = None, include_memberships: bool = True):
         project = owned(session, Project, id)
         research = research_for(session, project, research_id)
         analysis_id = str(analysis_id) if analysis_id else research.analysis_id if research else project.current_analysis_id
         if run_id:
-            run = owned(session, ResearchRun, run_id)
+            run = owned(session, ResearchRun, run_id,
+                        columns=(ResearchRun.id, ResearchRun.owner_id, ResearchRun.project_id, ResearchRun.status))
             if run.project_id != project.id:
                 raise AppError(404, "RUN_NOT_FOUND", "任务不属于当前项目")
-            analysis_id = run.result.get("analysis_id")
+            analysis_id = session.scalar(select(ResearchRun.result["analysis_id"].astext).where(ResearchRun.id == run.id))
             if not analysis_id:
                 return {"status": "not_generated", "run_status": run.status, "analysis_id": None, "data": None}
         if not analysis_id:
             return {"status": "not_generated", "analysis_id": None, "data": None}
-        analysis = owned(session, AnalysisResult, analysis_id)
+        analysis = owned(session, AnalysisResult, analysis_id, columns=ANALYSIS_CONTEXT_COLUMNS)
         if analysis.project_id != project.id:
             raise AppError(404, "ANALYSIS_NOT_FOUND", "分析不属于当前项目")
-        selected = analysis.views.get(view)
+        view_data = AnalysisResult.views[view]
+        if view == "technology" and not include_memberships:
+            # Historical analysis snapshots may still embed the full array. The
+            # compact frontend path must not transfer that JSON before omitting it.
+            view_data = view_data.delete_path(["data", "memberships"])
+        selected, summary = session.execute(select(view_data, AnalysisResult.summary)
+                                            .where(AnalysisResult.id == analysis.id)).one()
         if selected is None:
-            raise AppError(422, "UNKNOWN_ANALYSIS_VIEW", "不支持的分析视角", list(analysis.views))
+            keys = list(session.scalars(select(func.jsonb_object_keys(AnalysisResult.views)).where(AnalysisResult.id == analysis.id)))
+            raise AppError(422, "UNKNOWN_ANALYSIS_VIEW", "不支持的分析视角", keys)
         if view in {"landscape", "technology", "geography"} and selected.get("chart_ids"):
             kinds = session.execute(select(Chart.kind, Chart.id).where(
                 Chart.analysis_id == analysis.id, Chart.id.in_(selected["chart_ids"])))
             selected = {**selected, "charts_by_kind": dict(kinds.all())}
-        if view in {"roadmap", "opportunities", "overview"} and selected.get("data"):
+        if view in {"roadmap", "opportunities", "overview"} and selected.get("data") and any(
+                selected["data"].get(key) for key in ("items", "directions", "opportunities")):
             from app.patent_bibliography import enrich_directions
             selected = enrich_directions(session, selected, analysis.patent_ids)
-        if view == "technology" and (reviews := (selected.get("data") or {}).get("review_records")):
-            numbers = dict(session.execute(select(PatentApplication.id, PatentApplication.application_number)
-                .where(PatentApplication.dataset_version_id.in_(analysis.dataset_version_ids),
-                       PatentApplication.id.in_([r["application_id"] for r in reviews]))).all())
-            selected = {**selected, "data": {**selected["data"], "review_records": [
-                {**r, "application_number": numbers.get(r["application_id"])} for r in reviews]}}
+        normalized_ids = None
+        if view == "technology":
+            from app.analysis_read import materialize_semantic_view, normalized_membership_ids, validate_normalized_memberships
+            normalized_ids = normalized_membership_ids(selected)
+            if normalized_ids is not None:
+                validate_normalized_memberships(session, analysis.id, normalized_ids)
+            else:
+                if not include_memberships:
+                    selected = materialize_semantic_view(session, analysis.id, selected, analysis.dataset_version_ids,
+                                                         include_memberships=False)
+                if reviews := (selected.get("data") or {}).get("review_records"):
+                    numbers = dict(session.execute(select(PatentApplication.id, PatentApplication.application_number)
+                        .where(PatentApplication.dataset_version_id.in_(analysis.dataset_version_ids),
+                               PatentApplication.id.in_([r["application_id"] for r in reviews]))).all())
+                    for review in reviews:
+                        review["application_number"] = numbers.get(review["application_id"])
         stale = analysis.scope_version_id != (research.scope_version_id if research else project.scope_version_id) or analysis.dataset_version_ids != (research.dataset_version_ids if research else [project.dataset_version_id])
-        return {"status": "stale" if stale else selected.get("status", "ready"), "analysis_id": analysis.id,
-                "run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
-                "dataset_version_ids": analysis.dataset_version_ids, "data": selected,
-                "summary": analysis.summary, "snapshot_status": "stale" if stale else "current"}
+        payload = {"status": "stale" if stale else selected.get("status", "ready"), "analysis_id": analysis.id,
+                   "run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
+                   "dataset_version_ids": analysis.dataset_version_ids, "data": selected,
+                   "summary": summary, "snapshot_status": "stale" if stale else "current"}
+        if normalized_ids is not None:
+            from app.analysis_read import stream_normalized_analysis
+            return StreamingResponse(stream_normalized_analysis(payload, normalized_ids, include_memberships),
+                                     media_type="application/json")
+        return payload
 
     @app.get("/api/charts/{id}", response_model=schemas.ChartResponse, tags=["analysis"])
     def chart_detail(id: UUID, session: DB, version_id: UUID | None = None):
         from app.chart_service import snapshot
-        chart = owned(session, Chart, id)
-        return {**record(chart), **snapshot(session, chart, str(version_id) if version_id else None), "id": chart.id}
+        chart = owned(session, Chart, id, columns=CHART_CONTEXT_COLUMNS)
+        return {"project_id": chart.project_id, **snapshot(session, chart, str(version_id) if version_id else None,
+                                                           copy_content=False)}
 
     @app.get("/api/evidence/{id}", response_model=schemas.EvidenceResponse, tags=["analysis"])
     def evidence_detail(id: UUID, session: DB):

@@ -1,6 +1,6 @@
 """Conversation execution requires one approval and stays attached to its user turn."""
 import json
-from types import SimpleNamespace
+from datetime import date
 
 from fastapi.testclient import TestClient
 import pytest
@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app import data_service, jobs, model_provider, report_service
 from app.config import get_settings
 from app.main import create_app
-from app.models import (Dataset, DatasetVersion, Material, MaterialBlock, Message, ResearchRun,
+from app.models import (Dataset, DatasetVersion, Material, MaterialBlock, Message, PatentApplication, ResearchRun,
                         RunEvent, RunStep, ScopeVersion, StoredFile, new_id)
 
 
@@ -95,7 +95,7 @@ def test_auto_greeting_has_no_execution_confirmation_activity_or_task_card(
                 {"content": json.dumps({"action": "chat", "reason": "用户询问能力"})})
 
     monkeypatch.setattr(model_provider, "chat", model)
-    monkeypatch.setattr(data_service, "search_patents", lambda *args: pytest.fail("Greeting searched patents"))
+    monkeypatch.setattr(data_service, "search_patents", lambda *args, **kwargs: pytest.fail("Greeting searched patents"))
     sent = _message(client, project, "你能做什么", action="auto")
     jobs.execute_run(sent["run_id"])
     done = _status(client, sent["run_id"])
@@ -117,9 +117,12 @@ def test_retrieval_approval_covers_material_search_and_followup_queries_without_
     db_session.add(MaterialBlock(material_id=material.id, ordinal=1, kind="paragraph",
                                 location={"paragraph": 1}, text="landing reference", text_sha256="b" * 64))
     db_session.flush()
-    record = SimpleNamespace(id=new_id(), application_number="PCT/EXECUTION/1", title="UAV landing",
-                             abstract="Autonomous landing", source_sheet="Patents", source_row=2,
-                             dataset_version_id=new_id())
+    version = _ready_dataset(db_session, project)
+    record = PatentApplication(application_number="PCT/EXECUTION/1", title="UAV landing",
+                               abstract="Autonomous landing", source_sheet="Patents", source_row=2,
+                               dataset_version_id=version.id, application_date=date(2024, 1, 1))
+    db_session.add(record)
+    db_session.flush()
     model_calls, queries = [], []
 
     def model(messages, tools=None):
@@ -133,9 +136,10 @@ def test_retrieval_approval_covers_material_search_and_followup_queries_without_
                 _tool("search_patents", {"q": "autonomous"}, "followup")]}
         return {"content": "PCT/EXECUTION/1 的摘要包含自主降落，项目资料也记录了降落要求。"}
 
-    def search(session, supplied_project, filters):
+    def search(session, supplied_project, filters, *, ids_only=False):
+        assert ids_only
         queries.append(filters["q"])
-        return {"items": [record] if filters["q"] == "landing" else [], "scope_application_count": 1}
+        return {"items": [record.id] if filters["q"] == "landing" else [], "scope_application_count": 1}
 
     monkeypatch.setattr(model_provider, "chat", model)
     monkeypatch.setattr(data_service, "search_patents", search)
@@ -231,7 +235,7 @@ def test_cancelling_pending_retrieval_never_searches(
     monkeypatch.setattr(model_provider, "chat", lambda *args, **kwargs: {
         "content": None, "tool_calls": [_tool("search_patents", {"q": "landing"}, "pending")]})
     searches = []
-    monkeypatch.setattr(data_service, "search_patents", lambda *args: searches.append(args))
+    monkeypatch.setattr(data_service, "search_patents", lambda *args, **kwargs: searches.append(args))
     sent = _message(client, project)
     jobs.execute_run(sent["run_id"])
     assert _status(client, sent["run_id"])["status"] == "waiting_input"
@@ -252,7 +256,8 @@ def test_retry_reuses_approval_and_anchors_original_user_message(
             return {"content": None, "tool_calls": [_tool("search_patents", {"q": "landing"}, "retry-search")]}
         return {"content": "当前检索式没有命中样本。"}
 
-    def search(*args):
+    def search(*args, ids_only=False):
+        assert ids_only
         searches.append(args)
         if len(searches) == 1:
             raise RuntimeError("Controlled temporary search failure")
@@ -295,7 +300,8 @@ def test_stale_execution_confirmation_refreshes_before_approving_changed_project
             return {"content": None, "tool_calls": [_tool("search_patents", {"q": "landing"}, "frozen-search")]}
         return {"content": "本轮已按确认采用的样本完成检索。"}
 
-    def search(session, supplied_project, filters):
+    def search(session, supplied_project, filters, *, ids_only=False):
+        assert ids_only
         queries.append(filters)
         return {"items": [], "scope_application_count": 1}
 
@@ -351,7 +357,8 @@ def test_project_scope_change_between_searches_requires_approval_without_replayi
             return {"content": None, "tool_calls": [_tool("search_patents", {"q": query}, query)]}
         return {"content": "两次检索均未命中本轮冻结样本。"}
 
-    def search(session, supplied_project, filters):
+    def search(session, supplied_project, filters, *, ids_only=False):
+        assert ids_only
         queries.append(filters)
         if len(queries) == 1:
             replacement = ScopeVersion(project_id=supplied_project.id, number=2, confirmed=True,

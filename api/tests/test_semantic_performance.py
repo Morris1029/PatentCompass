@@ -54,10 +54,12 @@ def model_response(messages):
                                    for dimension, labels in payload.items()})}
 
 
-def test_parallel_batches_are_bounded_deduplicated_and_cached(db_session, source, context_factory, monkeypatch):
+@pytest.mark.parametrize("concurrency", [4, 2])
+def test_parallel_batches_are_bounded_deduplicated_and_cached(db_session, source, context_factory, monkeypatch, concurrency):
     monkeypatch.setattr(get_settings(), "llm_model", "performance-host")
+    monkeypatch.setattr(get_settings(), "semantic_extraction_concurrency", concurrency)
     add_distinct(db_session, source, 48)
-    barrier, lock = Barrier(4), Lock()
+    barrier, lock = Barrier(concurrency), Lock()
     activity = {"active": 0, "peak": 0, "calls": 0}
 
     def chat(messages, tools=None):
@@ -68,7 +70,7 @@ def test_parallel_batches_are_bounded_deduplicated_and_cached(db_session, source
                 number = activity["calls"]
                 activity["active"] += 1
                 activity["peak"] = max(activity["peak"], activity["active"])
-            if number <= 4:
+            if number <= concurrency:
                 barrier.wait(timeout=5)
             time.sleep(.01)
         result = model_response(messages)
@@ -80,7 +82,8 @@ def test_parallel_batches_are_bounded_deduplicated_and_cached(db_session, source
     monkeypatch.setattr(model_provider, "chat", chat)
     first = agent_semantics.analyze(managed_context(db_session, source, context_factory))
     assert first["processed_count"] == first["classified_count"] == 50
-    assert activity["peak"] == 4
+    assert activity["peak"] == concurrency
+    assert first["execution"]["concurrency"] == concurrency
     assert activity["calls"] == ceil(49 / 10)  # The original two rows share the same raw text.
     assert first["execution"]["model_requests"] == activity["calls"] + 3
     assert first["execution"]["usage"]["input_tokens"] == 500

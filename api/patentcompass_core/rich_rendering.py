@@ -56,8 +56,8 @@ def _print_option(snapshot):
 
 
 def build_rich_docx(content, version_number, *, render_chart_callable=None, renderer=None,
-                    default_layout=None, check_cancelled=lambda: None, load_image_callable=None):
-    from .rendering import render_chart
+                    default_layout=None, check_cancelled=lambda: None, load_image_callable=None, output_path=None):
+    from .rendering import render_report_charts
     root = normalize_document(content["document"])
     study = content.get("source", {}).get("study")
     lead = next((node for node in root["content"] if node.get("attrs", {}).get("id") == "body-decision-1"), None)
@@ -140,6 +140,22 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                 link.append(run._element); paragraph._p.append(link)
 
     with TemporaryDirectory(prefix="patentcompass-rich-export-") as temporary:
+        chart_files = {}
+
+        def charts():
+            for node in walk_nodes(root):
+                kind, attrs = node["type"], node.get("attrs", {})
+                if kind in {"reportChart", "reportDiagram"} and not (kind == "reportDiagram" and load_image_callable):
+                    asset = content.get("assets", {}).get(attrs.get("asset_id"))
+                    if not asset:
+                        raise CapabilityError(422, "FIGURE_SNAPSHOT_REQUIRED", "图形缺少冻结的资产")
+                    path = Path(temporary) / f"chart-{len(chart_files)}.png"
+                    chart_files[attrs["id"]] = path
+                    option = _print_option(asset["option"]) if formal and kind == "reportChart" else asset.get("option")
+                    yield option, path
+
+        render_report_charts(charts(), renderer=renderer, render_chart_callable=render_chart_callable,
+                             check_cancelled=check_cancelled)
         def render(nodes, target=document, depth=0):
             nonlocal figures, chapters, heading_index
             for node in nodes:
@@ -281,24 +297,17 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                     if kind == "reportImage":
                         if load_image_callable is None:
                             raise CapabilityError(503, "IMAGE_READER_REQUIRED", "图片导出需要授权的文件读取器")
-                        data = load_image_callable(asset)
+                        image = BytesIO(load_image_callable(asset))
+                    elif kind == "reportDiagram" and load_image_callable is not None:
+                        image = BytesIO(load_image_callable(asset))
                     else:
-                        path = Path(temporary) / f"figure-{figures}.png"
-                        option = _print_option(asset["option"]) if formal and kind == "reportChart" else asset.get("option")
-                        if kind == "reportDiagram" and load_image_callable is not None:
-                            data = load_image_callable(asset)
-                        elif render_chart_callable is not None:
-                            render_chart_callable(option, path); data = path.read_bytes()
-                        elif renderer is not None:
-                            data = render_chart(option, renderer=renderer)
-                        else:
-                            raise CapabilityError(503, "CHART_RENDERER_UNAVAILABLE", "图形导出需要渲染器")
+                        image = str(chart_files[attrs["id"]])
                     paragraph = target.add_paragraph()
                     paragraph.alignment = {"left": WD_ALIGN_PARAGRAPH.LEFT, "center": WD_ALIGN_PARAGRAPH.CENTER, "right": WD_ALIGN_PARAGRAPH.RIGHT}[attrs.get("alignment", "center")]
                     usable = layout["page_width_inches"] - layout["margins_inches"]["left"] - layout["margins_inches"]["right"]
                     width = min(usable, layout["chart_width_inches"]) * attrs.get("width_percent", 100) / 100
                     paragraph.paragraph_format.line_spacing = 1.0
-                    paragraph.add_run().add_picture(BytesIO(data), width=Inches(width))
+                    paragraph.add_run().add_picture(image, width=Inches(width))
                     paragraph.paragraph_format.keep_with_next = True
                     caption = target.add_paragraph(f"图 {figures}　{attrs.get('caption', '')}", "Caption")
                     caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -342,5 +351,8 @@ def build_rich_docx(content, version_number, *, render_chart_callable=None, rend
                 paragraph.paragraph_format.first_line_indent = Pt(-24)
                 for run in paragraph.runs:
                     run.font.size = Pt(12)
+    if output_path is not None:
+        document.save(output_path)
+        return Path(output_path)
     output = BytesIO(); document.save(output)
     return output.getvalue()

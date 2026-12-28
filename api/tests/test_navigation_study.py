@@ -1,10 +1,11 @@
+from datetime import date
 import json
 
 import pytest
 from sqlalchemy import select
 
 from app import jobs, model_provider, navigation_writer as writer
-from app.models import Message, ReportVersion, ResearchRun, RunStep
+from app.models import Message, PatentApplication, ReportVersion, ResearchRun, RunStep
 from test_agent_runtime import client
 from test_conversation_channels import send
 from test_portable_agent import source
@@ -56,7 +57,7 @@ def director(monkeypatch):
                 value = {"intent": "report", "query": {"literal": ["camera", "landing"]}}
         elif "source_links" in data:
             assert data["version"] == 1
-            assert data["source_links"]["body-decision-1"] == ["EXAMPLE-0"]
+            assert data["source_links"]["body-decision-1"] == ["EXAMPLE-0", "EXAMPLE-1"]
             value = {"answer": "第一版建议先验证移动平台的相机方案。", "number": "EXAMPLE-0",
                      "quote": "supports autonomous landing"}
         elif "paragraphs" in data:
@@ -84,6 +85,14 @@ def director(monkeypatch):
 
 
 def test_navigation_report_real_services_and_pinned_sources(client, db_session, source, monkeypatch):
+    # Use two years and applicant/IPC distributions with distinct frequencies
+    # so that all four statistical figures are meaningful under the chart rules.
+    first, second = list(db_session.scalars(select(PatentApplication).where(
+        PatentApplication.dataset_version_id == source.dataset_version_id).order_by(PatentApplication.application_number)))
+    first.ipc_codes = ["G01", "G08"]
+    second.applicants = ["A"]
+    second.application_date = date(2023, 1, 1)
+    db_session.flush()
     director(monkeypatch)
     run_id = send(client, source.id, "写一份完整导航报告")
     jobs.execute_run(run_id)
@@ -116,7 +125,11 @@ def test_navigation_report_real_services_and_pinned_sources(client, db_session, 
     diff = [a["id"] for a, b in zip(report.content["blocks"], new.content["blocks"], strict=True) if a != b]
     assert diff == ["body-decision-1"]
     lead = next(b for b in new.content["blocks"] if b["id"] == "body-decision-1")
-    assert lead["text"] == "先验证移动平台的相机定位，再决定是否转向复杂地形。[1]"
+    assert lead["text"] == "先验证移动平台的相机定位，再决定是否转向复杂地形。[1][2]"
+    original_lead = next(b for b in report.content["blocks"] if b["id"] == lead["id"])
+    before = [node["attrs"]["source_id"] for node in original_lead["rich_text"]["content"] if node["type"] == "citation"]
+    after = [node["attrs"]["source_id"] for node in lead["rich_text"]["content"] if node["type"] == "citation"]
+    assert len(before) == 2 and after == before
     assert lead["rich_text"]["content"][-1]["type"] == "citation"
     answer = db_session.get(Message, follow("第一版的原句是什么")["message_id"])
     assert answer.reference["report_version_id"] == report.id

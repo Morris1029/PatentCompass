@@ -30,6 +30,8 @@ const apiUrl = moduleUrl(`
   export async function api(path, options) { deleteCalls.push({ path, options }); if (failure) throw new Error("项目仍有进行中任务"); return { deleted: true }; }
   export function post() { throw new Error("Navigation must not start a task"); }
   export function refresh() {}
+  export function revalidate() {}
+  export function listenForRefresh() {}
 `);
 const storeUrl = moduleUrl(`
   export const forgotten = [];
@@ -51,6 +53,7 @@ const imports = {
   "@/lib/api": apiUrl,
   "@/lib/store": storeUrl,
   "@/lib/research": pathToFileURL(require.resolve("../src/lib/research.ts")).href,
+  "@/lib/polling": pathToFileURL(require.resolve("../src/lib/polling.ts")).href,
   "./shared": moduleUrl("export function Empty() {} export function ErrorNotice() {} export function Modal() {}"),
   "./project-art": moduleUrl("export function CompassMark() {} export function ProjectArt() {} export function ProjectCovers() {}"),
   "./project-library": emptyComponent,

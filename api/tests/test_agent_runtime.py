@@ -187,6 +187,10 @@ def _run_message(client, project, conversation, text, monkeypatch, script, choic
 
 
 def test_original_conversation_runs_analysis_qa_report_revision_and_export(client, db_session, source, monkeypatch):
+    second = db_session.scalar(select(PatentApplication).where(PatentApplication.dataset_version_id == source.dataset_version_id,
+                                                                PatentApplication.application_number == "EXAMPLE-1"))
+    second.application_date = date(2023, 1, 1)
+    db_session.flush()
     png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZHkAAAAASUVORK5CYII=")
     monkeypatch.setattr(report_service, "render_chart", lambda option, path: path.write_bytes(png))
     conversation, states, research_ref = None, [], {}
@@ -446,6 +450,23 @@ def test_polling_a_child_completed_by_another_worker_collects_parent_artifacts(d
     assert parent.payload["analysis_id"] == child.result["analysis_id"]
     assert any(event.event_type == "artifact.ready" for event in db_session.scalars(
         select(RunEvent).where(RunEvent.run_id == parent.run_id)))
+
+
+def test_single_slot_parent_resumes_queued_child_when_polling(db_session, source, context_factory, monkeypatch):
+    from app import data_service
+
+    monkeypatch.setattr(get_settings(), "dispatch_max_inflight", 1)
+    monkeypatch.setattr(jobs, "_heartbeat", lambda *args: None)
+    parent = context_factory(source, "auto", {"plan": {"action": "analyze"}})
+    child = jobs.create_run(db_session, "analyze", source, {"parent_run_id": parent.run_id})
+    artifact = {"analysis_id": str(uuid4())}
+    monkeypatch.setattr(data_service, "analyze", lambda ctx: artifact)
+    db_session.flush()
+    state = {"skills": {}, "children": [child.id], "artifacts": {}}
+    result = agent_runtime._invoke(parent, state, "get_run", {"run_id": child.id}, "poll-child")
+    assert result["status"] == "succeeded"
+    assert state["artifacts"] == artifact
+    assert db_session.get(ResearchRun, parent.run_id).status == "running"
 
 
 def test_cancel_retry_before_worker_starts_cancels_old_waiting_child(db_session, source, context_factory):

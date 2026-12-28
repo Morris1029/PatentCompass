@@ -198,7 +198,8 @@ def test_tool_round_keeps_public_phase_before_confirmation_and_final_answer(
         on_delta("检索完成🧭")
         return {"content": "检索完成🧭"}
 
-    def search(*args):
+    def search(*args, ids_only=False):
+        assert ids_only
         searches.append(args)
         return {"items": [], "scope_application_count": 1}
 

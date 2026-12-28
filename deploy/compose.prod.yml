@@ -1,0 +1,201 @@
+name: patentcompass-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-cgroup-parent: &cgroup-parent "${PATENTCOMPASS_CGROUP_PARENT:?Configure the dedicated production cgroup first}"
+
+x-backend: &backend
+  image: ${PATENTCOMPASS_BACKEND_IMAGE:-patentcompass-backend:prod}
+  init: true
+  env_file:
+    - path: ${PATENTCOMPASS_ENV_FILE:-./prod.env}
+      required: false
+  working_dir: /workspace/api
+  cgroup_parent: *cgroup-parent
+  logging: *logging
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://patentcompass:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/patentcompass
+  REDIS_URL: redis://redis:6379/0
+  STORAGE_ROOT: /workspace/storage
+  PYTHONUNBUFFERED: "1"
+  PYTHONPATH: /workspace/api
+  DB_POOL_TIMEOUT: "10"
+  CELERY_BROKER_POOL_LIMIT: "2"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17@sha256:dd467f03ca5c5581222490e5217e48a262864ccb659be559f8491bbafdc97da0
+    environment:
+      POSTGRES_USER: patentcompass
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: patentcompass
+    command: >-
+      postgres
+      -c shared_buffers=96MB
+      -c work_mem=2MB
+      -c maintenance_work_mem=32MB
+      -c autovacuum_work_mem=16MB
+      -c autovacuum_max_workers=1
+      -c default_statistics_target=25
+      -c max_connections=25
+      -c effective_cache_size=512MB
+      -c max_parallel_workers_per_gather=0
+      -c max_parallel_maintenance_workers=0
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    shm_size: 128m
+    mem_limit: 450m
+    memswap_limit: 450m
+    cpus: 2.0
+    cgroup_parent: *cgroup-parent
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U patentcompass -d patentcompass"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+    restart: unless-stopped
+
+  redis:
+    image: redis:7@sha256:c6eabf748fc7a61dbb5a705c78bcf3d6377b1127a97d0ce965c11c44ba46896f
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "48mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    mem_limit: 100m
+    memswap_limit: 100m
+    cpus: 0.25
+    cgroup_parent: *cgroup-parent
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+    restart: unless-stopped
+
+  migrate:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      DB_POOL_SIZE: "1"
+      DB_MAX_OVERFLOW: "0"
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 220m
+    memswap_limit: 220m
+    cpus: 0.75
+    restart: "no"
+
+  api:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "2"
+      DISPATCH_MAX_INFLIGHT: "1"
+      DISPATCH_RETRY_SECONDS: "60"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    volumes:
+      - storage:/workspace/storage
+    mem_limit: 350m
+    memswap_limit: 350m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    restart: unless-stopped
+
+  worker:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "1"
+      DISPATCH_MAX_INFLIGHT: "1"
+      DISPATCH_RETRY_SECONDS: "60"
+      SEMANTIC_EXTRACTION_CONCURRENCY: "2"
+      SEMANTIC_HYBRID_CONCURRENCY: "2"
+      SEMANTIC_TAXONOMY_CONCURRENCY: "1"
+    command: ["celery", "-A", "app.worker:celery_app", "worker", "--loglevel=INFO", "--pool=prefork", "--concurrency=1", "--prefetch-multiplier=1", "--max-tasks-per-child=20"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    volumes:
+      - storage:/workspace/storage
+    mem_limit: 750m
+    memswap_limit: 750m
+    cpus: 1.25
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker:celery_app inspect ping -d celery@$$HOSTNAME --timeout=5 | grep -q pong"]
+      interval: 60s
+      timeout: 12s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  web:
+    image: ${PATENTCOMPASS_WEB_IMAGE:-patentcompass-web:prod}
+    environment:
+      PATENTCOMPASS_API_URL: http://api:8000
+      NODE_OPTIONS: "--max-old-space-size=128"
+    depends_on:
+      api:
+        condition: service_healthy
+    mem_limit: 200m
+    memswap_limit: 200m
+    cpus: 0.75
+    cgroup_parent: *cgroup-parent
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    restart: unless-stopped
+
+  proxy:
+    image: nginx@sha256:0e52bd054126cdc040b1276c0af347aeb02a41b9cfe305d6094767ac30e97949
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    ports:
+      - "${PATENTCOMPASS_BIND_ADDRESS:-127.0.0.1}:${PATENTCOMPASS_PORT:-8080}:8080"
+    volumes:
+      - ./nginx.prod.conf:/etc/nginx/nginx.conf:ro
+    mem_limit: 24m
+    memswap_limit: 24m
+    cpus: 0.25
+    cgroup_parent: *cgroup-parent
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 4
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  storage:

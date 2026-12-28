@@ -1,0 +1,11 @@
+*
+!package.json
+!pnpm-lock.yaml
+!next.config.ts
+!next-env.d.ts
+!tsconfig.json
+!postcss.config.mjs
+!src/
+!src/**
+!public/
+!public/**

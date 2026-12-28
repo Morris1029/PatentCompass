@@ -16,9 +16,9 @@ from patentcompass_core.semantics import analysis_draft, classify_patents
 
 
 def records():
-    return [{"id": value, "application_number": "EXAMPLE-" + value, "application_date": "2024-01-01",
+    return [{"id": value, "application_number": "EXAMPLE-" + value, "application_date": f"{2024 - index}-01-01",
              "title": "Camera landing", "abstract": "A camera supports autonomous landing on a moving platform.",
-             "applicants": ["A", "A", "B"], "ipc_codes": ["G01"], "countries": ["CN"],
+             "applicants": ["A", "A", "B"], "ipc_codes": ["G01", "G08"] if index else ["G01"], "countries": ["CN"],
              "source_sheet": "Example", "source_row": index + 2,
              "publications": [{"publication_number": "EXAMPLE-" + value + "A"}]}
             for index, value in enumerate(("a", "b"))]
@@ -124,3 +124,14 @@ def test_draft_recomputes_counts_and_directions_from_checked_memberships():
     draft = analysis_draft(patents, classification)
     assert draft["summary"]["semantic"]["classified_count"] == 2
     assert draft["views"]["opportunities"]["data"]["items"][0]["support_count"] == 2
+
+
+def test_normalized_publisher_can_omit_only_duplicate_row_details():
+    patents = records()
+    classification = classify_patents(patents, generate)
+    full = analysis_draft(patents, classification)
+    reduced = analysis_draft(patents, classification, include_row_details=False)
+    detail = full["views"]["technology"]["data"]
+    assert [row["application_id"] for row in detail.pop("memberships")] == ["a", "b"]
+    assert detail.pop("review_records") == []
+    assert reduced == full

@@ -206,6 +206,33 @@ def test_export_uses_requested_version_and_reuses_existing_file(db_session, proj
 
 def test_docx_contains_frozen_text_tables_and_three_chart_images(db_session, project, context_factory,
                                                                report_analysis, monkeypatch):
+    # The statistical report includes a chart for a group only when it has multiple
+    # values. Provide an actual second application year for the three-chart export.
+    version = db_session.get(DatasetVersion, report_analysis.dataset_version_ids[0])
+    second = PatentApplication(dataset_version_id=version.id, application_number="PCT/TEST/2",
+        application_date=date(2023, 1, 1), title="Landing support system", abstract="A guided landing support system.",
+        applicants=["Applicant A"], ipc_codes=["B64U10/00"], source_sheet="Patents", source_row=3)
+    db_session.add(second)
+    db_session.flush()
+    db_session.add(PatentPublication(application_id=second.id, dataset_version_id=version.id,
+        publication_number="WO2023000001A1", publication_date=second.application_date, kind_code="A1"))
+    db_session.add(Evidence(project_id=project.id, analysis_id=report_analysis.id, application_id=second.id,
+        kind="patent", content={"title": second.title, "abstract": second.abstract, "source_sheet": "Patents", "source_row": 3}))
+    version.quality = {"application_count": 2, "publication_count": 2, "abstract_count": 2}
+    report_analysis.patent_ids = [*report_analysis.patent_ids, second.id]
+    report_analysis.summary = {"application_count": 2, "publication_count": 2, "abstract_count": 2,
+        "yearly": [{"year": 2023, "count": 1}, {"year": 2024, "count": 1}],
+        "applicants": [{"name": "Applicant A", "count": 2}, {"name": "Applicant B", "count": 1}],
+        "ipc": [{"code": "B64U10/00", "count": 2}, {"code": "G05D1/00", "count": 1}]}
+    for chart in db_session.scalars(select(Chart).where(Chart.analysis_id == report_analysis.id)):
+        label = {"yearly": "year", "applicants": "name", "ipc": "code"}[chart.kind]
+        rows = [{"label": str(row[label]), "value": str(row[label]), "count": row["count"]}
+                for row in report_analysis.summary[chart.kind]]
+        chart.data = {"title": chart.kind, "rows": rows}
+        chart.option = {"xAxis": {"type": "category", "data": [row["label"] for row in rows]},
+                        "yAxis": {"type": "value"}, "series": [{"type": "bar", "data": [row["count"] for row in rows]}]}
+        chart.provenance = {**chart.provenance, "application_ids": report_analysis.patent_ids}
+    db_session.flush()
     first = generate_report(context_factory(project, "generate_report", {"analysis_id": report_analysis.id}))
     version = db_session.get(ReportVersion, first["report_version_id"])
     seen_options = []
@@ -222,7 +249,7 @@ def test_docx_contains_frozen_text_tables_and_three_chart_images(db_session, pro
     document = Document(BytesIO(result))
     text = "\n".join(paragraph.text for paragraph in document.paragraphs)
     assert "专利样本统计简报" in text
-    assert "1 条申请记录" in text
+    assert "2 条申请记录" in text
     assert "WO2024000001A1" in text
     assert "visual sensor for landing" in text
     assert len(document.tables) == 3

@@ -127,7 +127,7 @@ export function ChartDialog({ id, initial, projectId, close, frozen, onInsert }:
       setError(undefined);
       const result = await post(`/api/charts/${id}/revisions`, { base_version_id: version, expected_current_version_id: history?.current_version_id || initial.version_id, mode, option: mode === "style" ? { title: { text: title }, color: [color], series: [{ itemStyle: { color } }] } : {}, filters: mode === "data" ? { ...(query ? { q: query } : {}), ...(applicant ? { applicant } : {}), ...(ipc ? { ipc } : {}) } : {}, instruction });
       if (result.run_id) { setRun(result.run_id); track(projectId, result.run_id); }
-      else { setVersion(result.version_id || result.id); await refresh(); }
+      else { setVersion(result.version_id || result.id); await refresh(`/api/charts/${id}`); }
     } catch (e) { setError(e); }
   };
   return <Modal title="图表与原文证据" wide close={close}>

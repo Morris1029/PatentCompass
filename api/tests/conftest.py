@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -60,13 +61,15 @@ def legacy_conversation_runs(monkeypatch):
 
 @pytest.fixture(scope="session")
 def test_engine():
-    url = make_url(os.environ.get("TEST_DATABASE_URL", get_settings().database_url)).set(database="patentcompass_test")
-    if url.database != "patentcompass_test":
-        raise RuntimeError("Tests must use the isolated patentcompass_test database")
+    supplied = os.environ.get("TEST_DATABASE_URL")
+    url = make_url(supplied or get_settings().database_url)
+    if not supplied or not url.database or not re.fullmatch(r"patentcompass_test(?:_[a-z0-9]+)?", url.database):
+        url = url.set(database="patentcompass_test")
+    database = url.database
     admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     with admin.connect() as connection:
-        if not connection.scalar(text("SELECT 1 FROM pg_database WHERE datname='patentcompass_test'")):
-            connection.execute(text('CREATE DATABASE "patentcompass_test"'))
+        if not connection.scalar(text("SELECT 1 FROM pg_database WHERE datname=:database"), {"database": database}):
+            connection.execute(text(f'CREATE DATABASE "{database}"'))
     admin.dispose()
     engine = create_engine(url, pool_pre_ping=True)
     with engine.begin() as connection:

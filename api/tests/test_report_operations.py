@@ -74,7 +74,7 @@ def test_invalid_late_operation_cannot_partially_persist_revision(db_session, pr
 
 def test_insert_update_chart_freezes_requested_history_independent_of_adoption(db_session, project, context_factory, report_analysis):
     base = generated(db_session, project, context_factory, report_analysis)
-    chart = db_session.scalar(select(Chart).where(Chart.analysis_id == report_analysis.id))
+    chart = db_session.scalar(select(Chart).where(Chart.analysis_id == report_analysis.id, Chart.kind == "applicants"))
     old = chart_service.snapshot(db_session, chart)
     new = ChartVersion(chart_id=chart.id, number=2, option={"series": [{"type": "bar", "data": [2]}]},
                        data={**deepcopy(chart.data), "title": "新版图表"}, data_sha256="b" * 64,

@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone
 from uuid import uuid4
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, Computed, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -83,6 +83,8 @@ class PatentApplication(Record, Base):
     application_date: Mapped[date] = mapped_column(Date, index=True)
     title: Mapped[str] = mapped_column(Text)
     abstract: Mapped[str] = mapped_column(Text)
+    search_text_sha256: Mapped[str] = mapped_column(String(64),
+        Computed("patentcompass_text_digest(title, abstract)", persisted=True), info={"internal": True})
     applicants: Mapped[list] = mapped_column(JSONB, default=list)
     inventors: Mapped[list] = mapped_column(JSONB, default=list)
     ipc_codes: Mapped[list] = mapped_column(JSONB, default=list)
@@ -92,6 +94,12 @@ class PatentApplication(Record, Base):
     source_sheet: Mapped[str] = mapped_column(String(100))
     source_row: Mapped[int] = mapped_column(Integer)
     __table_args__ = (UniqueConstraint("dataset_version_id", "application_number"),)
+
+
+Index("ix_patent_scope_created", PatentApplication.dataset_version_id, PatentApplication.created_at, PatentApplication.id)
+Index("ix_patent_scope_date", PatentApplication.dataset_version_id, PatentApplication.application_date.desc(), PatentApplication.id)
+Index("ix_patent_application_digest_cover", PatentApplication.id,
+      postgresql_include=["dataset_version_id", "search_text_sha256"])
 
 
 class PatentPublication(Record, Base):
@@ -112,6 +120,12 @@ class PatentEmbedding(Record, Base):
     text_sha256: Mapped[str] = mapped_column(String(64))
     embedding: Mapped[list[float]] = mapped_column(Vector())
     __table_args__ = (UniqueConstraint("application_id", "model", "text_sha256"),)
+
+
+Index("ix_patent_embeddings_valid_cover", PatentEmbedding.application_id, PatentEmbedding.model,
+      PatentEmbedding.text_sha256, postgresql_include=["id", "dimension"], postgresql_where=(
+          (PatentEmbedding.dimension == func.vector_dims(PatentEmbedding.embedding)) &
+          (func.vector_norm(PatentEmbedding.embedding) > 0)))
 
 
 class Conversation(Record, Base):

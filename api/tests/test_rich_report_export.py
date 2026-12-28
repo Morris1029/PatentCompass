@@ -42,6 +42,12 @@ def test_rich_word_exports_format_tables_frozen_figures_sources_and_toc(tmp_path
         xml = archive.read("word/document.xml").decode()
         assert 'w:anchor="report_heading_1"' in xml and 'w:bookmarkStart' in xml
         assert b'https://example.org/policy' in archive.read("word/_rels/document.xml.rels")
+    target = tmp_path / "report.docx"
+    assert build_docx(content, 3, render_chart_callable=render, load_image_callable=lambda asset: png,
+                      output_path=target) == target
+    direct = Document(target)
+    assert len(direct.inline_shapes) == len(parsed.inline_shapes)
+    assert [p.text for p in direct.paragraphs] == [p.text for p in parsed.paragraphs]
 
 
 def test_navigation_typography_and_references_distinguish_application_and_publication():

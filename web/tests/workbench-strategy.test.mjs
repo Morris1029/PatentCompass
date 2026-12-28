@@ -13,8 +13,9 @@ const reactUrl = pathToFileURL(require.resolve("react")).href;
 const apiUrl = moduleUrl(`
   let analysis;
   export const requests = [];
-  export function configure(value) { analysis = value; requests.length = 0; }
-  export function useApi() { return { data: analysis }; }
+  export const reads = [];
+  export function configure(value) { analysis = value; requests.length = reads.length = 0; }
+  export function useApi(path) { reads.push(path); return { data: analysis }; }
   export async function post(path, body) { requests.push({ path, body }); return { run_id: "run", conversation_id: "conversation" }; }
   export function refresh() {}
   export function api() {} export function describe() {} export function patch() {} export function put() {} export function terminal() {}
@@ -24,10 +25,18 @@ const navigationUrl = moduleUrl(`
   export function configure(value) { query = value; }
   export function useSearchParams() { return new URLSearchParams(query); }
 `);
+const mockReact = moduleUrl(`
+  let page;
+  export function setReviewPage(value) { page = value; }
+  export function useEffect() {}
+  export function useRef(value) { return { current: value }; }
+  export function useState(value) { return [page ?? value, next => { if (page !== undefined) page = typeof next === "function" ? next(page) : next; }]; }
+`);
 const imports = {
-  react: moduleUrl(`export function useEffect() {} export function useRef(value) { return { current: value }; } export function useState(value) { return [value, () => {}]; }`),
+  react: mockReact,
   "next/navigation": navigationUrl,
   "@/lib/api": apiUrl,
+  "@/lib/polling": pathToFileURL(require.resolve("../src/lib/polling.ts")).href,
   "@/lib/patent-citation": pathToFileURL(require.resolve("../src/lib/patent-citation.ts")).href,
   "@/lib/analysis-conversation": pathToFileURL(require.resolve("../src/lib/analysis-conversation.ts")).href,
   "@/lib/store": moduleUrl(`export function useStore(select) { return select({ track() {}, draft() {} }); }`),
@@ -48,8 +57,9 @@ const { outputText } = ts.transpileModule(readFileSync(new URL("../src/component
 });
 const { default: Workbench } = await import(moduleUrl(outputText.replace(/from ["']([^"']+)["']/g,
   (_, name) => `from "${imports[name] || pathToFileURL(require.resolve(name)).href}"`)));
-const { configure: response, requests } = await import(apiUrl);
+const { configure: response, requests, reads } = await import(apiUrl);
 const { configure: query } = await import(navigationUrl);
+const { setReviewPage } = await import(mockReact);
 const project = { id: "project", dataset_version_id: "dataset", scope: { confirmed: true } };
 const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
 const text = node => Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : typeof node === "string" ? node : "";
@@ -104,6 +114,39 @@ test("cross analysis keeps candidate directions in the layout only", () => {
   const html = renderToStaticMarkup(createElement(Workbench, { project, navigate() {} }));
   for (const title of ["年度 × 方法", "方法 × 场景", "主体 × 方法"]) assert.ok(html.includes(title));
   assert.doesNotMatch(html, /候选方向/);
+});
+
+test("technology analysis omits unused memberships and exposes every review record in pages of 100", () => {
+  query("tab=analysis&analysis=branches");
+  const records = Array.from({ length: 205 }, (_, index) => ({
+    application_id: `application-${index + 1}`, application_number: `number-${index + 1}`, descriptions: ["缺少技术方法"]
+  }));
+  response({ analysis_id: "saved", data: { status: "ready", data: { review_records: records } } });
+  const tree = nodes(Workbench({ project, navigate() {} }));
+  assert.equal(reads[0], "/api/projects/project/analysis?view=technology&include_memberships=false");
+  const review = tree.find(node => node.type?.name === "ReviewRecords");
+  const opened = [];
+  const renderPage = () => nodes(review.type({ ...review.props, open: id => opened.push(id) }));
+  const table = page => page.find(node => node.props.headings?.[0] === "申请号");
+  const button = (page, label) => page.find(node => node.type === "button" && text(node) === label);
+  setReviewPage(0);
+  try {
+    const first = renderPage();
+    assert.equal(first.find(node => node.type === "summary").props.children.join(""), "待复核记录 · 205 件");
+    assert.equal(table(first).props.rows.length, 100);
+    assert.equal(button(first, "上一页").props.disabled, true);
+    button(first, "下一页").props.onClick();
+    const second = renderPage();
+    assert.equal(table(second).props.rows.length, 100);
+    assert.equal(text(table(second).props.rows[0][0]), "number-101");
+    second.find(node => node.type === "select").props.onChange({ target: { value: "2" } });
+    const last = renderPage();
+    assert.equal(table(last).props.rows.length, 5);
+    assert.equal(text(table(last).props.rows[4][0]), "number-205");
+    assert.equal(button(last, "下一页").props.disabled, true);
+    table(last).props.rows[4][0].props.onClick();
+    assert.deepEqual(opened, ["application-205"]);
+  } finally { setReviewPage(undefined); }
 });
 
 test("analysis offers statistics directly when data is ready", async () => {

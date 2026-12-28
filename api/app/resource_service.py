@@ -6,6 +6,7 @@ from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select, text
+from sqlalchemy.orm import load_only
 
 from app.config import get_settings
 from app.errors import AppError
@@ -24,17 +25,19 @@ def public_value(value):
 
 def record(row, exclude=()):
     return jsonable_encoder({column.key: getattr(row, column.key) for column in row.__table__.columns
-                             if column.key not in exclude})
+                             if column.key not in exclude and not column.info.get("internal")})
 
 
-def owned(session, model, object_id, lock=False):
+def owned(session, model, object_id, lock=False, *, columns=None, no_key_update=False):
     try:
         object_id = str(UUID(str(object_id)))
     except (ValueError, TypeError, AttributeError):
         raise AppError(422, "INVALID_RESOURCE_ID", "资源标识无效")
     statement = select(model).where(model.id == object_id)
+    if columns is not None:
+        statement = statement.options(load_only(*columns))
     if lock:
-        statement = statement.with_for_update().execution_options(populate_existing=True)
+        statement = statement.with_for_update(key_share=no_key_update).execution_options(populate_existing=True)
     row = session.scalar(statement)
     if not row:
         raise AppError(404, "NOT_FOUND", "记录不存在")

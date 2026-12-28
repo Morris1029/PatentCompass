@@ -6,10 +6,11 @@ import pytest
 from sqlalchemy import func, select
 
 from app import chart_service, model_provider, semantic_service
+from app.analysis_read import materialize_semantic_view
 from app.config import get_settings
 from app.errors import AppError
 from app.models import (AnalysisResult, Chart, ChartVersion, Dataset, DatasetVersion, PatentApplication,
-                        PatentPublication, ResearchRun, SemanticCache, SemanticMembership, StoredFile)
+                        PatentPublication, ResearchRun, RunStep, SemanticCache, SemanticMembership, StoredFile)
 
 
 @pytest.fixture
@@ -148,7 +149,11 @@ def test_unverified_quotes_are_reviewed_not_counted_as_claimed_classification(db
     assert result["processed_count"] == 2
     assert (result["classified_count"], result["review_count"]) == (1, 1)
     analysis = db_session.get(AnalysisResult, result["analysis_id"])
-    assert len(analysis.views["technology"]["data"]["review_records"]) == 1
+    stored = analysis.views["technology"]
+    assert "review_records" not in stored["data"] and "memberships" not in stored["data"]
+    technology = materialize_semantic_view(db_session, analysis.id, stored, analysis.dataset_version_ids)["data"]
+    assert len(technology["review_records"]) == 1
+    assert [row["application_id"] for row in technology["memberships"]] == stored["data"]["_normalized_memberships"]
     assert sum(row["count"] for row in analysis.views["landscape"]["data"]["subject_matrix"]) in {1, 2}
 
 
@@ -236,12 +241,58 @@ def test_taxonomy_omissions_remain_explicit_review_records(project, context_fact
     result = semantic_service.analyze(context_factory(project, "analyze", {"semantic_mode": "full"}))
     assert result["processed_count"] == result["review_count"] == 2
     analysis = db_session.get(AnalysisResult, result["analysis_id"])
-    technology = analysis.views["technology"]["data"]
+    technology = materialize_semantic_view(db_session, analysis.id, analysis.views["technology"], analysis.dataset_version_ids)["data"]
     assert technology["unmapped_labels"]["scenarios"] == ["自主降落"]
     assert all("scenarios:unmapped" in row["reasons"] for row in technology["review_records"])
     assert all(row["descriptions"] for row in technology["review_records"])
     assert analysis.views["opportunities"]["data"]["items"] == []
     assert analysis.views["opportunities"]["data"]["reason"]
+
+
+def test_hybrid_checkpoint_reuses_complete_ordered_chunks_across_multiple_retries(
+        db_session, project, context_factory, monkeypatch):
+    from app import hybrid_classification, task_service
+    from patentcompass_core.contracts import PatentRecord
+    from patentcompass_core.semantics import DIMENSIONS
+
+    patents = [PatentRecord(id=f"p{index:04d}", title="Camera landing") for index in reversed(range(401))]
+    extractions = {row.id: {**{dimension: [] for dimension in DIMENSIONS},
+                           "review_reasons": ["methods:insufficient_evidence"]} for row in patents}
+    taxonomy = {"version": "checkpoint-taxonomy", "themes": {dimension: [] for dimension in DIMENSIONS},
+                "mapping": {}, "unmapped_labels": {}}
+    calls = []
+
+    def reviewed(ctx, records, resolved_taxonomy, assignments, generate):
+        calls.append(ctx.run_id)
+        resolved_taxonomy["hybrid"] = {"checked": len(records)}
+        return assignments
+
+    monkeypatch.setattr(hybrid_classification, "resolve", reviewed)
+    first = context_factory(project, "analyze", {"semantic_mode": "full"})
+    original, result_taxonomy = semantic_service.hybrid_assignments(first, patents, extractions, taxonomy, None)
+    assert list(original) == [row.id for row in patents] and result_taxonomy["hybrid"] == {"checked": 401}
+    steps = list(db_session.scalars(select(RunStep).where(RunStep.run_id == first.run_id)))
+    chunks = [row.result["rows"] for row in steps if "rows" in row.result]
+    assert sorted(map(len, chunks)) == [1, 200, 200]
+    manifest = next(row.result for row in steps if row.key.endswith("_manifest"))
+    assert manifest["source_run_id"] == first.run_id and manifest["chunk_count"] == 3
+    first.step(semantic_service.HOST_TAXONOMY_CHECKPOINT_PREFIX + "fixture", lambda: {"internal": True})
+    first.step("semantic_extract_public_fixture", lambda: {"public": True})
+    full = task_service.get_run(db_session, first.run_id)
+    progress = task_service.get_run(db_session, first.run_id, view="progress")
+    assert [row["key"] for row in full["steps"]] == ["semantic_extract_public_fixture"]
+    assert full["steps"][0]["result"] == {"public": True}
+    assert [row["key"] for row in progress["steps"]] == ["semantic_extract_public_fixture"]
+    assert "result" not in progress["steps"][0]
+    previous = first
+    for _ in range(2):
+        retry = context_factory(project, "analyze", dict(first.payload))
+        db_session.get(ResearchRun, retry.run_id).retry_of_id = previous.run_id
+        db_session.flush()
+        restored, restored_taxonomy = semantic_service.hybrid_assignments(retry, patents, extractions, taxonomy, None)
+        assert list(restored.items()) == list(original.items()) and restored_taxonomy == result_taxonomy
+        previous = retry
+    assert calls == [first.run_id]
 
 
 def test_failed_taxonomy_dimension_reuses_successful_dimension_caches(project, context_factory, semantic_data, semantic_model, db_session, monkeypatch):

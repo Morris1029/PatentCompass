@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from app.errors import AppError
-from app.files import store_bytes
+from app.files import store_path
 from app.models import Chart, Evidence, Material, MaterialBlock, ResearchRun, StoredFile
 from app.resource_service import owned
 from patentcompass_core.report_document import canonical_content, from_legacy, normalize_document, walk_nodes
@@ -62,7 +62,7 @@ def resolve_document(session, project_id, document, *, base, analysis_id, namesp
                 with TemporaryDirectory(prefix="patentcompass-diagram-") as temporary:
                     path = Path(temporary) / "diagram.png"
                     render_chart(option, path)
-                    source = store_bytes(session, path.read_bytes(), "diagram.png", "diagram", project_id=project_id)
+                    source = store_path(session, path, "diagram.png", "diagram", project_id=project_id)
                 assets[key] = {"kind": "diagram", "spec": deepcopy(attrs["spec"]), "renderer_version": "diagram-v2",
                     "option": option, "file_id": source.id, "sha256": source.sha256, "download_url": f"/api/files/{source.id}"}
             attrs["asset_id"] = key

@@ -7,17 +7,17 @@ import json
 from collections import defaultdict
 from datetime import date
 
-from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import func, inspect, literal, select
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from patentcompass_core import charts as core_charts
 
 from app import model_provider
-from app.data_service import _chart_option, search_patents
+from app.data_service import _chart_option, patent_search_statement
 from app.db import session_scope
 from app.errors import AppError
-from app.models import AnalysisResult, Chart, ChartVersion, PatentApplication, Project, ResearchRun, new_id
+from app.models import AnalysisResult, Chart, ChartVersion, PatentApplication, Project, ResearchRun, new_id, utcnow
 
 
 def data_hash(data):
@@ -26,18 +26,41 @@ def data_hash(data):
 
 def ensure_versions(session, charts):
     """Keep existing public version identifiers when first materializing history."""
+    session.flush()
     for chart in charts:
-        session.flush()
-        if not session.get(ChartVersion, chart.version_id):
-            session.execute(insert(ChartVersion).values(id=chart.version_id, chart_id=chart.id, number=1,
-                                     option=copy.deepcopy(chart.option), data=copy.deepcopy(chart.data),
-                                     provenance=copy.deepcopy(chart.provenance), selections=copy.deepcopy(chart.selections),
-                                     data_sha256=data_hash(chart.data), interpretation={})
-                            .on_conflict_do_nothing(index_elements=[ChartVersion.id]))
+        if not session.scalar(select(ChartVersion.id).where(ChartVersion.id == chart.version_id)):
+            # Legacy charts have no version row. Copy their immutable JSON in PostgreSQL;
+            # only the data document is needed in Python to compute the existing public hash.
+            digest = data_hash(session.scalar(select(Chart.data).where(Chart.id == chart.id))
+                               if "data" in inspect(chart).unloaded else chart.data)
+            source = select(Chart.version_id, Chart.id, literal(1), Chart.option, Chart.data, Chart.provenance,
+                            Chart.selections, literal(digest), literal({}, type_=JSONB), literal(utcnow()))
+            session.execute(insert(ChartVersion).from_select(
+                ["id", "chart_id", "number", "option", "data", "provenance", "selections", "data_sha256",
+                 "interpretation", "created_at"], source.where(Chart.id == chart.id), include_defaults=False)
+                .on_conflict_do_nothing(index_elements=[ChartVersion.id]))
     session.flush()
 
 
-def snapshot(session, chart, version_id=None):
+def validate_version(session, chart, version_id=None):
+    ensure_versions(session, [chart])
+    identifier = session.scalar(select(ChartVersion.id).where(ChartVersion.id == (version_id or chart.version_id),
+                                                               ChartVersion.chart_id == chart.id))
+    if not identifier:
+        raise AppError(404, "CHART_VERSION_NOT_FOUND", "图表版本不存在")
+    return identifier
+
+
+def dimension_members(session, version_id, dimension):
+    values = ChartVersion.selections["values"]
+    found, members = session.execute(select(values.has_key(dimension), values[dimension])
+                                    .where(ChartVersion.id == version_id)).one()
+    if not found:
+        raise AppError(422, "UNKNOWN_DIMENSION_VALUE", "图表中不存在此维度值")
+    return members
+
+
+def snapshot(session, chart, version_id=None, *, copy_content=True):
     ensure_versions(session, [chart])
     version = session.get(ChartVersion, version_id or chart.version_id)
     if not version or version.chart_id != chart.id:
@@ -46,7 +69,7 @@ def snapshot(session, chart, version_id=None):
             "chart_version_id": version.id, "number": version.number, "kind": chart.kind,
             "analysis_id": chart.analysis_id, "current_version_id": chart.version_id,
             "created_at": version.created_at.isoformat(),
-            **{key: copy.deepcopy(getattr(version, key)) for key in
+            **{key: copy.deepcopy(getattr(version, key)) if copy_content else getattr(version, key) for key in
                ("option", "data", "provenance", "selections", "data_sha256", "interpretation")}}
 
 
@@ -118,20 +141,26 @@ def _recount(session, chart, base, filters):
                  for theme in items}
         if requested - known:
             raise AppError(422, "INVALID_THEME", "主题不属于图表原分析版本")
-        memberships = session.scalars(select(SemanticMembership).where(SemanticMembership.analysis_id == analysis.id))
-        original_ids = [row.application_id for row in memberships if row.application_id in original_ids and requested.intersection(
+        memberships = session.execute(select(SemanticMembership.application_id, SemanticMembership.assignment).where(
+            SemanticMembership.analysis_id == analysis.id).execution_options(yield_per=500))
+        original_id_set = set(original_ids)
+        original_ids = [row.application_id for row in memberships if row.application_id in original_id_set and requested.intersection(
             theme for dimension in ("elements", "methods", "scenarios") for theme in row.assignment.get(dimension, []))]
-    result = search_patents(session, project, {**{key: value for key, value in filters.items() if key != "theme_ids"},
-                                             "scope_version_id": provenance.get("scope_version_id", analysis.scope_version_id),
-                                             "dataset_version_ids": provenance.get("dataset_version_ids", analysis.dataset_version_ids),
-                                             "application_ids": original_ids})
-    patents = result["items"]
+    statement = patent_search_statement(session, project, {**{key: value for key, value in filters.items() if key != "theme_ids"},
+                                               "scope_version_id": provenance.get("scope_version_id", analysis.scope_version_id),
+                                               "dataset_version_ids": provenance.get("dataset_version_ids", analysis.dataset_version_ids),
+                                               "application_ids": original_ids})
+    patents = session.execute(statement.with_only_columns(
+        PatentApplication.id, PatentApplication.application_date, PatentApplication.applicants,
+        PatentApplication.ipc_codes, PatentApplication.countries).order_by(PatentApplication.application_date.desc(),
+                                                                          PatentApplication.id)).all()
     by_value = defaultdict(list)
     dimension = base["data"]["dimension"]
     if dimension in {"annual_theme", "subject_matrix", "theme_profile", "method_scene"}:
         from app.models import SemanticMembership
-        assignments = {row.application_id: {"assignment": row.assignment} for row in session.scalars(select(SemanticMembership).where(
-            SemanticMembership.analysis_id == analysis.id, SemanticMembership.application_id.in_([p.id for p in patents])))}
+        assignments = {row.application_id: {"assignment": row.assignment} for row in session.execute(select(
+            SemanticMembership.application_id, SemanticMembership.assignment).where(SemanticMembership.analysis_id == analysis.id,
+                SemanticMembership.application_id.in_([p.id for p in patents])).execution_options(yield_per=500))}
         themes = analysis.views["technology"]["data"]["taxonomy"]
         computed = (core_charts.theme_snapshot(dimension, assignments, themes)
                     if dimension in {"theme_profile", "method_scene"} else
@@ -149,8 +178,9 @@ def _recount(session, chart, base, filters):
         from app.models import SemanticMembership
         names = {theme["id"]: theme["label"] for theme in
                  analysis.views.get("technology", {}).get("data", {}).get("taxonomy", {}).get(dimension, [])}
-        for row in session.scalars(select(SemanticMembership).where(SemanticMembership.analysis_id == analysis.id,
-                                                                  SemanticMembership.application_id.in_([p.id for p in patents]))):
+        for row in session.execute(select(SemanticMembership.application_id, SemanticMembership.assignment).where(
+            SemanticMembership.analysis_id == analysis.id, SemanticMembership.application_id.in_([p.id for p in patents]))
+            .execution_options(yield_per=500)):
             for theme_id in dict.fromkeys(row.assignment.get(dimension, [])):
                 by_value[theme_id].append(row.application_id)
     else:

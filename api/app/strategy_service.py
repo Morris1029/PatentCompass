@@ -5,7 +5,7 @@ import hashlib
 import re
 import unicodedata
 
-from sqlalchemy import select
+from sqlalchemy import func, insert, literal, select
 
 from app import agent_contracts
 from app.db import session_scope
@@ -30,8 +30,11 @@ def strategy_quotes(row):
 
 
 def build_directions(session, analysis, proposals, agent_model, allow_mock=False, *, brief=""):
-    rows = session.scalars(select(PatentApplication).where(PatentApplication.id.in_(analysis.patent_ids))).all()
-    patents = {row.id: row for row in rows}
+    proposals = list(proposals)
+    requested = {str(item.application_id) for proposal in proposals for item in proposal.evidence + proposal.comparisons}
+    identifiers = requested.intersection(analysis.patent_ids)
+    patents = {row.id: row for row in session.execute(select(PatentApplication.id, PatentApplication.application_number,
+        PatentApplication.title, PatentApplication.abstract, PatentApplication.applicants).where(PatentApplication.id.in_(identifiers)))}
     result = []
     for index, proposal in enumerate(proposals):
         for term in re.findall(r'(?:删除|去掉|禁止使用|不要使用)\s*[“"]([^”"\n]+)[”"]', brief):
@@ -96,6 +99,45 @@ def build_directions(session, analysis, proposals, agent_model, allow_mock=False
     return result
 
 
+def _copy_memberships(session, base_id, revised_id):
+    membership = SemanticMembership
+    source = select(func.gen_random_uuid(), func.now(), literal(revised_id, type_=membership.analysis_id.type),
+        membership.application_id, membership.taxonomy_version, membership.status, membership.assignment).where(
+        membership.analysis_id == base_id)
+    session.execute(insert(membership).from_select(["id", "created_at", "analysis_id", "application_id", "taxonomy_version",
+        "status", "assignment"], source, include_defaults=False))
+
+
+def _copy_charts(session, base_id, revised_id, project_id):
+    identifiers = list(session.scalars(select(Chart.id).where(Chart.analysis_id == base_id)))
+    copies = {identifier: new_id() for identifier in identifiers}
+    for identifier, copy_id in copies.items():
+        source = select(literal(copy_id, type_=Chart.id.type), func.now(), literal(project_id, type_=Chart.project_id.type),
+            literal(revised_id, type_=Chart.analysis_id.type), func.gen_random_uuid(), Chart.kind,
+            Chart.option, Chart.data, Chart.provenance, Chart.selections).where(Chart.id == identifier)
+        session.execute(insert(Chart).from_select(["id", "created_at", "project_id", "analysis_id", "version_id", "kind",
+            "option", "data", "provenance", "selections"], source, include_defaults=False))
+    return copies
+
+
+def _copy_evidence(session, base_id, revised_id, project_id, chart_ids):
+    copies = {}
+    rows = session.execute(select(Evidence.id, Evidence.application_id, Evidence.kind, Evidence.content).where(
+        Evidence.analysis_id == base_id).order_by(Evidence.id).execution_options(yield_per=250))
+    for partition in rows.partitions():
+        batch = []
+        for row in partition:
+            copy_id = new_id()
+            copies[row.id] = copy_id
+            content = row.content
+            if content.get("chart_id") in chart_ids:
+                content = {**content, "chart_id": chart_ids[content["chart_id"]]}
+            batch.append({"id": copy_id, "project_id": project_id, "analysis_id": revised_id,
+                "application_id": row.application_id, "kind": row.kind, "content": content})
+        session.execute(insert(Evidence), batch)
+    return copies
+
+
 def persist_strategy(ctx):
     def persist():
         from app.agent_service import check_context
@@ -113,39 +155,29 @@ def persist_strategy(ctx):
             brief = " ".join(str(scope.content.get(k, "")) for k in ("goal", "need", "focus"))
             items = build_directions(session, base, proposals, ctx.payload["agent_model"],
                                      ctx.payload.get("allow_mock", False), brief=brief + (message.content if message else ""))
-            views = deepcopy(base.views)
             revised = AnalysisResult(id=new_id(), project_id=ctx.project_id, run_id=ctx.run_id,
                 scope_version_id=base.scope_version_id, dataset_version_ids=list(base.dataset_version_ids),
                 patent_ids=list(base.patent_ids), summary=deepcopy(base.summary), views={}, revision_of_id=base.id)
             session.add(revised)
             session.flush()
-            for row in session.scalars(select(SemanticMembership).where(SemanticMembership.analysis_id == base.id)):
-                session.add(SemanticMembership(analysis_id=revised.id, application_id=row.application_id,
-                    taxonomy_version=row.taxonomy_version, status=row.status, assignment=deepcopy(row.assignment)))
-            chart_ids, evidence_ids = {}, {}
-            for row in session.scalars(select(Chart).where(Chart.analysis_id == base.id)):
-                copy = Chart(id=new_id(), project_id=ctx.project_id, analysis_id=revised.id, kind=row.kind,
-                    option=deepcopy(row.option), data=deepcopy(row.data), provenance=deepcopy(row.provenance), selections=deepcopy(row.selections))
-                session.add(copy)
-                chart_ids[row.id] = copy.id
-            for row in session.scalars(select(Evidence).where(Evidence.analysis_id == base.id)):
-                content = deepcopy(row.content)
-                if content.get("chart_id") in chart_ids:
-                    content["chart_id"] = chart_ids[content["chart_id"]]
-                copy = Evidence(id=new_id(), project_id=ctx.project_id, analysis_id=revised.id,
-                    application_id=row.application_id, kind=row.kind, content=content)
-                session.add(copy)
-                evidence_ids[row.id] = copy.id
-            for view in views.values():
-                view["chart_ids"] = [chart_ids.get(value, value) for value in view.get("chart_ids", [])]
-                view["evidence_ids"] = [evidence_ids.get(value, value) for value in view.get("evidence_ids", [])]
+            _copy_memberships(session, base.id, revised.id)
+            chart_ids = _copy_charts(session, base.id, revised.id, ctx.project_id)
+            evidence_ids = _copy_evidence(session, base.id, revised.id, ctx.project_id, chart_ids)
+            # View data is immutable here, including the ordered normalized membership application IDs.
+            views = {name: {**view, "chart_ids": [chart_ids.get(value, value) for value in view.get("chart_ids", [])],
+                "evidence_ids": [evidence_ids.get(value, value) for value in view.get("evidence_ids", [])]}
+                for name, view in base.views.items()}
+            supported = {original["application_id"] for item in items for original in item["evidence"]}
+            patents = {row.id: row for row in session.execute(select(PatentApplication.id, PatentApplication.title,
+                PatentApplication.abstract, PatentApplication.applicants, PatentApplication.source_sheet,
+                PatentApplication.source_row, PatentApplication.dataset_version_id).where(PatentApplication.id.in_(supported)))}
             strategy_evidence = []
             for item in items:
                 row = Evidence(id=new_id(), project_id=ctx.project_id, analysis_id=revised.id, kind="research_strategy", content=item)
                 session.add(row)
                 strategy_evidence.append(row.id)
                 for original in item["evidence"]:
-                    patent = session.get(PatentApplication, original["application_id"])
+                    patent = patents[original["application_id"]]
                     row = Evidence(id=new_id(), project_id=ctx.project_id, analysis_id=revised.id,
                         application_id=patent.id, kind="patent", content={**original, "direction_id": item["id"], "title": patent.title,
                         "abstract": patent.abstract, "applicants": patent.applicants, "source_sheet": patent.source_sheet, "source_row": patent.source_row,
@@ -161,8 +193,9 @@ def persist_strategy(ctx):
                     "chart_ids": [], "evidence_ids": strategy_evidence}
             overview = views.get("overview", {}).get("data")
             if overview is not None:
-                overview.update(directions=items, risks=[risk for item in items for risk in item["risks"]],
-                    actions=[action for item in items for action in item["actions"]])
+                views["overview"]["data"] = {**overview, "directions": items,
+                    "risks": [risk for item in items for risk in item["risks"]],
+                    "actions": [action for item in items for action in item["actions"]]}
             revised.views = views
             _update_analysis_context(session, ctx, revised, expected_analysis_id=base.id)
             ctx.guard(session)

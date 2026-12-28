@@ -1,14 +1,21 @@
 """CNIPA spreadsheet ingestion, reproducible retrieval and statistical analysis."""
 
+import base64
 import hashlib
-from datetime import date
+import heapq
+import json
+from datetime import date, datetime
+from tempfile import TemporaryFile
+from uuid import UUID
 
-from sqlalchemy import Text, cast, exists, func, or_, select, text
+from sqlalchemy import Text, any_, case, cast, exists, func, insert, or_, select, text, tuple_
+from sqlalchemy.dialects.postgresql import ARRAY
 
 from app.config import get_settings
 from app.db import session_scope
 from app.errors import AppError
 from app.files import resolve_file
+from app.ingest_checkpoint import restore_parse_checkpoint
 from app.model_provider import embed
 from app.models import (AnalysisResult, Chart, DatasetVersion, Evidence, PatentApplication,
                         PatentEmbedding, PatentPublication, Project, ResearchRun, ScopeVersion, StoredFile, new_id)
@@ -64,39 +71,68 @@ def validate_scope(content, *, inherited=None):
 def import_dataset(ctx) -> dict:
     version_id = ctx.payload["dataset_version_id"]
 
-    def parse():
-        with session_scope() as session:
-            version = session.get(DatasetVersion, version_id)
-            source = session.get(StoredFile, version.source_file_id)
-            path = resolve_file(source.key)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != source.sha256:
-                raise AppError(409, "SOURCE_FILE_CHANGED", "原始文件校验失败")
-        return parse_workbook(path)
-
-    parsed = ctx.step("parse_workbook", parse)
-    ctx.check_cancelled()
-
     def save():
         with session_scope() as session:
-            version = session.scalar(select(DatasetVersion).where(DatasetVersion.id == version_id).with_for_update())
+            version = session.get(DatasetVersion, version_id)
             if version.status == "ready":
                 return {"dataset_version_id": version_id, **version.quality}
-            version.quality = parsed["quality"]
-            version.status = parsed["quality"]["status"]
-            if version.status == "ready":
-                for parsed_row in parsed["applications"]:
+        # Stage decoded rows on disk. Until quality succeeds, no application is
+        # visible in the dataset and no full-workbook JSON checkpoint is needed.
+        with TemporaryFile(mode="w+t", encoding="utf-8") as staged:
+            staged_count = 0
+
+            def stage(application):
+                nonlocal staged_count
+                staged.write(json.dumps(application, ensure_ascii=False) + "\n")
+                staged_count += 1
+                if staged_count % 250 == 0:
                     ctx.check_cancelled()
-                    row = dict(parsed_row)
-                    publications = row.pop("publications")
-                    row["application_date"] = _date(row["application_date"])
-                    application = PatentApplication(id=new_id(), dataset_version_id=version_id, **row)
-                    session.add(application)
-                    session.flush()
-                    for publication in publications:
-                        session.add(PatentPublication(application_id=application.id, dataset_version_id=version_id,
-                                                      **{**publication, "publication_date": _date(publication["publication_date"])}))
-            ctx.guard(session)
-            return {"dataset_version_id": version_id, **version.quality}
+
+            legacy = restore_parse_checkpoint(ctx, "parse_workbook", "applications", {"quality": "object"}, stage)
+            if legacy is not None:
+                quality = legacy["quality"]
+            else:
+                with session_scope() as session:
+                    version = session.get(DatasetVersion, version_id)
+                    source = session.get(StoredFile, version.source_file_id)
+                    path, expected_digest = resolve_file(source.key), source.sha256
+                with path.open("rb") as original:
+                    if hashlib.file_digest(original, "sha256").hexdigest() != expected_digest:
+                        raise AppError(409, "SOURCE_FILE_CHANGED", "原始文件校验失败")
+                quality = parse_workbook(path, on_application=stage)["quality"]
+            ctx.check_cancelled()
+            staged.seek(0)
+            with session_scope() as session:
+                version = session.scalar(select(DatasetVersion).where(DatasetVersion.id == version_id).with_for_update())
+                if version.status == "ready":
+                    return {"dataset_version_id": version_id, **version.quality}
+                if quality["status"] == "ready":
+                    applications, publications = [], []
+
+                    def flush_batch():
+                        ctx.check_cancelled()
+                        session.execute(insert(PatentApplication), applications)
+                        session.execute(insert(PatentPublication), publications)
+                        applications.clear()
+                        publications.clear()
+
+                    for line in staged:
+                        row = json.loads(line)
+                        public_rows = row.pop("publications")
+                        application_id = new_id()
+                        applications.append({**row, "id": application_id, "dataset_version_id": version_id,
+                                             "application_date": _date(row["application_date"])})
+                        publications.extend({**publication, "application_id": application_id, "dataset_version_id": version_id,
+                                             "publication_date": _date(publication["publication_date"])}
+                                            for publication in public_rows)
+                        if len(applications) >= 250:
+                            flush_batch()
+                    if applications:
+                        flush_batch()
+                version.quality = quality
+                version.status = quality["status"]
+                ctx.guard(session)
+                return {"dataset_version_id": version_id, **version.quality}
 
     result = ctx.step("save_dataset", save)
     if result["status"] != "ready":
@@ -109,8 +145,9 @@ def import_dataset(ctx) -> dict:
     return result
 
 
-def _filtered_statement(dataset_ids: list[str], filters: dict):
-    statement = select(PatentApplication).where(PatentApplication.dataset_version_id.in_(dataset_ids))
+def _filtered_statement(dataset_ids: list[str], filters: dict, *, statement=None):
+    if statement is None:
+        statement = select(PatentApplication).where(PatentApplication.dataset_version_id.in_(dataset_ids))
     if fixed := filters.get("fixed_selection"):
         if dataset_ids != [fixed["version"]]:
             raise AppError(409, "SELECTION_CHANGED", "当前集合属于其他数据版本，请在范围与目标中解除固定后重新检索")
@@ -118,7 +155,7 @@ def _filtered_statement(dataset_ids: list[str], filters: dict):
             Evidence.id == fixed["id"], Evidence.kind == "explore_set")
         statement = statement.where(cast(PatentApplication.id, Text).in_(members))
     if "application_ids" in filters:
-        statement = statement.where(PatentApplication.id.in_(filters["application_ids"]))
+        statement = statement.where(PatentApplication.id == any_(cast(filters["application_ids"], ARRAY(PatentApplication.id.type))))
     if filters.get("start"):
         statement = statement.where(PatentApplication.application_date >= date(int(filters["start"]), 1, 1))
     if filters.get("end"):
@@ -147,79 +184,176 @@ def _filtered_statement(dataset_ids: list[str], filters: dict):
     return statement
 
 
-def search_patents(session, project: Project, filters: dict | None = None) -> dict:
+def _search_scope(session, project, filters, scope_filters=None):
+    scope_id = filters.pop("scope_version_id", project.scope_version_id if project else None)
+    scope = session.get(ScopeVersion, scope_id) if scope_id else None
+    dataset_ids = filters.pop("dataset_version_ids", [project.dataset_version_id] if project and project.dataset_version_id else [])
+    if scope and (not project or scope.project_id != project.id):
+        raise AppError(409, "SCOPE_PROJECT_MISMATCH", "范围不属于该项目")
+    return dataset_ids, _filtered_statement(dataset_ids, dict(scope.content) if scope else scope_filters or {})
+
+
+def patent_search_statement(session, project, filters=None):
+    """The exact field/keyword match set, independently of reading or counting it."""
+    filters = dict(filters or {})
+    dataset_ids, statement = _search_scope(session, project, filters)
+    return _filtered_statement(dataset_ids, filters, statement=statement)
+
+
+def _count_matches(session, statement):
+    return session.scalar(select(func.count()).select_from(statement.with_only_columns(PatentApplication.id).subquery()))
+
+
+def embedding_index_condition():
+    return (PatentEmbedding.model == get_settings().embedding_model) & (
+        PatentEmbedding.text_sha256 == PatentApplication.search_text_sha256
+    ) & (PatentEmbedding.dimension == func.vector_dims(PatentEmbedding.embedding)) & (func.vector_norm(PatentEmbedding.embedding) > 0)
+
+
+def _ranked_ids(session, dataset_ids, statement, match_count, query, mode, candidate_limit, embed_callable=None):
+    indexed = (statement.with_only_columns(PatentEmbedding.id, PatentEmbedding.dimension)
+               .select_from(PatentApplication).join(PatentEmbedding, PatentEmbedding.application_id == PatentApplication.id)
+               .where(embedding_index_condition()))
+    # Read only validated index IDs and dimensions, once. Repeating the original
+    # text and norm validation during ranking scans the large vector corpus twice.
+    index_ids, dimensions = [], set()
+    for identifier, dimension in session.execute(indexed.execution_options(yield_per=1000)):
+        index_ids.append(identifier)
+        dimensions.add(dimension)
+    if len(index_ids) != match_count:
+        raise AppError(409, "EMBEDDING_INDEX_NOT_READY", "当前数据版本的语义索引尚未就绪，请先创建索引任务")
+    vector = (embed_callable or embed)([query])[0]
+    if dimensions and dimensions != {len(vector)}:
+        raise AppError(409, "EMBEDDING_DIMENSION_MISMATCH", "模型维度已变化，请使用新的模型标识重建索引")
+    distance = PatentEmbedding.embedding.cosine_distance(vector)
+    result = session.execute(select(PatentEmbedding.application_id, distance.label("distance"))
+        .where(PatentEmbedding.id == any_(cast(index_ids, ARRAY(PatentEmbedding.id.type))))
+        .order_by(distance, PatentEmbedding.application_id).limit(candidate_limit)).all()
+    ids = [row.application_id for row in result]
+    scores = {row.application_id: 1 - float(row.distance) for row in result}
+    if mode == "hybrid":
+        keyword_statement = _filtered_statement(dataset_ids, {"q": query}, statement=statement).with_only_columns(
+            PatentApplication.id, PatentApplication.title, PatentApplication.abstract)
+        # RRF uses only the leading ranks. Stream just text and retain at most that many candidates.
+        keywords = session.execute(keyword_statement.execution_options(yield_per=256)).mappings()
+        keyword_ids = [row["id"] for row in heapq.nsmallest(candidate_limit, keywords,
+                       key=lambda row: (-keyword_score(row, query), row["id"]))]
+        ids, scores = reciprocal_rank_fusion([ids, keyword_ids], candidate_limit)
+    return ids, scores
+
+
+def _cursor_data(cursor, message):
+    try:
+        return json.loads(base64.urlsafe_b64decode(cursor.encode()))
+    except (ValueError, TypeError, UnicodeDecodeError):
+        raise AppError(422, "INVALID_CURSOR", message)
+
+
+def _next_cursor(value):
+    return base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+
+
+def _field_page(session, statement, limit, cursor, ids_only):
+    if cursor:
+        point = _cursor_data(cursor, "分页游标无效")
+        try:
+            when, identifier = datetime.fromisoformat(point["created_at"]), str(UUID(point["id"]))
+            if when.tzinfo is None:
+                raise ValueError("cursor timestamp must include a timezone")
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise AppError(422, "INVALID_CURSOR", "分页游标无效")
+        statement = statement.where(tuple_(PatentApplication.created_at, PatentApplication.id) > (when, identifier))
+    if ids_only:
+        statement = statement.with_only_columns(PatentApplication.id, PatentApplication.created_at)
+    statement = statement.order_by(PatentApplication.created_at, PatentApplication.id).limit(limit + 1)
+    rows = (session.execute(statement).all() if ids_only else session.scalars(statement).all())
+    selected = rows[:limit]
+    next_cursor = None
+    if len(rows) > limit:
+        last = selected[-1]
+        next_cursor = _next_cursor({"created_at": last.created_at.isoformat(), "id": last.id})
+    return ([row.id for row in selected] if ids_only else selected), next_cursor
+
+
+def _ranked_page(ids, scores, limit, cursor):
+    ranked = sorted(ids, key=lambda identifier: (-scores[identifier], identifier))
+    if cursor:
+        point = _cursor_data(cursor, "语义检索分页游标无效")
+        try:
+            rank = (-float(point["score"]), str(UUID(point["id"])))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            raise AppError(422, "INVALID_CURSOR", "语义检索分页游标无效")
+        ranked = [identifier for identifier in ranked if (-scores[identifier], identifier) > rank]
+    selected = ranked[:limit]
+    next_cursor = None
+    if len(ranked) > limit:
+        last = selected[-1]
+        next_cursor = _next_cursor({"score": scores[last], "id": last})
+    return selected, next_cursor
+
+
+def search_patents(session, project: Project | None, filters: dict | None = None, *, ids_only=False,
+                   page_size=None, cursor=None, scope_filters=None, embed_callable=None) -> dict:
     filters = dict(filters or {})
     if filters.get("mode") == "auto":
         _, mode, active = resolve_search(filters)
         try:
-            result = search_patents(session, project, {**active, "mode": mode})
+            result = search_patents(session, project, {**active, "mode": mode}, ids_only=ids_only,
+                                    page_size=page_size, cursor=cursor, scope_filters=scope_filters, embed_callable=embed_callable)
             return {**result, "requested_mode": "auto"}
         except AppError as error:
             if mode != "hybrid" or error.code not in {"MODEL_NOT_CONFIGURED", "EMBEDDING_INDEX_NOT_READY",
                                                       "EMBEDDING_DIMENSION_MISMATCH", "MODEL_REQUEST_FAILED"}:
                 raise
-            result = search_patents(session, project, {**active, "mode": "keywords", "q": fallback_query(active.get("q", ""))})
-            dataset_ids = active.get("dataset_version_ids", [project.dataset_version_id] if project.dataset_version_id else [])
+            result = search_patents(session, project, {**active, "mode": "keywords", "q": fallback_query(active.get("q", ""))},
+                                    ids_only=ids_only, page_size=page_size, cursor=cursor, scope_filters=scope_filters,
+                                    embed_callable=embed_callable)
+            dataset_ids = active.get("dataset_version_ids", [project.dataset_version_id] if project and project.dataset_version_id else [])
             index_id = (schedule_embedding_index(session, project, dataset_ids)
                         if get_settings().embedding_enabled and error.code == "EMBEDDING_INDEX_NOT_READY" else None)
             return {**result, "requested_mode": "auto", "fallback_reason": error.code, "index_run_id": index_id}
-    scope_id = filters.pop("scope_version_id", project.scope_version_id)
-    scope = session.get(ScopeVersion, scope_id) if scope_id else None
-    dataset_ids = filters.pop("dataset_version_ids", [project.dataset_version_id] if project.dataset_version_id else [])
-    if scope and scope.project_id != project.id:
-        raise AppError(409, "SCOPE_PROJECT_MISMATCH", "范围不属于该项目")
+    dataset_ids, statement = _search_scope(session, project, filters, scope_filters)
     mode = filters.pop("mode", "keywords" if filters.get("q") else "field")
     if mode not in {"field", "keywords", "semantic", "hybrid"}:
         raise AppError(422, "INVALID_SEARCH_MODE", "无效检索模式")
-    scope_filters = dict(scope.content) if scope else {}
-    statement = _filtered_statement(dataset_ids, scope_filters)
-    total = session.scalar(select(func.count()).select_from(statement.subquery()))
+    total = _count_matches(session, statement)
+    scope_statement = statement
     # Explicit query filters add to the frozen project scope; they never replace it.
     query = filters.get("q", "")
     active_filters = dict(filters)
     if mode in {"semantic", "hybrid"}:
         active_filters.pop("q", None)
-    matching = _filtered_statement(dataset_ids, active_filters)
-    statement = statement.where(PatentApplication.id.in_(matching.with_only_columns(PatentApplication.id)))
+    statement = _filtered_statement(dataset_ids, active_filters, statement=statement)
     scores = {}
+    page = {}
     if mode in {"semantic", "hybrid"}:
         if not get_settings().embedding_enabled:
             raise AppError(503, "MODEL_NOT_CONFIGURED", "尚未配置向量模型")
         if not query.strip():
             raise AppError(422, "SEMANTIC_QUERY_REQUIRED", "语义检索需要输入检索内容")
-        candidates = list(session.scalars(statement))
-        model = get_settings().embedding_model
-        hashes = {p.id: _text_hash(p) for p in candidates}
-        # Ranking stays in pgvector. Only transfer metadata for hash and dimension checks.
-        indexed = {row.application_id: row for row in session.execute(select(
-            PatentEmbedding.id, PatentEmbedding.application_id, PatentEmbedding.text_sha256, PatentEmbedding.dimension).where(
-            PatentEmbedding.application_id.in_(hashes), PatentEmbedding.model == model,
-            PatentEmbedding.dimension == func.vector_dims(PatentEmbedding.embedding),
-            func.vector_norm(PatentEmbedding.embedding) > 0))
-            if row.text_sha256 == hashes[row.application_id]}
-        if len(indexed) != len(hashes):
-            raise AppError(409, "EMBEDDING_INDEX_NOT_READY", "当前数据版本的语义索引尚未就绪，请先创建索引任务")
-        vector = embed([query])[0]
-        if any(e.dimension != len(vector) for e in indexed.values()):
-            raise AppError(409, "EMBEDDING_DIMENSION_MISMATCH", "模型维度已变化，请使用新的模型标识重建索引")
-        distance = PatentEmbedding.embedding.cosine_distance(vector)
         candidate_limit = max(1, min(int(filters.get("candidate_limit", 500)), 500))
-        result = session.execute(select(PatentEmbedding.application_id, distance.label("distance")).where(
-            PatentEmbedding.id.in_([row.id for row in indexed.values()])).order_by(distance,
-            PatentEmbedding.application_id).limit(candidate_limit)).all()
-        by_id = {p.id: p for p in candidates}
-        items = [by_id[row.application_id] for row in result]
-        scores = {row.application_id: 1 - float(row.distance) for row in result}
-        if mode == "hybrid":
-            keyword_statement = _filtered_statement(dataset_ids, {**active_filters, "q": query})
-            keyword_ids = set(session.scalars(keyword_statement.with_only_columns(PatentApplication.id)))
-            keyword_items = sorted((p for p in candidates if p.id in keyword_ids), key=lambda p: (-keyword_score(p, query), p.id))
-            ordered, scores = reciprocal_rank_fusion([[p.id for p in items], [p.id for p in keyword_items]], candidate_limit)
-            items = [by_id[patent_id] for patent_id in ordered]
+        match_count = total if statement is scope_statement else _count_matches(session, statement)
+        ids, scores = _ranked_ids(session, dataset_ids, statement, match_count, query, mode, candidate_limit, embed_callable)
+        candidate_count = len(ids)
+        if page_size is not None:
+            ids, next_cursor = _ranked_page(ids, scores, page_size, cursor)
+            page = {"total": None, "next_cursor": next_cursor}
+        if ids_only:
+            items = ids
+        else:
+            by_id = {row.id: row for row in session.scalars(select(PatentApplication).where(PatentApplication.id.in_(ids)))}
+            items = [by_id[identifier] for identifier in ids]
+    elif page_size is not None:
+        candidate_count = total if statement is scope_statement else _count_matches(session, statement)
+        items, next_cursor = _field_page(session, statement, page_size, cursor, ids_only)
+        page = {"total": candidate_count, "next_cursor": next_cursor}
     else:
+        if ids_only:
+            statement = statement.with_only_columns(PatentApplication.id)
         items = list(session.scalars(statement.order_by(PatentApplication.application_date.desc(), PatentApplication.id)))
+        candidate_count = len(items)
     return {"items": items, "scores": scores, "mode": mode, "requested_mode": mode,
-            "fallback_reason": None, "candidate_count": len(items), "scope_application_count": total}
+            "fallback_reason": None, "candidate_count": candidate_count, "scope_application_count": total, **page}
 
 
 def schedule_embedding_index(session, project, dataset_ids):
@@ -247,31 +381,41 @@ def build_embeddings(ctx) -> dict:
         raise AppError(503, "MODEL_NOT_CONFIGURED", "尚未配置向量模型")
     if ctx.payload.get("index_model", settings.embedding_model) != settings.embedding_model:
         raise AppError(409, "EMBEDDING_MODEL_CHANGED", "索引任务的模型配置已变化，请使用当前模型重新建立索引")
-    with session_scope() as session:
-        patents = list(session.scalars(select(PatentApplication).where(
-            PatentApplication.dataset_version_id.in_(ctx.dataset_version_ids)).order_by(PatentApplication.id)))
     model = settings.embedding_model
     batch_size = settings.embedding_batch_size
     # Checkpoints must not be reused for different model or batch boundaries.
     model_key = hashlib.sha256(model.encode()).hexdigest()[:12]
-    for offset in range(0, len(patents), batch_size):
-        batch = patents[offset:offset + batch_size]
+    after_id, offset = None, 0
+    while True:
+        with session_scope() as session:
+            statement = select(PatentApplication.id, PatentApplication.title, PatentApplication.abstract).where(
+                PatentApplication.dataset_version_id.in_(ctx.dataset_version_ids))
+            if after_id is not None:
+                statement = statement.where(PatentApplication.id > after_id)
+            batch = session.execute(statement.order_by(PatentApplication.id).limit(batch_size)).all()
+        if not batch:
+            break
 
         def persist():
+            texts = {p.id: f"{p.title}\n{p.abstract}" for p in batch}
+            hashes = {identifier: hashlib.sha256(value.encode()).hexdigest() for identifier, value in texts.items()}
             with session_scope() as session:
-                pending = [p for p in batch if not session.scalar(select(PatentEmbedding.id).where(
-                    PatentEmbedding.application_id == p.id, PatentEmbedding.model == model, PatentEmbedding.text_sha256 == _text_hash(p)))]
-            vectors = embed([f"{p.title}\n{p.abstract}" for p in pending])
+                indexed = set(session.execute(select(PatentEmbedding.application_id, PatentEmbedding.text_sha256).where(
+                    PatentEmbedding.application_id.in_(texts), PatentEmbedding.model == model)))
+            pending = [p for p in batch if (p.id, hashes[p.id]) not in indexed]
+            vectors = embed([texts[p.id] for p in pending]) if pending else []
             with session_scope() as session:
                 for patent, vector in zip(pending, vectors):
                     session.add(PatentEmbedding(application_id=patent.id, model=model, dimension=len(vector),
-                                                text_sha256=_text_hash(patent), embedding=vector))
+                                                text_sha256=hashes[patent.id], embedding=vector))
                 ctx.guard(session)
             return {"count": len(batch), "model": model}
 
         ctx.check_cancelled()
         ctx.step(f"embedding_batch_{model_key}_{batch_size}_{offset}", persist)
-    return {"indexed_count": len(patents), "model": model, "dataset_version_ids": ctx.dataset_version_ids}
+        after_id = batch[-1].id
+        offset += len(batch)
+    return {"indexed_count": offset, "model": model, "dataset_version_ids": ctx.dataset_version_ids}
 
 
 def _chart_option(title: str, rows: list[dict], kind: str) -> dict:
@@ -302,17 +446,45 @@ def _update_analysis_context(session, ctx, analysis, expected_analysis_id=None):
         project.current_analysis_id = analysis.id
 
 
+def compute_database_statistics(session, statement, versions, *, order_by=None):
+    """Compute exact counts and ordered memberships with bounded application reads."""
+    if order_by is None:
+        order_by = (PatentApplication.application_date.desc(), PatentApplication.id)
+    statement = statement.order_by(None).order_by(*order_by)
+    representative = session.execute(statement.with_only_columns(
+        PatentApplication.id, PatentApplication.application_number, PatentApplication.title, PatentApplication.abstract,
+        PatentApplication.source_sheet, PatentApplication.source_row, PatentApplication.dataset_version_id).limit(10)).mappings().all()
+    representatives_by_id = {row["id"]: row for row in representative}
+    publication_count = session.scalar(select(func.count(PatentPublication.id)).where(
+        PatentPublication.application_id.in_(statement.order_by(None).with_only_columns(PatentApplication.id))))
+    publication_rows = session.execute(select(PatentPublication.application_id, PatentPublication.publication_number).where(
+        PatentPublication.application_id.in_(representatives_by_id))).mappings().all()
+    # The complete application text and raw workbook columns are only needed by
+    # the representative evidence. Stream groups and ids, which are retained in charts.
+    projection = statement.with_only_columns(
+        PatentApplication.id, PatentApplication.application_date, PatentApplication.applicants,
+        PatentApplication.ipc_codes, PatentApplication.countries, PatentApplication.raw_record["_geo"].label("geo"),
+        case((PatentApplication.abstract != "", "1"), else_="").label("abstract"))
+
+    def records():
+        for row in session.execute(projection.execution_options(yield_per=500)).mappings():
+            item = dict(row)
+            item["raw_record"] = {"_geo": item.pop("geo") or {}}
+            if item["id"] in representatives_by_id:
+                item.update(representatives_by_id[item["id"]])
+            yield item
+
+    return compute_statistics(records(), publication_rows, versions, publication_count=publication_count)
+
+
 def analyze(ctx) -> dict:
     def calculate():
         with session_scope() as session:
             project = session.get(Project, ctx.project_id)
             from app.exploration import task_filters
-            result = search_patents(session, project, task_filters(session, ctx))
-            patents = result["items"]
-            ids = [patent.id for patent in patents]
-            publications = list(session.scalars(select(PatentPublication).where(PatentPublication.application_id.in_(ids))))
+            statement = patent_search_statement(session, project, task_filters(session, ctx))
             versions = list(session.scalars(select(DatasetVersion).where(DatasetVersion.id.in_(ctx.dataset_version_ids))))
-            return compute_statistics(patents, publications, versions)
+            return compute_database_statistics(session, statement, versions)
 
     calculated = ctx.step("calculate_statistics_v2_country", calculate)
     ctx.check_cancelled()

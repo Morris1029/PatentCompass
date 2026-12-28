@@ -1,18 +1,18 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from copy import deepcopy
 import json
-from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select, text, update
+from sqlalchemy.orm import Session, sessionmaker
 
 from app import data_service, jobs
 from app.config import get_settings
 from app.errors import AppError
 from app.main import create_app
-from app.models import (AnalysisResult, Conversation, Message, Report, ReportVersion, ResearchRun,
-                        RunEvent, RunStep, ScopeVersion, new_id, utcnow)
+from app.models import (AnalysisResult, Conversation, Dataset, DatasetVersion, Message, PatentApplication,
+                        Report, ReportVersion, ResearchRun, RunEvent, RunStep, ScopeVersion, new_id, utcnow)
 from app.worker import celery_app
 
 
@@ -162,6 +162,102 @@ def test_dispatch_survives_broker_outage_and_later_sends_pending_job(db_session,
     assert not run.dispatch_pending and run.dispatched_at is not None
 
 
+def test_dispatch_filters_recently_sent_jobs_before_applying_batch_limit(db_session, project, monkeypatch):
+    rows = [jobs.create_run(db_session, "analyze", project) for _ in range(25)]
+    for row in rows[:20]:
+        row.dispatch_pending, row.dispatched_at = False, utcnow()
+    db_session.flush()
+    sent = []
+    monkeypatch.setattr(celery_app, "send_task", lambda *args, **kwargs: sent.append(kwargs["task_id"]))
+    jobs.dispatch_pending()
+    assert sent == [row.id for row in rows[20:]]
+
+
+def test_low_resource_dispatch_bounds_backlog_and_recovers_missing_delivery(db_session, project, monkeypatch):
+    from app import worker
+
+    monkeypatch.setattr(get_settings(), "dispatch_max_inflight", 1)
+    rows = [jobs.create_run(db_session, "analyze", project) for _ in range(50)]
+    db_session.flush()
+    messages, executed = [], []
+    monkeypatch.setattr(celery_app, "send_task", lambda *args, **kwargs: messages.append(kwargs["task_id"]))
+
+    def unavailable():
+        raise ConnectionError("Redis unavailable")
+
+    monkeypatch.setattr(worker, "broker_has_waiting_tasks", unavailable)
+    jobs.dispatch_pending()
+    db_session.expire_all()
+    assert not messages and all(row.dispatch_pending for row in rows)
+    monkeypatch.setattr(worker, "broker_has_waiting_tasks", lambda: bool(messages))
+
+    def analyze(ctx):
+        executed.append(ctx.run_id)
+        # The parent owns the only slot while its child runs inline.
+        jobs.dispatch_pending()
+        assert not messages
+        return {"completed": True}
+
+    monkeypatch.setattr(data_service, "analyze", analyze)
+    for index, row in enumerate(rows):
+        jobs.dispatch_pending()
+        assert messages == [row.id]
+        db_session.expire_all()
+        row.dispatched_at = utcnow() - timedelta(seconds=get_settings().dispatch_retry_seconds + 1)
+        db_session.flush()
+        jobs.dispatch_pending()
+        assert messages == [row.id]
+        if index == 0:
+            messages.clear()  # Lost broker delivery, while the durable run is still queued.
+            jobs.dispatch_pending()
+            assert messages == [row.id]
+        identifier = messages.pop()
+        jobs.execute_run(identifier)
+        jobs.execute_run(identifier)  # The broker may redeliver after a failure.
+    jobs.dispatch_pending()
+    db_session.expire_all()
+    assert not messages
+    assert executed == [row.id for row in rows]
+    assert all(row.status == "succeeded" and row.attempt == 1 for row in rows)
+
+
+def test_low_resource_dispatch_waiting_input_does_not_consume_slot(db_session, project, monkeypatch):
+    from app import worker
+
+    monkeypatch.setattr(get_settings(), "dispatch_max_inflight", 1)
+    monkeypatch.setattr(worker, "broker_has_waiting_tasks", lambda: False)
+    messages = []
+    monkeypatch.setattr(celery_app, "send_task", lambda *args, **kwargs: messages.append(kwargs["task_id"]))
+    waiting = jobs.create_run(db_session, "analyze", project)
+    waiting.status, waiting.dispatch_pending = "waiting_input", False
+    queued = jobs.create_run(db_session, "analyze", project)
+    db_session.flush()
+    jobs.dispatch_pending()
+    assert messages == [queued.id]
+
+
+def test_low_resource_dispatch_prioritizes_recent_chat_but_ages_bulk_tasks(db_session, project, monkeypatch):
+    from app import worker
+
+    monkeypatch.setattr(get_settings(), "dispatch_max_inflight", 1)
+    monkeypatch.setattr(worker, "broker_has_waiting_tasks", lambda: False)
+    messages = []
+    monkeypatch.setattr(celery_app, "send_task", lambda *args, **kwargs: messages.append(kwargs["task_id"]))
+    aged = jobs.create_run(db_session, "index", project)
+    aged.created_at = utcnow() - timedelta(seconds=121)
+    bulk = jobs.create_run(db_session, "analyze", project)
+    chat = jobs.create_run(db_session, "chat", project)
+    db_session.flush()
+    jobs.dispatch_pending()
+    assert messages == [aged.id]
+    db_session.expire_all()
+    aged.status = "cancelled"
+    db_session.flush()
+    jobs.dispatch_pending()
+    assert messages == [aged.id, chat.id]
+    assert bulk.status == "queued"
+
+
 def test_lease_recovery_fences_old_worker_and_reuses_completed_step(db_session, project, context_factory, monkeypatch):
     stale = context_factory(project, "analyze", {})
     stale.step("saved", lambda: {"value": 11})
@@ -216,6 +312,47 @@ def test_heartbeat_cannot_revive_expired_or_replace_another_lease(db_session, pr
     assert run.lease_expires_at == future
 
 
+def test_publishing_foreign_key_does_not_block_cancellation_or_lease_check(test_engine, monkeypatch):
+    from app import db, task_service
+
+    # Use separately committed transactions: the normal savepoint fixtures
+    # share one connection and cannot reproduce this PostgreSQL lock conflict.
+    monkeypatch.setattr(db, "SessionLocal", sessionmaker(bind=test_engine, expire_on_commit=False))
+    run_id, token = new_id(), new_id()
+    with Session(test_engine) as setup:
+        setup.add(ResearchRun(id=run_id, owner_id=get_settings().dev_owner_id, kind="analyze", status="running",
+                              dispatch_pending=False, lease_token=token, lease_expires_at=utcnow() + timedelta(minutes=5)))
+        setup.commit()
+    try:
+        ctx = jobs.RunContext(run_id, token)
+        with Session(test_engine) as publisher:
+            publisher.add(RunStep(run_id=run_id, key="staged-artifact", status="running", fingerprint="a" * 64))
+            publisher.flush()  # References research_runs and holds KEY SHARE.
+            assert ctx.guard(publisher, lock=False).status == "running"
+            renewed = utcnow() + timedelta(minutes=10)
+            with Session(test_engine) as heartbeat:
+                heartbeat.execute(text("SET LOCAL lock_timeout = '1s'"))
+                heartbeat.execute(update(ResearchRun).where(ResearchRun.id == run_id).values(lease_expires_at=renewed))
+                heartbeat.commit()
+            assert ctx.guard(publisher, lock=False).lease_expires_at == renewed
+            with Session(test_engine) as canceller:
+                canceller.execute(text("SET LOCAL lock_timeout = '1s'"))
+                assert task_service.cancel_run(canceller, run_id)["status"] == "cancelling"
+                canceller.commit()
+            with pytest.raises(jobs.Cancelled):
+                ctx.guard(publisher, lock=False)
+            publisher.rollback()
+        with Session(test_engine) as verifier:
+            assert verifier.get(ResearchRun, run_id).status == "cancelling"
+            assert not verifier.scalar(select(RunStep).where(RunStep.run_id == run_id))
+    finally:
+        with Session(test_engine) as cleanup:
+            cleanup.execute(delete(RunEvent).where(RunEvent.run_id == run_id))
+            cleanup.execute(delete(RunStep).where(RunStep.run_id == run_id))
+            cleanup.execute(delete(ResearchRun).where(ResearchRun.id == run_id))
+            cleanup.commit()
+
+
 def test_failed_handler_stores_error_and_does_not_claim_success(db_session, project, monkeypatch):
     run = jobs.create_run(db_session, "analyze", project)
     db_session.flush()
@@ -251,6 +388,24 @@ def _chat_context(db_session, project, context_factory, content):
     return context, message
 
 
+def _controlled_patent(db_session, project, application_number, title, abstract):
+    from app.files import store_bytes
+
+    source = store_bytes(db_session, b"Controlled patent fixture", "controlled.xlsx", "raw")
+    dataset = Dataset(owner_id=project.owner_id, name="Controlled patents", source_sha256=source.sha256)
+    db_session.add(dataset)
+    db_session.flush()
+    version = DatasetVersion(dataset_id=dataset.id, source_file_id=source.id, status="ready")
+    db_session.add(version)
+    db_session.flush()
+    project.dataset_version_id = version.id
+    record = PatentApplication(dataset_version_id=version.id, application_number=application_number,
+        title=title, abstract=abstract, application_date=date(2024, 1, 1), source_sheet="Patents", source_row=2)
+    db_session.add(record)
+    db_session.flush()
+    return record
+
+
 @pytest.fixture
 def configured_chat(monkeypatch, buffered_chat_stream):
     settings = get_settings()
@@ -262,15 +417,15 @@ def configured_chat(monkeypatch, buffered_chat_stream):
 def test_chat_tool_roundtrip_saves_original_evidence_and_message(db_session, project, context_factory,
                                                               monkeypatch, configured_chat):
     from app import model_provider
+    record = _controlled_patent(db_session, project, "PCT/CONTROLLED/1", "UAV landing",
+                                "A visual sensor estimates the landing position.")
     context, anchor = _chat_context(db_session, project, context_factory, "请梳理无人机降落技术")
     captured_queries, captured_prompts = [], []
-    record = SimpleNamespace(id=new_id(), application_number="PCT/CONTROLLED/1", title="UAV landing",
-        abstract="A visual sensor estimates the landing position.", source_sheet="Patents", source_row=2,
-        dataset_version_id=new_id())
 
-    def search(session, supplied_project, filters):
+    def search(session, supplied_project, filters, *, ids_only=False):
+        assert ids_only
         captured_queries.append(deepcopy(filters))
-        return {"items": [record], "scope_application_count": 520}
+        return {"items": [record.id], "scope_application_count": 520}
 
     def model(prompt, tools=None):
         captured_prompts.append(deepcopy(prompt))
@@ -372,7 +527,8 @@ def test_historical_report_chat_freezes_scope_data_and_analysis(db_session, proj
                 "name": "search_patents", "arguments": "{}"}}]}
         return {"content": "旧报告分析了520条申请。"}
 
-    def search(session, supplied_project, filters):
+    def search(session, supplied_project, filters, *, ids_only=False):
+        assert ids_only
         calls.append(deepcopy(filters))
         return {"items": [], "scope_application_count": 520}
 
@@ -388,14 +544,15 @@ def test_historical_report_chat_freezes_scope_data_and_analysis(db_session, proj
 def test_chat_synonym_queries_union_records_and_keep_per_query_counts(db_session, project, context_factory,
                                                                     monkeypatch, configured_chat):
     from app import model_provider
+    record = _controlled_patent(db_session, project, "PCT/CONTROLLED/2", "Autonomous landing",
+                                "An autonomous landing method.")
     context, _ = _chat_context(db_session, project, context_factory, "检索自主降落")
-    record = SimpleNamespace(id=new_id(), application_number="PCT/CONTROLLED/2", title="Autonomous landing",
-        abstract="An autonomous landing method.", source_sheet="Patents", source_row=2, dataset_version_id=new_id())
     queries, outputs = [], []
 
-    def search(session, supplied_project, filters):
+    def search(session, supplied_project, filters, *, ids_only=False):
+        assert ids_only
         queries.append(filters["q"])
-        return {"items": [record], "scope_application_count": 520}
+        return {"items": [record.id], "scope_application_count": 520}
 
     def model(prompt, tools=None):
         if not outputs:
@@ -427,7 +584,11 @@ def test_chat_final_turn_closes_tools_and_answers_from_observed_evidence(db_sess
         assert tools is None and "预算已用完" in prompt[-1]["content"]
         return {"content": "目前检索未取得证据，不能据此证明技术不存在。"}
 
-    monkeypatch.setattr(data_service, "search_patents", lambda *args: {"items": [], "scope_application_count": 520})
+    def search(*args, ids_only=False):
+        assert ids_only
+        return {"items": [], "scope_application_count": 520}
+
+    monkeypatch.setattr(data_service, "search_patents", search)
     monkeypatch.setattr(model_provider, "chat", model)
     result = jobs._chat(context)
     assert len(turns) == 4 and result["message_id"]

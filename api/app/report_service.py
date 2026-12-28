@@ -6,15 +6,17 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
+from sqlalchemy.orm import load_only
 
 from patentcompass_core import rendering as core_rendering, reports as core_reports
 
 from app.db import session_scope
 from app.errors import AppError
-from app.files import store_bytes
+from app.files import store_bytes, store_path
 from app.models import (
     AnalysisResult, Chart, Conversation, DatasetVersion, Evidence, PatentApplication,
     PatentPublication, Project, Report, ReportVersion, ResearchRun, ScopeVersion, StoredFile,
@@ -89,27 +91,34 @@ def load_snapshot(session, ctx):
         sources.append({"dataset_version_id": version_id,
                         "source_file_id": dataset.source_file_id,
                         "file_name": source_file.original_name, "sha256": source_file.sha256,
-                        "rule_version": dataset.rule_version, "quality": dataset.quality,
-                        "source_metadata": dataset.source_metadata})
+                        "rule_version": dataset.rule_version, "quality": deepcopy(dataset.quality),
+                        "source_metadata": deepcopy(dataset.source_metadata)})
     from app.chart_service import snapshot as chart_snapshot
     charts = [chart_snapshot(session, chart) for chart in session.scalars(select(Chart).where(
-        Chart.analysis_id == analysis.id).order_by(Chart.kind, Chart.id))]
-    evidence = [{"id": row.id, "kind": row.kind, "application_id": row.application_id,
-                 "content": row.content}
-                for row in session.scalars(select(Evidence).where(
-                    Evidence.analysis_id == analysis.id).order_by(Evidence.id))]
-    # Older analysis snapshots may contain only a quote or omit applicant names.
-    patents = [r for r in evidence if r["kind"] == "patent" and r["application_id"] in analysis.patent_ids]
-    originals = {row.id: row for row in session.scalars(select(PatentApplication).where(
-        PatentApplication.id.in_({r["application_id"] for r in patents}))).all()}
-    for ref in patents:
-        if row := originals.get(ref["application_id"]):
-            ref["content"] = {**ref["content"], "application_id": row.id, "title": row.title,
-                              "application_number": row.application_number, "applicants": row.applicants, "abstract": row.abstract,
-                              "application_date": row.application_date.isoformat()}
-    records = list(session.scalars(select(PatentApplication).where(
-        PatentApplication.id.in_(analysis.patent_ids)).order_by(
-            PatentApplication.application_date.desc(), PatentApplication.application_number).limit(5)))
+        Chart.analysis_id == analysis.id).options(load_only(Chart.id, Chart.analysis_id, Chart.kind, Chart.version_id))
+        .order_by(Chart.kind, Chart.id))]
+    # Freeze every original evidence item, but only fetch the patent fields needed to
+    # enrich older snapshots. Raw workbook columns and other ORM state are unnecessary.
+    selected = set(analysis.patent_ids)
+    evidence, patents = [], []
+    statement = select(Evidence.id, Evidence.kind, Evidence.application_id, Evidence.content,
+        PatentApplication.id.label("original_id"), PatentApplication.title, PatentApplication.application_number,
+        PatentApplication.applicants, PatentApplication.abstract, PatentApplication.application_date).outerjoin(
+        PatentApplication, and_(PatentApplication.id == Evidence.application_id, Evidence.kind == "patent")).where(
+        Evidence.analysis_id == analysis.id).order_by(Evidence.id).execution_options(yield_per=250)
+    for row in session.execute(statement):
+        ref = {"id": row.id, "kind": row.kind, "application_id": row.application_id, "content": row.content}
+        if row.kind == "patent" and row.application_id in selected:
+            if row.original_id is not None:
+                ref["content"] = {**ref["content"], "application_id": row.original_id, "title": row.title,
+                    "application_number": row.application_number, "applicants": row.applicants, "abstract": row.abstract,
+                    "application_date": row.application_date.isoformat()}
+            patents.append(ref)
+        evidence.append(ref)
+    records = session.execute(select(PatentApplication.id, PatentApplication.application_number, PatentApplication.title,
+        PatentApplication.abstract, PatentApplication.applicants, PatentApplication.source_sheet,
+        PatentApplication.source_row, PatentApplication.dataset_version_id).where(PatentApplication.id.in_(analysis.patent_ids))
+        .order_by(PatentApplication.application_date.desc(), PatentApplication.application_number).limit(5))
     representatives = []
     for row in records:
         publications = list(session.scalars(select(PatentPublication.publication_number).where(
@@ -131,7 +140,7 @@ def load_snapshot(session, ctx):
     countries, families = {}, set()
     located = numbered = 0
     for date, geo in session.execute(select(PatentApplication.application_date,
-            PatentApplication.raw_record["_geo"]).where(PatentApplication.id.in_(analysis.patent_ids))):
+            PatentApplication.raw_record["_geo"]).where(PatentApplication.id.in_(analysis.patent_ids)).execution_options(yield_per=250)):
         geo = geo or {}
         origins = set(geo.get("countries") or [])
         located += bool(origins)
@@ -144,14 +153,18 @@ def load_snapshot(session, ctx):
             years = offices.setdefault(code, {})
             years[str(date.year)] = years.get(str(date.year), 0) + 1
     from app.study_evidence import selection_hash
-    return deepcopy({"selection_sha256": selection_hash(analysis.patent_ids),
-                     "selection_origin": origin, "office_years": offices,
+    views = deepcopy(analysis.views)
+    if "technology" in views:
+        from app.analysis_read import materialize_semantic_view
+        views["technology"] = materialize_semantic_view(session, analysis.id, views["technology"], analysis.dataset_version_ids)
+    return {"selection_sha256": selection_hash(analysis.patent_ids),
+                     "selection_origin": deepcopy(origin), "office_years": offices,
                      "coverage": {"countries": countries, "located": located, "numbered": numbered, "families": len(families)},
                      "project_name": project.name, "analysis_id": analysis.id,
                      "analysis_run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
-                     "scope": scope.content, "dataset_version_ids": analysis.dataset_version_ids,
-                     "summary": analysis.summary, "views": analysis.views, "sources": sources,
-                     "charts": charts, "evidence": evidence, "representatives": representatives})
+                     "scope": deepcopy(scope.content), "dataset_version_ids": list(analysis.dataset_version_ids),
+                     "summary": deepcopy(analysis.summary), "views": views, "sources": sources,
+                     "charts": charts, "evidence": evidence, "representatives": representatives}
 
 
 def build_report_content(snapshot):
@@ -366,17 +379,30 @@ def restore_report(ctx):
     return _complete_candidate(ctx, "restore_candidate", candidate)
 
 
-def render_chart(option, output_path):
-    renderer = core_rendering.RendererConfig(
+def chart_renderer_config():
+    from app.config import get_settings
+    return core_rendering.RendererConfig(
         node_binary=shutil.which("node") or "",
-        script_path=Path(__file__).resolve().parents[1] / "chart-renderer" / "render.mjs")
-    return core_rendering.render_chart(option, output_path, renderer=renderer)
+        script_path=Path(__file__).resolve().parents[1] / "chart-renderer" / "render.mjs",
+        cache_directory=get_settings().storage_root / "chart-cache")
 
 
-def build_docx(content, version_number, *, check_cancelled=lambda: None):
+def render_chart(option, output_path):
+    return core_rendering.render_chart(option, output_path, renderer=chart_renderer_config())
+
+
+def _render_report_charts(items, *, check_cancelled):
+    return core_rendering.render_charts(items, renderer=chart_renderer_config(), check_cancelled=check_cancelled)
+
+
+# The callback remains usable as a single-chart renderer, with optional batch support.
+render_chart.render_many = _render_report_charts
+
+
+def build_docx(content, version_number, *, check_cancelled=lambda: None, output_path=None):
     return core_rendering.build_docx(content, version_number, render_chart_callable=render_chart,
                                     default_layout=DEFAULT_REPORT_LAYOUT, check_cancelled=check_cancelled,
-                                    load_image_callable=load_report_image)
+                                    load_image_callable=load_report_image, output_path=output_path)
 
 
 def load_report_image(asset):
@@ -425,12 +451,18 @@ def export_report(ctx):
         if existing:
             return {"file_id": existing.id, "download_url": f"/api/files/{existing.id}",
                     "report_version_id": snapshot["report_version_id"]}
-    document = build_docx(snapshot["content"], snapshot["number"], check_cancelled=ctx.check_cancelled)
-    ctx.check_cancelled()
-    with session_scope() as session:
-        ctx.guard(session)
-        file = store_bytes(session, document, f"patentcompass-report-v{snapshot['number']}.docx",
-                           kind="export", project_id=ctx.project_id, run_id=ctx.run_id)
-        ctx.guard(session)
-        return {"file_id": file.id, "download_url": f"/api/files/{file.id}",
-                "report_version_id": snapshot["report_version_id"]}
+    with TemporaryDirectory(prefix="patentcompass-docx-") as temporary:
+        target = Path(temporary) / "report.docx"
+        document = build_docx(snapshot["content"], snapshot["number"], check_cancelled=ctx.check_cancelled,
+                              output_path=target)
+        ctx.check_cancelled()
+        with session_scope() as session:
+            ctx.guard(session)
+            filename = f"patentcompass-report-v{snapshot['number']}.docx"
+            if isinstance(document, bytes):
+                file = store_bytes(session, document, filename, kind="export", project_id=ctx.project_id, run_id=ctx.run_id)
+            else:
+                file = store_path(session, target, filename, kind="export", project_id=ctx.project_id, run_id=ctx.run_id)
+            ctx.guard(session)
+            return {"file_id": file.id, "download_url": f"/api/files/{file.id}",
+                    "report_version_id": snapshot["report_version_id"]}

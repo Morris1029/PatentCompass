@@ -66,6 +66,15 @@ def test_original_agent_saves_strategy_without_reclassifying_or_changing_statist
     copies = list(db_session.scalars(select(Chart).where(Chart.analysis_id == revised.id)))
     assert len(copies) == len(originals) > 0
     assert {row.kind: row.data for row in copies} == {row.kind: row.data for row in originals}
+    chart_ids = {row.id: next(copy.id for copy in copies if copy.kind == row.kind) for row in originals}
+    for old_id, new_id in zip(old_views["overview"]["evidence_ids"], revised.views["overview"]["evidence_ids"], strict=True):
+        original = db_session.get(Evidence, old_id)
+        copied = db_session.get(Evidence, new_id)
+        content = deepcopy(original.content)
+        if content.get("chart_id") in chart_ids:
+            content["chart_id"] = chart_ids[content["chart_id"]]
+        assert copied.id != original.id and copied.analysis_id == revised.id
+        assert (copied.application_id, copied.kind, copied.content) == (original.application_id, original.kind, content)
     evidence = [{"id": row.id, "application_id": row.application_id, "content": row.content} for row in db_session.scalars(select(Evidence).where(Evidence.analysis_id == revised.id))]
     cited = next(row["content"] for row in evidence if row["content"].get("direction_id") == item["id"])
     assert cited["abstract"] == patent.abstract and cited["applicants"] == patent.applicants
@@ -98,7 +107,10 @@ def test_strategy_rejects_wrong_quotes_and_foreign_ids_and_marks_authorized_mock
     assert "模拟" in saved["provenance"]["label"]
 
 
-def test_strategy_preserves_semantic_memberships_for_chart_data_edits(db_session, source):
+def test_strategy_preserves_semantic_memberships_for_chart_data_edits(db_session, source, context_factory):
+    from app.analysis_read import materialize_semantic_view, normalized_membership_ids
+    from app.report_service import load_snapshot
+
     task = start(db_session, source)
     analysis = complete(db_session, submit_all(db_session, task))
     base = db_session.get(AnalysisResult, analysis["analysis_id"])
@@ -107,6 +119,17 @@ def test_strategy_preserves_semantic_memberships_for_chart_data_edits(db_session
         "expected_revision": context(db_session, source)["revision"], "analysis_id": base.id,
         "agent_model": "controlled-host", "directions": [proposal(patent)]})
     saved = complete(db_session, task)
+    revised = db_session.get(AnalysisResult, saved["analysis_id"])
+    original = base.views["technology"]
+    copied = revised.views["technology"]
+    assert normalized_membership_ids(original) and normalized_membership_ids(copied) == normalized_membership_ids(original)
+    old_details = materialize_semantic_view(db_session, base.id, original, base.dataset_version_ids)
+    new_details = materialize_semantic_view(db_session, revised.id, copied, revised.dataset_version_ids)
+    assert new_details["data"] == old_details["data"]
+    frozen = load_snapshot(db_session, context_factory(source, "generate_report", {"analysis_id": revised.id}))
+    assert frozen["views"]["technology"] == new_details
+    assert normalized_membership_ids(frozen["views"]["technology"]) is None
+    assert len(frozen["evidence"]) == len(list(db_session.scalars(select(Evidence.id).where(Evidence.analysis_id == revised.id))))
     chart = db_session.scalar(select(Chart).where(Chart.analysis_id == saved["analysis_id"], Chart.kind == "methods"))
     snapshot = chart_service.snapshot(db_session, chart)
     recomputed = chart_service._recount(db_session, chart, snapshot, {})

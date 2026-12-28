@@ -1,6 +1,7 @@
 """Resolve uncertain assignments against scoped vector neighbours and original evidence."""
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 import json
 import re
 
@@ -19,38 +20,61 @@ def neighbours(patents):
     if not model or not patents:
         return {}, {}
     source = """
-        select e.application_id id, e.embedding, e.dimension
         from patent_embeddings e join patent_applications p on p.id=e.application_id
         where e.application_id=any(cast(:ids as uuid[])) and e.model=:model
-          and e.text_sha256=encode(sha256(convert_to(p.title||chr(10)||p.abstract,'UTF8')),'hex')
+          and e.text_sha256=p.search_text_sha256
           and vector_dims(e.embedding)=e.dimension and vector_norm(e.embedding)>0"""
-    search = """select b.id, 1-(b.embedding <=> a.embedding) similarity from vectors b
-                where b.id<>a.id and a.dimension=b.dimension
-                order by similarity desc, b.id limit 8"""
-    if len(patents) > 1200:
-        search = """select b.id, 1-(b.embedding <=> a.embedding) similarity from (
+    large_cohort = len(patents) > 1200
+    if large_cohort:
+        query = text("""select seed.application_id, n.id, n.similarity
+            from pg_temp.pc_valid_embeddings seed join patent_embeddings a on a.id=seed.embedding_id
+            left join lateral (
+                select candidate.application_id id, 1-(b.embedding <=> a.embedding) similarity from (
                     select application_id from patent_embeddings
-                    where dimension=1024 and model=:model and application_id<>a.id
-                    order by embedding::vector(1024) <=> (case when a.dimension=1024 then a.embedding end)::vector(1024) limit 64
-                    ) pool join vectors b on b.id=pool.application_id
-                    where a.dimension=1024 and b.dimension=1024
-                    order by similarity desc, b.id limit 8"""
-    query = text(f"""with vectors as materialized ({source})
-                  select a.id, n.id, n.similarity from vectors a left join lateral ({search}) n on true""")
-    with session_scope() as session:
-        rows = session.execute(query, {"model": model, "ids": [p.id for p in patents]}).all()
+                    where dimension=1024 and model=:model and application_id<>seed.application_id
+                    order by embedding::vector(1024) <=> (case when seed.dimension=1024 then a.embedding end)::vector(1024) limit 64
+                ) pool join lateral (
+                    select application_id, embedding_id, dimension from pg_temp.pc_valid_embeddings
+                    where application_id=pool.application_id offset 0
+                ) candidate on true
+                join patent_embeddings b on b.id=candidate.embedding_id
+                where seed.dimension=1024 and candidate.dimension=1024
+                order by similarity desc, candidate.application_id limit 8
+            ) n on true""")
+    else:
+        query = text(f"""with vectors as materialized (select e.application_id id, e.embedding, e.dimension {source})
+            select a.id, n.id, n.similarity from vectors a left join lateral (
+                select b.id, 1-(b.embedding <=> a.embedding) similarity from vectors b
+                where b.id<>a.id and a.dimension=b.dimension
+                order by similarity desc, b.id limit 8
+            ) n on true""")
     codes = {p.id: {re.sub(r"\s+", "", code.upper()) for code in p.ipc_codes if code} for p in patents}
     links = defaultdict(dict)
-    for src, dst, score in rows:
-        a, b = str(src), str(dst)
-        links.setdefault(a, {})
-        if not dst or score < .54 or not codes[a] or not codes[b]:
-            continue
-        # The same subgroup allows a weaker semantic match than a shared subclass.
-        common = codes[a] & codes[b]
-        if not common and (score < .61 or not {c[:4] for c in codes[a]} & {c[:4] for c in codes[b]}):
-            continue
-        links[a][b] = round(score, 4)
+    with session_scope() as session:
+        params = {"model": model, "ids": [p.id for p in patents]}
+        if large_cohort:
+            # Index only the verified application/embedding identities. The global
+            # nearest-64 candidate pool is unchanged; its scoped lookup no longer
+            # repeatedly scans a materialized corpus of full vectors.
+            session.execute(text("""create temporary table pc_valid_embeddings (
+                application_id uuid primary key, embedding_id uuid not null, dimension integer not null
+            ) on commit drop"""))
+            session.execute(text(f"""insert into pg_temp.pc_valid_embeddings
+                select e.application_id, e.id, e.dimension {source}"""), params)
+            session.execute(text("analyze pg_temp.pc_valid_embeddings"))
+        rows = session.execute(query.execution_options(yield_per=500), params)
+        for src, dst, score in rows:
+            a, b = str(src), str(dst)
+            links.setdefault(a, {})
+            if not dst or score < .54 or not codes[a] or not codes[b]:
+                continue
+            # The same subgroup allows a weaker semantic match than a shared subclass.
+            common = codes[a] & codes[b]
+            if not common and (score < .61 or not {c[:4] for c in codes[a]} & {c[:4] for c in codes[b]}):
+                continue
+            links[a][b] = round(score, 4)
+        if large_cohort:
+            session.execute(text("drop table pg_temp.pc_valid_embeddings"))
     # Mutual neighbours form compact groups around the most connected remaining patent.
     # Avoid joining unrelated end points through long chains of matches.
     graph = {a: {b: s for b, s in edges.items() if a in links.get(b, {})} for a, edges in links.items()}
@@ -107,6 +131,20 @@ def _blind(proposals, themes, generate):
                                         for k, v in proposals.items()}}).get("answers")
 
 
+def _bounded_map(executor, callback, batches, concurrency):
+    """Preserve batch order without submitting the entire workload to the executor."""
+    batches = iter(batches)
+    futures = deque(executor.submit(callback, batch) for batch in islice(batches, concurrency))
+    try:
+        while futures:
+            yield futures.popleft().result()
+            for batch in islice(batches, 1):
+                futures.append(executor.submit(callback, batch))
+    finally:
+        for future in futures:
+            future.cancel()
+
+
 def _audit_outliers(ctx, patents, assignments, themes, catalog, generate, executor):
     # A shared IPC code or peer majority can still conceal a category error.
     # Use lexical distance to select checks only, never to determine the label.
@@ -156,7 +194,7 @@ def _audit_outliers(ctx, patents, assignments, themes, catalog, generate, execut
 
     batches = [group[i:i+24] for group in groups.values() for i in range(0, len(group), 24)]
     count = moved = removed = 0
-    for batch, changes in zip(batches, executor.map(check, batches)):
+    for batch, changes in zip(batches, _bounded_map(executor, check, batches, get_settings().semantic_hybrid_concurrency)):
         for identifier, old, target in changes:
             dim = old["dimension"]
             member = assignments[identifier]
@@ -279,13 +317,17 @@ def resolve(ctx, records, taxonomy, assignments, generate):
         ctx.emit("analysis.progress", {"stage": "hybrid", "phase": "比对向量、IPC 与原文",
                  "processed_count": 0, "total_count": len(queue)})
     accepted = 0
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    concurrency = get_settings().semantic_hybrid_concurrency
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
         # A second, single-dimension request is only for gaps with no valid candidate.
         # Never resubmit a decision rejected by the independent evidence review.
         batches = [queue[i:i + 5] for i in range(0, len(queue), 5)]
         for attempt in range(2):
             retry = defaultdict(list)
-            for n, (batch, (decisions, proposed)) in enumerate(zip(batches, executor.map(process, batches))):
+            processed = 0
+            total = sum(map(len, batches))
+            for n, (batch, (decisions, proposed)) in enumerate(zip(batches, _bounded_map(executor, process, batches, concurrency))):
+                processed += len(batch)
                 if attempt == 0:
                     for i, (patent, item) in enumerate(batch):
                         reasons = assignments[patent.id]["assignment"]["review_reasons"]
@@ -318,7 +360,7 @@ def resolve(ctx, records, taxonomy, assignments, generate):
                     accepted += 1
                 if (n + 1) % 6 == 0 or n == len(batches) - 1:
                     ctx.emit("analysis.progress", {"stage": "hybrid", "phase": "补核缺失维度" if attempt else "比对向量、IPC 与原文",
-                             "processed_count": sum(map(len, batches[:n+1])), "total_count": sum(map(len, batches))})
+                             "processed_count": processed, "total_count": total})
             batches = [group[i:i + 3] for group in retry.values() for i in range(0, len(group), 3)]
         ctx.emit("analysis.progress", {"stage": "hybrid", "phase": "核查标签与主题"})
         audit = _audit_outliers(ctx, patents, assignments, themes, catalog, generate, executor)

@@ -2,10 +2,15 @@
 !api/
 !api/pyproject.toml
 !api/uv.lock
+!api/alembic.ini
+!api/migrations/
+!api/migrations/**
 !api/app/
 !api/app/**
 !api/patentcompass_core/
 !api/patentcompass_core/**
+!api/patentcompass_agent/
+!api/patentcompass_agent/**
 !api/chart-renderer/
 !api/chart-renderer/package.json
 !api/chart-renderer/package-lock.json
@@ -14,3 +19,7 @@ api/app/**/__pycache__/
 api/app/**/*.pyc
 api/patentcompass_core/**/__pycache__/
 api/patentcompass_core/**/*.pyc
+api/patentcompass_agent/**/__pycache__/
+api/patentcompass_agent/**/*.pyc
+api/migrations/**/__pycache__/
+api/migrations/**/*.pyc

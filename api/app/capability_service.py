@@ -8,22 +8,21 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import shutil
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app import capability_contracts as inputs
 from app import model_provider
 from app.config import get_settings
 from app.db import session_scope
 from app.errors import AppError
-from app.files import resolve_file, store_bytes
+from app.files import file_sha256, resolve_file, store_bytes, store_path
 from app.models import (AnalysisResult, DatasetVersion, Evidence, Material, MaterialBlock,
                         PatentApplication, PatentEmbedding, PatentPublication, Project,
-                        ReportVersion, StoredFile)
+                        ReportVersion, RunStep, StoredFile)
 from app.resource_service import idempotent, owned, public_value, record
 from patentcompass_core.contracts import PatentRecord
 
@@ -72,23 +71,133 @@ def validate(name, payload):
         raise AppError(422, "VALIDATION_ERROR", "能力参数无效", json.loads(error.json(include_url=False))) from error
 
 
-def _patents(session, request):
-    """Resolve and detach an explicit source once, before queueing expensive work."""
+SOURCE_BATCH_SIZE = 200
+SOURCE_STEP_PREFIX = "capability_input_"
+
+
+def _source_ids(session, request):
+    versions = [owned(session, DatasetVersion, value) for value in request.dataset_version_ids]
+    if any(version.status != "ready" for version in versions):
+        raise AppError(409, "DATASET_NOT_READY", "数据版本尚未就绪")
+    return [row.id for row in versions if not request.scope.get("dataset_version_ids")
+            or row.id in request.scope["dataset_version_ids"]]
+
+
+def _database_filters(filters):
+    # The detached contract matches IDs as strings. Invalid or non-canonical
+    # strings must remain non-matches rather than database UUID cast failures.
+    normalized = dict(filters)
+    if "application_ids" in normalized:
+        identifiers = []
+        for value in normalized["application_ids"]:
+            try:
+                if value == str(UUID(value)):
+                    identifiers.append(value)
+            except ValueError:
+                continue
+        normalized["application_ids"] = identifiers
+    return normalized
+
+
+def _requires_detached_filter(filters):
+    return any(isinstance(value, str) and "\\" in value for value in filters.values())
+
+
+def _dataset_batches(session, request):
+    """Resolve the same authorized source and filters in bounded record batches."""
     from patentcompass_core.retrieval import filter_records
-    if request.records is not None:
-        patents = request.records
-    else:
-        versions = [owned(session, DatasetVersion, value) for value in request.dataset_version_ids]
-        if any(version.status != "ready" for version in versions):
-            raise AppError(409, "DATASET_NOT_READY", "数据版本尚未就绪")
-        rows = session.scalars(select(PatentApplication).where(
-            PatentApplication.dataset_version_id.in_([row.id for row in versions])).order_by(PatentApplication.id)).all()
+    statement = select(PatentApplication).where(PatentApplication.dataset_version_id.in_(_source_ids(session, request)))
+    after = None
+    while True:
+        page = statement if after is None else statement.where(PatentApplication.id > after)
+        rows = session.scalars(page.order_by(PatentApplication.id).limit(SOURCE_BATCH_SIZE)).all()
+        if not rows:
+            return
+        after = rows[-1].id
         publications = {}
         for publication in session.scalars(select(PatentPublication).where(
-                PatentPublication.dataset_version_id.in_([row.id for row in versions]))):
+                PatentPublication.application_id.in_([row.id for row in rows])).order_by(
+                    PatentPublication.created_at, PatentPublication.id)):
             publications.setdefault(publication.application_id, []).append(record(publication))
         patents = [PatentRecord.model_validate({**record(row), "publications": publications.get(row.id, [])}) for row in rows]
-    return filter_records(patents, request.scope)
+        selected = filter_records(patents, request.scope)
+        if selected:
+            yield selected
+
+
+def _iter_patents(session, request):
+    from patentcompass_core.retrieval import filter_records
+    if request.records is not None:
+        yield from filter_records(request.records, request.scope)
+        return
+    for batch in _dataset_batches(session, request):
+        yield from batch
+
+
+def _patents(session, request):
+    return list(_iter_patents(session, request))
+
+
+def _save_source_snapshot(session, run, request):
+    """Keep the original frozen values atomically in bounded private checkpoints."""
+    count = chunks = 0
+    for patents in _dataset_batches(session, request):
+        records = [patent.model_dump(mode="json") for patent in patents]
+        digest = hashlib.sha256(json.dumps(records, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        session.add(RunStep(run_id=run.id, key=f"{SOURCE_STEP_PREFIX}{chunks:08d}",
+                            status="succeeded", fingerprint=digest, result={"records": records}))
+        session.flush()
+        count += len(records)
+        chunks += 1
+    if not count:
+        raise AppError(422, "NO_SELECTED_PATENTS", "当前范围没有可处理的申请")
+    run.payload = {**run.payload, "source_snapshot": {"run_id": run.id, "count": count, "chunks": chunks}}
+
+
+def _snapshot_patents(snapshot):
+    count = 0
+    for index in range(snapshot["chunks"]):
+        with session_scope() as session:
+            step = session.execute(select(RunStep.result, RunStep.fingerprint).where(RunStep.run_id == snapshot["run_id"],
+                RunStep.key == f"{SOURCE_STEP_PREFIX}{index:08d}", RunStep.status == "succeeded")).one_or_none()
+        if step is None:
+            raise AppError(409, "DATASET_SNAPSHOT_MISMATCH", "提交时的数据快照不完整")
+        records = step.result["records"]
+        digest = hashlib.sha256(json.dumps(records, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if digest != step.fingerprint:
+            raise AppError(409, "DATASET_SNAPSHOT_MISMATCH", "提交时的数据快照已变化")
+        for value in records:
+            count += 1
+            yield PatentRecord.model_validate(value)
+    if count != snapshot["count"]:
+        raise AppError(409, "DATASET_SNAPSHOT_MISMATCH", "提交时的数据快照不完整")
+
+
+def _statistical_report_facts(records, versions):
+    """Accumulate statistics, the historical UUID5 identity and top-five examples in one pass."""
+    from patentcompass_core.statistics import compute_statistics
+    digest = hashlib.sha1(NAMESPACE_URL.bytes + b"[")
+    best, dataset_ids = [], set()
+    first = True
+
+    def observed():
+        nonlocal first
+        for patent in records:
+            if not first:
+                digest.update(b", ")
+            first = False
+            digest.update(json.dumps(patent.model_dump(mode="json"), sort_keys=True, ensure_ascii=False).encode())
+            if patent.dataset_version_id:
+                dataset_ids.add(patent.dataset_version_id)
+            if patent.application_date is not None:
+                best.append(patent)
+                best.sort(key=lambda row: (row.application_date, row.application_number), reverse=True)
+                del best[5:]
+            yield patent
+
+    calculated = compute_statistics(observed(), versions=versions)
+    digest.update(b"]")
+    return calculated, str(UUID(bytes=digest.digest()[:16], version=5)), best, sorted(dataset_ids)
 
 
 def _source_file(session, file_id):
@@ -96,7 +205,7 @@ def _source_file(session, file_id):
     path = resolve_file(source.key)
     if not path.is_file():
         raise AppError(404, "FILE_NOT_FOUND", "原始文件不可用")
-    if hashlib.sha256(path.read_bytes()).hexdigest() != source.sha256:
+    if file_sha256(path) != source.sha256:
         raise AppError(409, "FILE_HASH_MISMATCH", "文件内容与已保存的引用不一致")
     return source, path
 
@@ -105,7 +214,7 @@ def _freeze(session, request):
     payload = request.model_dump(mode="json")
     if isinstance(request, inputs.ImageInput):
         owned(session, Project, request.project_id)
-    if isinstance(request, inputs.PatentInput):
+    if isinstance(request, inputs.PatentInput) and request.records is not None:
         rows = _patents(session, request)
         if not rows:
             raise AppError(422, "NO_SELECTED_PATENTS", "当前范围没有可处理的申请")
@@ -168,14 +277,16 @@ def invoke(session, name, payload, idempotency_key=None):
                          "source_versions": _version_snapshots(session, source_ids),
                          "model_fingerprint": _model_fingerprint(name, request)})
         run.dataset_version_ids = source_ids
+        if isinstance(request, inputs.PatentInput) and source_ids:
+            _save_source_snapshot(session, run, request)
         return {"run_id": run.id, "status": run.status}
 
     return idempotent(session, "capability:" + name, idempotency_key, request.model_dump(mode="json"), submit, 202)
 
 
 def _renderer():
-    from patentcompass_core.rendering import RendererConfig
-    return RendererConfig(shutil.which("node") or "", Path(__file__).resolve().parents[1] / "chart-renderer" / "render.mjs")
+    from app.report_service import chart_renderer_config
+    return chart_renderer_config()
 
 
 def _artifact(session, data, filename, ctx):
@@ -189,7 +300,8 @@ def _artifact(session, data, filename, ctx):
         run = session.get(ResearchRun, run_id)
         run_id = run.retry_of_id if run else None
     if row is None:
-        row = store_bytes(session, data, Path(filename).name, "capability", run_id=ctx.run_id if ctx else None)
+        store = store_path if isinstance(data, Path) else store_bytes
+        row = store(session, data, Path(filename).name, "capability", run_id=ctx.run_id if ctx else None)
     return {"file_id": row.id, "filename": row.original_name, "media_type": row.media_type,
             "size": row.size, "sha256": row.sha256, "download_url": f"/api/files/{row.id}"}
 
@@ -236,11 +348,14 @@ def _execute(session, name, request, ctx=None):
         data = rendering.render_chart(request.option, renderer=_renderer())
         return _artifact(session, data, Path(request.filename).stem + ".png", ctx)
     if name == "export_docx":
+        from tempfile import TemporaryDirectory
         from app.report_service import load_report_image
-        data = rendering.build_docx(request.content.model_dump(), request.version_number, renderer=_renderer(),
-                                    check_cancelled=ctx.check_cancelled if ctx else lambda: None,
-                                    load_image_callable=load_report_image)
-        return _artifact(session, data, Path(request.filename).stem + ".docx", ctx)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.docx"
+            rendering.build_docx(request.content.model_dump(), request.version_number, renderer=_renderer(),
+                                 check_cancelled=ctx.check_cancelled if ctx else lambda: None,
+                                 load_image_callable=load_report_image, output_path=path)
+            return _artifact(session, path, Path(request.filename).stem + ".docx", ctx)
     if name == "revise_report_content":
         content = reports.revise_report_content(request.content.model_dump(),
             [operation.model_dump(mode="json", exclude_none=True) for operation in request.operations],
@@ -249,34 +364,52 @@ def _execute(session, name, request, ctx=None):
             block_id=request.block_id, generate_callable=model_provider.chat)
         return {"content": content}
 
-    patents = _patents(session, request)
-    if name == "search_patents":
-        return _search_patents(session, request, patents, ctx)
+    if name == "search_patents" and request.dataset_version_ids and not (
+            _requires_detached_filter(request.scope) or _requires_detached_filter(request.filters)
+            or any("\\" in query for query in request.queries or [request.q])):
+        return _search_dataset_patents(session, request, ctx)
     if name == "compute_statistics":
-        return statistics.compute_statistics(patents, versions=_version_snapshots(session, request.dataset_version_ids or []))
+        versions = _version_snapshots(session, request.dataset_version_ids or [])
+        if request.dataset_version_ids and not _requires_detached_filter(request.scope):
+            from app.data_service import _filtered_statement, compute_database_statistics
+            statement = _filtered_statement(_source_ids(session, request), _database_filters(request.scope))
+            return compute_database_statistics(session, statement, versions, order_by=(PatentApplication.id,))
+        return statistics.compute_statistics(_iter_patents(session, request), versions=versions)
+    snapshot = ctx.payload.get("source_snapshot") if ctx else None
+    source = _snapshot_patents(snapshot) if snapshot else _iter_patents(session, request)
+    if name == "search_patents":
+        return _search_patents(session, request, list(source), ctx)
     if name == "classify_patents":
-        return semantics.classify_patents(patents, model_provider.chat, hooks=ctx)
+        return semantics.classify_patents(source, model_provider.chat, hooks=ctx)
     if name == "build_embeddings":
-        vectors = _embed_records(patents, ctx)
+        from itertools import islice
         source_ids = ctx.payload.get("source_dataset_version_ids", []) if ctx else []
-        if source_ids:
-            _save_embeddings(session, patents, vectors, source_ids)
-        return {"model": get_settings().embedding_model, "indexed_count": len(patents),
-                "embeddings": [{"application_id": p.id, "embedding": vector} for p, vector in zip(patents, vectors)]}
+        embeddings = []
+        size = get_settings().embedding_batch_size
+        while batch := list(islice(source, size)):
+            vectors = _embed_records(batch, ctx, start_offset=len(embeddings))
+            if source_ids:
+                _save_embeddings(session, batch, vectors, source_ids)
+            embeddings.extend({"application_id": patent.id, "embedding": vector} for patent, vector in zip(batch, vectors))
+        return {"model": get_settings().embedding_model, "indexed_count": len(embeddings), "embeddings": embeddings}
     if name == "build_report":
         versions = ctx.payload.get("source_versions", []) if ctx else _version_snapshots(session, request.dataset_version_ids or [])
-        calculated = statistics.compute_statistics(patents, versions=versions)
-        identity = str(uuid5(NAMESPACE_URL, json.dumps([p.model_dump(mode="json") for p in patents], sort_keys=True, ensure_ascii=False)))
-        draft = semantics.analysis_draft(patents, request.analysis, versions=versions) if request.analysis is not None else None
-        if draft:
+        if request.analysis is not None:
+            patents = list(source)
+            draft = semantics.analysis_draft(patents, request.analysis, versions=versions)
             identity = draft["analysis_id"]
+            best = sorted(patents, key=lambda p: (p.application_date, p.application_number), reverse=True)[:5]
+            dataset_ids = sorted({p.dataset_version_id for p in patents if p.dataset_version_id})
+        else:
+            draft = None
+            calculated, identity, best, dataset_ids = _statistical_report_facts(source, versions)
         representatives = [{"application_id": p.id, "application_number": p.application_number,
             "title": p.title, "abstract": p.abstract, "applicants": p.applicants,
             "publication_numbers": [value["publication_number"] for value in p.publications],
             "source_sheet": p.source_sheet, "source_row": p.source_row, "dataset_version_id": p.dataset_version_id}
-            for p in sorted(patents, key=lambda p: (p.application_date, p.application_number), reverse=True)[:5]]
+            for p in best]
         snapshot = {"project_name": request.title, "analysis_id": identity, "scope": request.scope,
-            "scope_version_id": None, "dataset_version_ids": sorted({p.dataset_version_id for p in patents if p.dataset_version_id}),
+            "scope_version_id": None, "dataset_version_ids": dataset_ids,
             "summary": draft["summary"] if draft else calculated["summary"], "views": draft["views"] if draft else {},
             "sources": versions, "charts": draft["charts"] if draft else charts.statistical_snapshots(calculated, identity),
             "evidence": draft["evidence"] if draft else [], "representatives": representatives}
@@ -293,6 +426,77 @@ def _execute(session, name, request, ctx=None):
                                          "text": synthesis["text"], "origin": "model"})
         return {"content": content}
     raise AppError(404, "CAPABILITY_NOT_FOUND", "能力不存在")
+
+
+def _search_dataset_patents(session, request, ctx):
+    """Combine ordered IDs and load only the public records in the requested page."""
+    from app import data_service
+    from patentcompass_core import retrieval
+
+    source_ids = _source_ids(session, request)
+    scope = _database_filters(request.scope)
+    scoped = data_service._filtered_statement(source_ids, scope)
+    scope_count = data_service._count_matches(session, scoped)
+    results, query_counts, index_id = [], [], None
+    for query in request.queries or [request.q]:
+        requested, mode, active = retrieval.resolve_search({**request.filters, "q": query, "mode": request.mode})
+        active_ids = active.pop("dataset_version_ids", None)
+        dataset_ids = [value for value in source_ids if not active_ids or value in active_ids]
+        filters = {**_database_filters(active), "dataset_version_ids": dataset_ids, "mode": mode}
+        fallback = None
+        try:
+            if mode in {"semantic", "hybrid"} and not get_settings().embedding_enabled:
+                raise AppError(503, "MODEL_NOT_CONFIGURED", "尚未配置向量模型")
+            if mode in {"semantic", "hybrid"}:
+                indexed = session.scalar(select(func.count(PatentEmbedding.id)).join(
+                    PatentApplication, PatentApplication.id == PatentEmbedding.application_id).where(
+                    PatentApplication.id.in_(scoped.with_only_columns(PatentApplication.id)),
+                    data_service.embedding_index_condition()))
+                if indexed != scope_count:
+                    # Existing portable callers validate legacy vector values
+                    # themselves. Preserve their exact historical error cases.
+                    same_text = session.scalar(select(func.count(PatentEmbedding.id)).join(
+                        PatentApplication, PatentApplication.id == PatentEmbedding.application_id).where(
+                        PatentApplication.id.in_(scoped.with_only_columns(PatentApplication.id)),
+                        PatentEmbedding.model == get_settings().embedding_model,
+                        PatentEmbedding.text_sha256 == PatentApplication.search_text_sha256))
+                    if same_text == scope_count:
+                        return _search_patents(session, request, _patents(session, request), ctx)
+                    raise AppError(409, "EMBEDDING_INDEX_NOT_READY", "请先建立当前数据和模型的向量索引")
+            found = data_service.search_patents(session, None, filters, ids_only=True, scope_filters=scope,
+                                                embed_callable=model_provider.embed)
+        except AppError as error:
+            if requested != "auto" or error.code not in {"MODEL_NOT_CONFIGURED", "EMBEDDING_INDEX_NOT_READY",
+                                                         "MODEL_REQUEST_FAILED"}:
+                raise
+            fallback, mode = error.code, "keywords"
+            if error.code == "EMBEDDING_INDEX_NOT_READY":
+                project = session.get(Project, ctx.project_id) if ctx and ctx.project_id else None
+                index_id = data_service.schedule_embedding_index(session, project, request.dataset_version_ids)
+            found = data_service.search_patents(session, None,
+                {**filters, "mode": mode, "q": retrieval.fallback_query(query)}, ids_only=True, scope_filters=scope)
+        found.update(requested_mode=requested, fallback_reason=fallback, scope_application_count=scope_count)
+        results.append(found)
+        query_counts.append({"query": query, "matched_count": found["candidate_count"], "mode": found["mode"],
+                             "fallback_reason": fallback})
+
+    limit = 500 if any(result["mode"] in {"semantic", "hybrid"} for result in results) else sum(len(r["items"]) for r in results)
+    identifiers, scores = retrieval.reciprocal_rank_fusion([result["items"] for result in results], max(1, limit))
+    page = identifiers[request.offset:request.offset + request.limit]
+    publications = {}
+    for row in session.scalars(select(PatentPublication).where(PatentPublication.application_id.in_(page)).order_by(
+            PatentPublication.created_at, PatentPublication.id)):
+        publications.setdefault(row.application_id, []).append(record(row))
+    records = {row.id: PatentRecord.model_validate({**record(row), "publications": publications.get(row.id, [])})
+               for row in session.scalars(select(PatentApplication).where(PatentApplication.id.in_(page)))}
+    modes = {result["mode"] for result in results}
+    mode = "hybrid" if modes & {"semantic", "hybrid"} else "field" if modes == {"field"} else "keywords"
+    return {**results[-1], "mode": mode, "scores": scores, "items": [records[key].model_dump(mode="json") for key in page],
+            "matched_count": len(identifiers), "candidate_count": len(identifiers), "returned_count": len(page),
+            "fallback_reason": next((result["fallback_reason"] for result in results if result["fallback_reason"]), None),
+            "index_run_id": index_id, "query_counts": query_counts,
+            "count_kind": "ranked_candidates" if mode == "hybrid" else "matches",
+            "next_offset": request.offset + request.limit if len(identifiers) > request.offset + request.limit else None}
 
 
 
@@ -344,7 +548,7 @@ def _search_patents(session, request, patents, ctx):
         "next_offset": request.offset + request.limit if len(items) > request.offset + request.limit else None}
 
 
-def _embed_records(patents, ctx=None):
+def _embed_records(patents, ctx=None, *, start_offset=0):
     size = get_settings().embedding_batch_size
     result = []
     for offset in range(0, len(patents), size):
@@ -352,7 +556,7 @@ def _embed_records(patents, ctx=None):
         if ctx:
             ctx.check_cancelled()
         call = lambda: {"vectors": model_provider.embed([f"{p.title}\n{p.abstract}" for p in batch])}
-        result.extend((ctx.step(f"capability_embeddings_{offset}", call) if ctx else call())["vectors"])
+        result.extend((ctx.step(f"capability_embeddings_{start_offset + offset}", call) if ctx else call())["vectors"])
     return result
 
 
@@ -387,20 +591,23 @@ def execute_capability(ctx):
 
 def search_materials(session, project_id, query, limit=10):
     owned(session, Project, project_id)
-    rows = session.scalars(select(MaterialBlock).join(Material).where(
-        Material.project_id == project_id, Material.status == "ready", MaterialBlock.text.ilike(f"%{query}%"))).all()
-    return {"matched_count": len(rows), "records": [{"id": row.id, "material_id": row.material_id,
-        "text": row.text, "kind": row.kind, "location": row.location} for row in rows[:limit]]}
+    statement = select(MaterialBlock).join(Material).where(
+        Material.project_id == project_id, Material.status == "ready", MaterialBlock.text.ilike(f"%{query}%"))
+    total = session.scalar(select(func.count()).select_from(statement.with_only_columns(MaterialBlock.id).subquery()))
+    rows = session.scalars(statement.limit(limit))
+    return {"matched_count": total, "records": [{"id": row.id, "material_id": row.material_id,
+        "text": row.text, "kind": row.kind, "location": row.location} for row in rows]}
 
 
 def read_analysis(session, analysis_id, view):
-    analysis = owned(session, AnalysisResult, analysis_id)
-    value = deepcopy(analysis.views.get(view, {}))
+    analysis = owned(session, AnalysisResult, analysis_id, columns=(AnalysisResult.id, AnalysisResult.project_id))
+    value = session.scalar(select(AnalysisResult.views[view]).where(AnalysisResult.id == analysis.id)) or {}
     value.pop("evidence_ids", None)
     value.pop("chart_ids", None)
     if isinstance(value.get("data"), dict):
         value["data"].pop("memberships", None)
         value["data"].pop("review_records", None)
+        value["data"].pop("_normalized_memberships", None)
     return {"analysis_id": analysis.id, "view": view, "result": value, "records": []}
 
 
@@ -420,14 +627,16 @@ def conversation_tool(session, name, filters, *, project_id, scope_version_id, d
         query.update(exploration, scope_version_id=None)
     elif analysis_id:
         query["application_ids"] = owned(session, AnalysisResult, analysis_id).patent_ids
-    records, counts = {}, []
+    identifiers, counts = {}, []
     for search in filters.get("queries") or [filters.get("q", "")]:
-        found = data_service.search_patents(session, project, {**query, "q": search})
+        found = data_service.search_patents(session, project, {**query, "q": search}, ids_only=True)
         counts.append({"query": search, "matched_count": len(found["items"])})
-        records.update({item.id: item for item in found["items"]})
-    return {"matched_count": len(records), "query_counts": counts,
+        identifiers.update(dict.fromkeys(found["items"]))
+    page = list(identifiers)[:10]
+    records = {item.id: item for item in session.scalars(select(PatentApplication).where(PatentApplication.id.in_(page)))}
+    return {"matched_count": len(identifiers), "query_counts": counts,
         "query_semantics": "单式空格AND，多式并集去重；零命中仅适用于实际检索式",
         "scope_application_count": len(exploration["application_ids"]) if exploration is not None and "application_ids" in exploration else found["scope_application_count"],
         "records": [{"id": item.id, "application_number": item.application_number, "title": item.title,
             "abstract": item.abstract, "source_sheet": item.source_sheet, "source_row": item.source_row,
-            "dataset_version_id": item.dataset_version_id} for item in list(records.values())[:10]]}
+            "dataset_version_id": item.dataset_version_id} for item in (records[key] for key in page)]}

@@ -119,7 +119,10 @@ def test_docx_needs_no_application_or_renderer_for_text_and_uses_explicit_chart_
     standalone = Document(BytesIO(rendering.build_docx({"title": "Independent note", "blocks": [
         {"id": "p", "type": "paragraph", "text": "No project or analysis record is required."}]}, 1)))
     assert standalone.paragraphs[1].text == "报告版本 1"
-    content = reports.build_report_content(snapshot())
+    source = snapshot()
+    source["summary"].update(applicants=[{"name": "A", "count": 1}, {"name": "B", "count": 1}],
+                             ipc=[{"code": "B64", "count": 1}, {"code": "G08", "count": 1}])
+    content = reports.build_report_content(source)
     data = rendering.build_docx(content, 7)
     document = Document(BytesIO(data))
     assert document.paragraphs[0].text == content["title"]
@@ -182,3 +185,85 @@ def test_application_docx_wrapper_keeps_renderer_monkeypatch_seam(monkeypatch):
     document = Document(BytesIO(report_service.build_docx(content, 1)))
     assert seen == [{"fixed": 1}]
     assert len(document.inline_shapes) == 1
+
+
+def test_batch_renderer_reuses_cached_snapshots_and_invalidates_on_renderer_change(tmp_path, monkeypatch):
+    script = tmp_path / "renderer.mjs"
+    script.write_text("// version 1", encoding="utf-8")
+    cache = tmp_path / "cache"
+    config = rendering.RendererConfig("explicit-node", script, cache_directory=cache)
+    batches = []
+
+    def render_batch(entries, renderer, check_cancelled):
+        batches.append([json.loads(payload) for payload, _ in entries])
+        for _, target in entries:
+            target.write_bytes(PNG)
+
+    monkeypatch.setattr(rendering, "_render_batch", render_batch)
+    options = [{"series": [{"type": "bar", "data": [index]}]} for index in range(20)]
+    options[-1] = {"visualMap": {}, "yAxis": {"data": list(range(20))}}
+    cold = [(option, tmp_path / "cold" / f"{index}.png") for index, option in enumerate(options)]
+    rendering.render_charts(cold, renderer=config)
+    assert [len(batch) for batch in batches] == [10, 10]
+    assert batches[-1][-1] == {"option": options[-1], "height": 895}
+    warm = [(option, tmp_path / "warm" / f"{index}.png") for index, option in enumerate(options)]
+    rendering.render_charts(warm, renderer=config)
+    assert len(batches) == 2
+    assert all(first.read_bytes() == second.read_bytes() == PNG
+               for (_, first), (_, second) in zip(cold, warm, strict=True))
+    script.write_text("// version 2", encoding="utf-8")
+    rendering.render_charts(warm[:1], renderer=config)
+    assert len(batches) == 3
+    monkeypatch.setattr(rendering, "_CACHE_LIMIT", len(PNG) * 2)
+    rendering.render_charts(warm[1:4], renderer=config)
+    assert sum(path.stat().st_size for path in cache.glob("*.png")) <= 2 * len(PNG)
+
+
+def test_docx_output_path_keeps_legacy_bytes_interface(tmp_path):
+    content = {"title": "Independent note", "blocks": [{"id": "p", "type": "paragraph", "text": "Frozen text"}]}
+    output = tmp_path / "report.docx"
+    assert rendering.build_docx(content, 2, output_path=output) == output
+    direct = Document(output)
+    buffered = Document(BytesIO(rendering.build_docx(content, 2)))
+    assert [p.text for p in direct.paragraphs] == [p.text for p in buffered.paragraphs]
+
+
+def test_chart_batch_cancellation_terminates_child(tmp_path, monkeypatch):
+    script = tmp_path / "renderer.mjs"
+    script.write_text("// controlled renderer", encoding="utf-8")
+    config = rendering.RendererConfig("explicit-node", script)
+
+    class Process:
+        returncode = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("node", timeout)
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -1
+
+    process = Process()
+    monkeypatch.setattr(rendering.subprocess, "Popen", lambda *args, **kwargs: process)
+    checks = 0
+
+    def cancel():
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        rendering.render_charts([({"series": []}, tmp_path / "chart.png")], renderer=config, check_cancelled=cancel)
+    assert process.returncode == -1
+    assert not (tmp_path / "chart.png").exists()

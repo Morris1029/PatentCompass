@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { mutate } from "swr";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { api, Json, Page, post, refresh, useApi, useReportVersion } from "@/lib/api";
+import { api, Json, Page, post, refresh, revalidate, listenForRefresh, useApi, useReportVersion } from "@/lib/api";
+import { noticeInterval, projectInterval } from "@/lib/polling";
 import { useStore } from "@/lib/store";
 import { withResearchContext } from "@/lib/research";
 import { Empty, ErrorNotice, Modal } from "./shared";
@@ -71,7 +72,7 @@ function ResearchAssistant({ target, project, navigate, close, openHistory, noti
   notices: ConversationNoticeFeed["items"]; markRead: (ids: string[]) => void; ask: (id: string | null) => void;
 }) {
   const id = target.conversation;
-  const { data: thread, error } = useApi(id ? `/api/conversations/${id}` : null, 20000);
+  const { data: thread, error } = useApi(id ? `/api/conversations/${id}` : null);
   const pane = useRef<HTMLElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -113,13 +114,13 @@ export default function Workspace() {
   const projectId = query.get("project"); const conversationId = query.get("conversation"); const view = query.get("view") || "chat";
   const management = query.has("management");
   const { data: projects, error: projectsError } = useApi<Page<Json & CoverProject>>("/api/projects?limit=200");
-  const { data: project, error: projectError } = useApi(projectId ? `/api/projects/${projectId}` : null, 20000);
-  const { data: conversations } = useApi<Page>(projectId ? `/api/projects/${projectId}/conversations?limit=200` : null, 20000);
-  const { data: conversation, error: conversationError } = useApi(conversationId ? `/api/conversations/${conversationId}` : null, 20000);
-  const { data: noticeFeed, error: noticeError } = useApi<ConversationNoticeFeed>("/api/conversation-notifications", 5000);
+  const { data: project, error: projectError } = useApi<Json>(projectId ? `/api/projects/${projectId}` : null, projectInterval);
+  const { data: conversations } = useApi<Page>(projectId ? `/api/projects/${projectId}/conversations?limit=200` : null);
+  const { data: conversation, error: conversationError } = useApi(conversationId ? `/api/conversations/${conversationId}` : null);
+  const { data: noticeFeed, error: noticeError } = useApi<ConversationNoticeFeed>("/api/conversation-notifications", noticeInterval);
   const { data: selectedRevision } = useReportVersion(project?.report_id, view === "report" ? query.get("version") : null);
   const researchId = view === "chat" ? (conversationId ? conversation?.research_id : undefined) : (view === "report" ? selectedRevision?.research_id : null) || query.get("research") || project?.current_research_id;
-  const { data: research, error: researchError } = useApi(researchId ? `/api/research-versions/${researchId}` : null, view === "report" ? 0 : 20000);
+  const { data: research, error: researchError } = useApi(researchId ? `/api/research-versions/${researchId}` : null);
   const context = research?.context || (conversation?.research_id === researchId ? conversation?.context : undefined);
   const scopedProject = project && withResearchContext(project, research || (conversation?.research_id === researchId ? conversation?.research : undefined), context);
   const contextLoading = (!!conversationId && !conversation) || (!!researchId && !context);
@@ -138,10 +139,46 @@ export default function Workspace() {
   const [deleteTarget, setDeleteTarget] = useState<Json>(); const [deleteError, setDeleteError] = useState<unknown>(); const [deleting, setDeleting] = useState(false);
   const deleteKey = useRef<string | undefined>(undefined);
   const sidebar = useRef<HTMLElement>(null);
+  const previousFeed = useRef<ConversationNoticeFeed | undefined>(undefined);
+  const previousProject = useRef<{ id: string; signature: string } | undefined>(undefined);
   useEffect(() => { useStore.persist.rehydrate(); }, []);
+  useEffect(listenForRefresh, []);
   useEffect(() => {
-    if (noticeFeed) useStore.getState().initializeNotices(noticeFeed.observed_at);
-  }, [noticeFeed]);
+    if (!noticeFeed) return;
+    useStore.getState().initializeNotices(noticeFeed.observed_at);
+    const previous = previousFeed.current;
+    previousFeed.current = noticeFeed;
+    if (!previous) return;
+    const previousIds = new Set(previous.items.map(item => item.id));
+    const currentIds = new Set(noticeFeed.items.map(item => item.id));
+    const changed = new Set([
+      ...noticeFeed.items.filter(item => !previousIds.has(item.id)).map(item => item.conversation_id),
+      ...previous.items.filter(item => !currentIds.has(item.id)).map(item => item.conversation_id),
+      ...noticeFeed.running_conversation_ids.filter(id => !previous.running_conversation_ids.includes(id)),
+      ...previous.running_conversation_ids.filter(id => !noticeFeed.running_conversation_ids.includes(id)),
+    ]);
+    if (!changed.size) return;
+    const paths = [...changed].map(id => `/api/conversations/${id}`);
+    paths.push("/api/projects?limit=200");
+    if (projectId) paths.push(`/api/projects/${projectId}`);
+    if (researchId) paths.push(`/api/research-versions/${researchId}`);
+    if (project?.report_id) paths.push(`/api/reports/${project.report_id}`);
+    void revalidate(paths);
+  }, [noticeFeed, projectId, researchId, project?.report_id]);
+  useEffect(() => {
+    if (!project) return;
+    const state = { id: project.id, signature: JSON.stringify([project.revision, project.scope_version_id, project.dataset_version_id,
+      project.current_analysis_id, project.current_report_version_id, project.current_research_id, project.last_conversation_id, project.active_runs]) };
+    const previous = previousProject.current;
+    previousProject.current = state;
+    if (!previous || previous.id !== state.id || previous.signature === state.signature) return;
+    const paths = ["/api/projects?limit=200", `/api/projects/${project.id}/conversations`, `/api/projects/${project.id}/analysis`,
+      `/api/projects/${project.id}/explore`, `/api/projects/${project.id}/materials`, "/api/datasets", "/api/exploration/versions"];
+    if (conversationId) paths.push(`/api/conversations/${conversationId}`);
+    if (researchId) paths.push(`/api/research-versions/${researchId}`);
+    if (project.report_id) paths.push(`/api/reports/${project.report_id}`);
+    void revalidate(paths);
+  }, [project, conversationId, researchId]);
   useEffect(() => {
     if (!mobile) return;
     const previous = document.activeElement as HTMLElement;
@@ -191,7 +228,7 @@ export default function Workspace() {
   };
   const create = async (event: React.FormEvent) => {
     event.preventDefault(); if (!name.trim()) return; setBusy(true); setError(undefined);
-    try { const result = await post("/api/projects", { name: name.trim(), scope: {} }); await refresh(); setCreating(false); setName(""); navigate({ project: result.id, conversation: null, view: "chat", version: null, anchor: null }); }
+    try { const result = await post("/api/projects", { name: name.trim(), scope: {} }); await refresh("/api/projects?limit=200"); setCreating(false); setName(""); navigate({ project: result.id, conversation: null, view: "chat", version: null, anchor: null }); }
     catch (e) { setError(e); } finally { setBusy(false); }
   };
   const draft = () => navigate({ conversation: null, research: null, message: null, view: "chat", version: null, diff: null, anchor: null });

@@ -70,10 +70,16 @@ def _priorities(number_value, date_value) -> list[dict]:
 
 
 
-def parse_workbook(path: str | Path) -> dict:
-    """Parse all non-empty rows. Any invalid row makes the version fail, never silently disappear."""
+def parse_workbook(path: str | Path, *, on_application=None) -> dict:
+    """Parse all non-empty rows. Any invalid row makes the version fail, never silently disappear.
+
+    When an application sink is supplied, valid rows are streamed to it instead of
+    accumulating in the result. The caller must discard the sink if quality fails.
+    """
     applications, errors, sheets, missing_fields = [], [], [], Counter()
     seen_applications, seen_publications = set(), set()
+    application_count = abstract_count = 0
+    publication_prefixes = Counter()
     try:
         workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
     except Exception as exc:
@@ -130,25 +136,32 @@ def parse_workbook(path: str | Path) -> dict:
                                    "countries": split_values(values.get("countries")), "priorities": priorities,
                                    "raw_record": raw, "source_sheet": sheet.title, "source_row": row_number,
                                    "publications": publication_rows}
-                    applications.append(application)
-                    seen_applications.add(number)
-                    seen_publications.update(local_publications)
                 except (ValueError, TypeError, KeyError) as exc:
                     errors.append({"sheet": sheet.title, "row": row_number, "code": "INVALID_ROW", "message": str(exc), "raw_record": raw})
+                else:
+                    if on_application is None:
+                        applications.append(application)
+                    else:
+                        on_application(application)
+                    application_count += 1
+                    abstract_count += bool(application["abstract"])
+                    publication_prefixes.update(pub["publication_number"][:2] for pub in publication_rows)
+                    seen_applications.add(number)
+                    seen_publications.update(local_publications)
     finally:
         workbook.close()
     if not sheets:
         errors.append({"code": "EMPTY_WORKBOOK", "message": "工作簿中没有有效工作表"})
-    if not applications and not errors:
+    if not application_count and not errors:
         errors.append({"code": "NO_RECORDS", "message": "工作簿中没有专利记录"})
-    quality = {"status": "failed" if errors else "ready", "application_count": len(applications),
-               "publication_count": len(seen_publications), "abstract_count": sum(bool(a["abstract"]) for a in applications),
-               "source_row_count": len(applications) + sum(e.get("code") == "INVALID_ROW" for e in errors),
+    quality = {"status": "failed" if errors else "ready", "application_count": application_count,
+               "publication_count": len(seen_publications), "abstract_count": abstract_count,
+               "source_row_count": application_count + sum(e.get("code") == "INVALID_ROW" for e in errors),
                "missing_fields": dict(missing_fields), "errors": errors, "sheets": sheets,
                "warnings": ["当前数据为部分导出样本，统计不代表检索结果全集", "摘要为申请记录级文本，不为每个公开版本重复补造摘要",
                             "优先权号内嵌日期逐项保留，优先权日期列可能仅列出不重复日期；多申请人和多国家字段保留全部值"],
                "unavailable_fields": ["claims", "full_text", "legal_status", "family", "detailed_address"],
-               "publication_prefixes": dict(Counter(pub["publication_number"][:2] for a in applications for pub in a["publications"]))}
+               "publication_prefixes": dict(publication_prefixes)}
     return {"applications": applications, "quality": quality}
 
 
@@ -158,9 +171,10 @@ APPLICATION_FIELDS = ("application_date", "title", "abstract", "applicants", "in
                       "ipc_codes", "countries", "priorities")
 
 
-def parse_supplement(path: str | Path, existing_numbers: set[str]) -> dict:
+def parse_supplement(path: str | Path, existing_numbers: set[str], *, on_row=None) -> dict:
     """Partial rows are allowed only for existing original application numbers."""
     rows, errors, sheets, seen = [], [], [], set()
+    row_count = 0
     try:
         workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
     except Exception as exc:
@@ -218,14 +232,23 @@ def parse_supplement(path: str | Path, existing_numbers: set[str]) -> dict:
                             raise ValueError("新增申请必须提供申请日、标题和摘要")
                         if not publications or any(not item["publication_date"] for item in publications):
                             raise ValueError("新增申请必须提供公开编号及公开日期")
-                    rows.append({"application_number": number, "fields": fields, "publications": publications,
-                                 "raw_record": raw, "source_sheet": sheet.title, "source_row": row_number})
-                    seen.add(number)
+                    parsed_row = {"application_number": number, "fields": fields, "publications": publications,
+                                  "raw_record": raw, "source_sheet": sheet.title, "source_row": row_number}
                 except (ValueError, TypeError, KeyError) as exc:
                     errors.append({"sheet": sheet.title, "row": row_number, "message": str(exc), "raw_record": raw})
+                else:
+                    if on_row is None:
+                        rows.append(parsed_row)
+                    else:
+                        on_row(parsed_row)
+                    seen.add(number)
+                    row_count += 1
     finally:
         workbook.close()
-    if not rows and not errors:
+    if not row_count and not errors:
         errors.append({"message": "工作簿中没有补充记录"})
-    return {"rows": rows, "errors": errors, "sheets": sheets}
+    result = {"rows": rows, "errors": errors, "sheets": sheets}
+    if on_row is not None:
+        result["row_count"] = row_count
+    return result
 

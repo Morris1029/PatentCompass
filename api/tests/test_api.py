@@ -1,6 +1,7 @@
+import asyncio
 from io import BytesIO
 from contextlib import contextmanager
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import openpyxl
 import pytest
@@ -107,6 +108,34 @@ def test_business_operations_have_openapi_contracts(client):
     assert client.get("/health/live").json()["status"] == "ok"
 
 
+def test_idle_event_stream_backs_off_and_recovers_for_durable_events(db_session, project, context_factory, monkeypatch):
+    from app.jobs import emit_event
+    ctx = context_factory(project, kind="chat")
+    run = db_session.get(ResearchRun, ctx.run_id)
+    app = create_app(start_dispatcher=False)
+    endpoint = next(route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/runs/{id}/events")
+    response = endpoint(UUID(run.id), db_session, after=0, last_event_id=None)
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        if len(delays) == 3:
+            emit_event(db_session, run.id, "progress", {"processed_count": 1})
+        if len(delays) == 4:
+            run.status = "succeeded"
+            db_session.flush()
+            emit_event(db_session, run.id, "run.completed", {"status": "succeeded"})
+
+    async def consume():
+        return [message async for message in response.body_iterator]
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    messages = asyncio.run(consume())
+    assert delays == [0.5, 1.0, 1.5, 0.25]
+    assert messages[0] == ": heartbeat\n\n"
+    assert len(messages) == 3 and "event: progress" in messages[1] and "event: run.completed" in messages[2]
+
+
 def test_write_transaction_commits_before_response_starts(db_session, monkeypatch):
     from app import db
     order = []
@@ -186,6 +215,8 @@ def test_api_research_report_and_version_contract(client, api_dataset):
     generated = run(client, project_id, "generate_report", analysis_id=analysis_id)
     assert generated["status"] == "succeeded", generated
     report_id, version_id = generated["result"]["report_id"], generated["result"]["report_version_id"]
+    directory = client.get("/api/projects").json()
+    assert next(item for item in directory["items"] if item["id"] == project_id)["current_report_version_id"] == version_id
     original = client.get(f"/api/reports/{report_id}/versions/{version_id}").json()
     block = next(block for block in original["content"]["blocks"] if block["type"] == "paragraph")
     revision = client.post(f"/api/reports/{report_id}/revisions", json={"base_version_id": version_id,

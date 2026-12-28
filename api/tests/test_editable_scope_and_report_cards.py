@@ -153,7 +153,8 @@ def test_search_uses_scope_edited_in_execution_confirmation_without_asking_again
                 "name": "search_patents", "arguments": json.dumps({"q": "landing"})}}]}
         return {"content": "当前范围未检索到相关样本。"}
 
-    def search(session, supplied_project, filters):
+    def search(session, supplied_project, filters, *, ids_only=False):
+        assert ids_only
         searches.append(filters)
         return {"items": [], "scope_application_count": 1}
 

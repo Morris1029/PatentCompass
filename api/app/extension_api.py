@@ -7,7 +7,8 @@ from sqlalchemy import func, select, text
 
 from app import schemas
 from app.errors import AppError
-from app.files import store_bytes
+from app.files import store_stream
+from app.upload_service import UPLOAD_LIMIT, upload_metadata
 from app.jobs import create_run
 from app.models import (AnalysisResult, Chart, ChartVersion, Material, MaterialBlock,
                         Project, ResearchRun, StoredFile)
@@ -23,11 +24,9 @@ def register(app):
 
     @app.post("/api/projects/{id}/materials", response_model=schemas.TaskResponse, status_code=202, tags=["materials"])
     def upload_material(id: UUID, request: Request, response: Response, session: DB, file: UploadFile = File(...)):
-        import hashlib
-        content = file.file.read(20 * 1024 * 1024 + 1)
-        if not file.filename or not file.filename.lower().endswith((".doc", ".docx")) or len(content) > 20 * 1024 * 1024:
+        size, digest = upload_metadata(file.file)
+        if not file.filename or not file.filename.lower().endswith((".doc", ".docx")) or size > UPLOAD_LIMIT:
             raise AppError(422, "INVALID_MATERIAL_FILE", "请上传不超过 20MB 的 Word 资料")
-        digest = hashlib.sha256(content).hexdigest()
 
         def action():
             project = owned(session, Project, id)
@@ -40,7 +39,7 @@ def register(app):
                     resumed = create_run(session, "parse_material", project, {"material_id": existing.id}, retry_of_id=previous.id)
                     existing.run_id, existing.status, existing.error = resumed.id, "pending", None
                 return {"run_id": existing.run_id, "status": existing.status, "material_id": existing.id, "reused": True}
-            source = store_bytes(session, content, file.filename, "material", project_id=project.id)
+            source = store_stream(session, file.file, file.filename, "material", project_id=project.id)
             filename = Path(file.filename).name
             session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                             {"key": f"material-version:{project.id}:{filename}"})

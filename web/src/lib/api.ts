@@ -2,6 +2,7 @@
 import useSWR, { mutate } from "swr";
 import useSWRImmutable from "swr/immutable";
 import { useRef } from "react";
+import { matchesRefreshKey } from "./polling";
 
 export type Json = Record<string, any>;
 export type Page<T = Json> = { items: T[]; next_cursor?: string | null; total?: number; returned_count?: number; current_version_id?: string | null };
@@ -35,7 +36,25 @@ export function useApi<T = Json>(path: string | null, interval: number | ((data?
 export function useReportVersion(reportId?: string, versionId?: string | null) {
   return useSWRImmutable<Json>(reportId && versionId ? `/api/reports/${reportId}/versions/${versionId}?view=display` : null, api<Json>, { errorRetryCount: 2 });
 }
-export function refresh() { return mutate(key => typeof key === "string" && key.startsWith("/api/") && !/^\/api\/reports\/[^/]+\/versions\/[^/?]+\?view=display$/.test(key)); }
+export function revalidate(paths: string[]) { return mutate(key => matchesRefreshKey(key, paths)); }
+const refreshStorageKey = "patentcompass-refresh";
+export function listenForRefresh() {
+  const listener = (event: StorageEvent) => {
+    if (event.key !== refreshStorageKey || !event.newValue) return;
+    try {
+      const { paths } = JSON.parse(event.newValue);
+      if (Array.isArray(paths) && paths.every(path => typeof path === "string" && path.startsWith("/api/"))) void revalidate(paths);
+    } catch { /* Ignore malformed invalidation messages. */ }
+  };
+  window.addEventListener("storage", listener);
+  return () => window.removeEventListener("storage", listener);
+}
+export function refresh(...paths: string[]) {
+  if (typeof window !== "undefined") {
+    try { window.localStorage.setItem(refreshStorageKey, JSON.stringify({ paths, at: Date.now() })); } catch { /* Local refresh still works without storage. */ }
+  }
+  return revalidate(paths);
+}
 export function describe(value: unknown): string {
   if (value === null || value === undefined) return "待确认";
   if (typeof value === "string" || typeof value === "number") return String(value);

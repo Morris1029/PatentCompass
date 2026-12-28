@@ -3,6 +3,7 @@ import { patentCitation } from "@/lib/patent-citation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
 import { api, describe, Json, Page, patch, post, put, refresh, terminal, useApi } from "@/lib/api";
+import { datasetInterval, materialInterval, qualityInterval } from "@/lib/polling";
 import { startAnalysisConversation } from "@/lib/analysis-conversation";
 import { useStore } from "@/lib/store";
 import type { PatentReference } from "@/lib/patent-evidence";
@@ -21,7 +22,7 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
   const analysisId = params.get("analysis_id") || project.current_analysis_id; const suffix = `${analysisId ? `&analysis_id=${analysisId}` : ""}${project.research_id ? `&research_id=${project.research_id}` : ""}`;
   const view = tab === "layout" ? "roadmap" : tab === "analysis" ? ({ branches: "technology", competition: "landscape", geography: "geography", technology: "landscape" } as Json)[perspective] || "technology" : "overview";
   const showResults = tab === "analysis" || tab === "layout";
-  const { data: analysis, error, isLoading } = useApi(showResults || tab === "overview" ? `/api/projects/${project.id}/analysis?view=${view}${suffix}` : null, 6000);
+  const { data: analysis, error, isLoading } = useApi(showResults || tab === "overview" ? `/api/projects/${project.id}/analysis?view=${view}${suffix}${view === "technology" ? "&include_memberships=false" : ""}` : null);
   const {data: history} = useApi(showResults||tab==="data"||tab==="overview"?`/api/projects/${project.id}/explore?summary_only=true${project.research_id?"&research_id="+project.research_id:""}`:null);
   const choices:Json[] = history?.choices||[];
   const current = choices.find(c=>c.id===analysis?.analysis_id);
@@ -222,12 +223,8 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
               {perspective==="geography"&&<p className="pc-note">地域统计以申请人来源为准。
                 {data?.provinces_coverage!=null&&<>省州覆盖 {data.provinces_coverage} 件，城市或地区覆盖 {data.cities_coverage} 件，可在“竞争与地域”分组查看。</>}
                 仅凭来源地无法判断有效保护地或完整同族布局。</p>}
-              {perspective==="branches"&&reviews.length>0&&<details className="pc-box">
-                <summary>待复核记录 · {reviews.length} 件</summary>
-                <DataTable headings={["申请号","待复核原因"]} rows={reviews.map(r=>[
-                  <button className="pc-link" key={r.application_id} onClick={()=>setSelectedPatent({application_id:r.application_id,source_kind:"analysis",source_id:analysis.analysis_id})}>
-                    {r.application_number||"核对原文"}</button>,(r.descriptions||r.reasons||[]).join("、")])}/>
-              </details>}
+              {perspective==="branches"&&reviews.length>0&&<ReviewRecords key={analysis.analysis_id} records={reviews}
+                open={applicationId=>setSelectedPatent({application_id:applicationId,source_kind:"analysis",source_id:analysis.analysis_id})} />}
               {!!wrapper?.evidence_ids?.length&&<Evidence ids={wrapper.evidence_ids}/>}
             </>}
           </>}
@@ -250,6 +247,25 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
           patent: null, version: null, diff: null, anchor: null, message: null });
       }} />}
   </section>;
+}
+function ReviewRecords({ records, open }: { records: Json[]; open: (applicationId: string) => void }) {
+  const pageSize = 100;
+  const [page, setPage] = useState(0);
+  const pageCount = Math.ceil(records.length / pageSize);
+  const current = Math.min(page, pageCount - 1);
+  return <details className="pc-box">
+    <summary>待复核记录 · {records.length} 件</summary>
+    <DataTable headings={["申请号", "待复核原因"]} rows={records.slice(current * pageSize, (current + 1) * pageSize).map(record => [
+      <button className="pc-link" key={record.application_id} onClick={() => open(record.application_id)}>{record.application_number || "核对原文"}</button>,
+      (record.descriptions || record.reasons || []).join("、")])} />
+    {pageCount > 1 && <div className="pc-between pc-pager">
+      <button className="pc-link" disabled={current === 0} onClick={() => setPage(current - 1)}>上一页</button>
+      <label>第 <select aria-label="待复核记录页码" value={current} onChange={event => setPage(Number(event.target.value))}>
+        {Array.from({ length: pageCount }, (_, index) => <option key={index} value={index}>{index + 1}</option>)}
+      </select> / {pageCount} 页</label>
+      <button className="pc-link" disabled={current + 1 === pageCount} onClick={() => setPage(current + 1)}>下一页</button>
+    </div>}
+  </details>;
 }
 function DirectionEvidence({ item, open }: { item: Json; open: (id: string, directionId: string) => void }) {
   if (!item.id || item.basis === "mock" || item.provenance?.kind === "mock") return null;
@@ -275,10 +291,10 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
   const {data:indexes,error:indexError} = useApi<Page>("/api/exploration/versions");
   const [confirm,setConfirm] = useState(false);
   const [view,setView] = useState(project.dataset_version_id ? "filter" : "versions");
-  const { data: datasets } = useApi<Page>("/api/datasets?limit=200", 6000); const { data: materials } = useApi<Page>(`/api/projects/${project.id}/materials?limit=200`, 5000);
+  const { data: datasets } = useApi<Page>("/api/datasets?limit=200", datasetInterval); const { data: materials } = useApi<Page>(`/api/projects/${project.id}/materials?limit=200`, materialInterval);
   const [selection, setSelection] = useState(project.dataset_version_id || ""); const [error, setError] = useState<unknown>(); const [run, setRun] = useState<string>(); const [merge, setMerge] = useState(false); const fileInput = useRef<HTMLInputElement>(null); const track = useStore(s => s.track);
   const versions = (datasets?.items || []).flatMap(dataset => (dataset.versions || []).map((version: Json) => ({ ...version, dataset_id: dataset.id, dataset_name: dataset.name })));
-  const selected = versions.find(version => version.id === selection); const { data: quality } = useApi(selected ? `/api/datasets/${selected.dataset_id}/quality?dataset_version_id=${selected.id}` : null, 6000);
+  const selected = versions.find(version => version.id === selection); const { data: quality } = useApi<Json>(selected ? `/api/datasets/${selected.dataset_id}/quality?dataset_version_id=${selected.id}` : null, qualityInterval);
   const source = indexes?.items.find(v=>v.id===selection);
   const active = versions.find(v=>v.id===project.dataset_version_id);
   const info = quality?.quality||selected?.quality;
