@@ -204,7 +204,7 @@ export default function Workspace() {
     if (changes.view !== undefined && changes.view !== view) { next.delete("message"); next.delete("anchor"); }
     if ((changes.project !== undefined && changes.project !== projectId) || (changes.research !== undefined && changes.research !== query.get("research")) ||
         (changes.tab && !["search", "topic", "evolution", "subjects"].includes(changes.tab))) {
-      for (const key of ["set", "classId", "dim", "group", "year", "within", "pg", "job", "focusId", "sourceTab", "searchScope", "exploratory"]) next.delete(key);
+      for (const key of ["set", "classId", "dim", "group", "year", "within", "pg", "job", "focusId", "sourceTab", "searchScope", "searchDataset", "exploratory"]) next.delete(key);
     }
     Object.entries(changes).forEach(([key, val]) => val === null ? next.delete(key) : next.set(key, val));
     if (switcher.current) switcher.current.open = false;
@@ -248,12 +248,12 @@ export default function Workspace() {
   const openSection = (tab: string) => {
     if(tab==="search"){
       navigate({view:"workbench",research:researchId||null,tab,analysis:null,analysis_id:null,version:null,diff:null,
-        set:null,classId:null,dim:null,group:null,year:null,within:null,pg:null,job:null,focusId:null,sourceTab:null,searchScope:"dataset",exploratory:null});
+        set:null,classId:null,dim:null,group:null,year:null,within:null,pg:null,job:null,focusId:null,sourceTab:null,searchScope:"dataset",searchDataset:null,exploratory:null});
       return;
     }
     if(["topic","evolution","subjects"].includes(tab)&&(query.get("tab")==="search"||query.get("exploratory")==="1")){
       navigate({view:"workbench",research:researchId||null,tab,analysis:null,analysis_id:null,version:null,diff:null,
-        set:null,classId:null,dim:null,group:null,year:null,within:null,pg:null,job:null,focusId:null,sourceTab:null,searchScope:null,exploratory:null});
+        set:null,classId:null,dim:null,group:null,year:null,within:null,pg:null,job:null,focusId:null,sourceTab:null,searchScope:null,searchDataset:null,exploratory:null});
       return;
     }
     const subjectChange = (tab === "subjects") !== ["applicants", "countries", "provinces", "cities", "offices"].includes(query.get("dim") || "");

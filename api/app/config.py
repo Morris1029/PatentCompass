@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -16,6 +17,7 @@ class Settings(BaseSettings):
     celery_broker_pool_limit: int = Field(default=10, ge=1)
     storage_root: Path = Path(__file__).resolve().parents[2] / "storage"
     dev_owner_id: str = "local-dev"
+    default_dataset_version_id: UUID | None = None
     dispatch_interval: float = 2
     dispatch_max_inflight: int = Field(default=0, ge=0)
     dispatch_retry_seconds: int = Field(default=30, ge=1)

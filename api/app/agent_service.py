@@ -223,7 +223,9 @@ def _execute(session, name, request):
         return {"items": items, "next_offset": request.offset + request.limit if len(rows) > request.limit else None}
     if name == "create_agent_project":
         from app.data_service import validate_scope
-        project = Project(owner_id=get_settings().dev_owner_id, name=request.name)
+        from app.exploration import default_dataset_version
+        owner = get_settings().dev_owner_id
+        project = Project(owner_id=owner, name=request.name, dataset_version_id=default_dataset_version(session, owner))
         session.add(project)
         session.flush()
         scope = ScopeVersion(project_id=project.id, number=1, confirmed=False, content=validate_scope(dict(request.scope)))
@@ -295,9 +297,11 @@ def _execute(session, name, request):
         run.scope_version_id, run.dataset_version_ids = context["scope_version_id"], list(context["dataset_version_ids"])
         return {"run_id": run.id, "status": run.status}
     if name == "bind_agent_dataset":
+        from app.exploration import require_dataset_binding_scope
         version = owned(session, DatasetVersion, request.dataset_version_id)
         if version.status != "ready":
             raise AppError(409, "DATASET_NOT_READY", "数据尚未就绪")
+        require_dataset_binding_scope(session, context["scope_version_id"], version.id)
         if research:
             research_service.set_context(session, research, dataset_ids=[version.id], analysis_id=None)
         else:

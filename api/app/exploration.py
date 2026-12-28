@@ -4,7 +4,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Text, cast, func, select
+from sqlalchemy import Text, cast, false, func, select
 
 from app.config import get_settings
 from app.data_service import _filtered_statement, embedding_index_condition as index_condition, search_patents, validate_scope
@@ -63,6 +63,20 @@ def context(project, research):
     return project.dataset_version_id, project.scope_version_id
 
 
+def default_dataset_version(session, owner_id):
+    configured = get_settings().default_dataset_version_id
+    if configured:
+        return session.scalar(select(DatasetVersion.id).join(Dataset).where(
+            DatasetVersion.id == str(configured), DatasetVersion.status == "ready", Dataset.owner_id == owner_id))
+    return None
+
+
+def search_version(session, project, current, search_scope, requested):
+    if search_scope == "dataset":
+        return str(requested) if requested else current or default_dataset_version(session, project.owner_id)
+    return current
+
+
 def frozen(session, project_id, identifier):
     row = session.get(Evidence, str(identifier))
     if not row or row.project_id != project_id or row.kind != "explore_set":
@@ -75,11 +89,26 @@ def require_current(selection, version, scope):
         raise AppError(409, "SELECTION_CHANGED", "数据或研究范围已切换。仍可回看原集合，请在当前范围重新检索后执行。")
 
 
+def selection_research_version(selection):
+    return selection.get("research_version", selection["version"])
+
+
+def require_selection_context(selection, version, scope):
+    if selection_research_version(selection) != version or selection["scope"] != scope:
+        raise AppError(409, "SELECTION_CHANGED", "数据或研究范围已切换。仍可回看原集合，请在当前范围重新检索后执行。")
+
+
+def require_dataset_binding_scope(session, scope, version):
+    fixed = session.get(ScopeVersion, scope).content.get("fixed_selection")
+    if fixed and fixed["version"] != version:
+        raise AppError(409, "CROSS_DATASET_ADOPTION_REQUIRED", "请先解除固定研究集合，或从检索结果中确认采用新数据库的研究范围")
+
+
 def research_scope_statement(session, project_id, version, scope):
     row = session.get(ScopeVersion, scope)
     if not row or row.project_id != project_id:
         raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
-    return _filtered_statement([version], row.content)
+    return _filtered_statement([version], row.content) if version else select(Patent).where(false())
 
 
 def research_member_ids(session, project_id, version, scope):
@@ -88,6 +117,8 @@ def research_member_ids(session, project_id, version, scope):
 
 
 def require_research_members(session, project_id, selection):
+    if selection_research_version(selection) != selection["version"]:
+        raise AppError(409, "OUTSIDE_RESEARCH_SCOPE", "所选集合来自其他数据库，请先更新研究范围")
     requested = set(selection["ids"])
     statement = research_scope_statement(session, project_id, selection["version"], selection["scope"])
     members = _filtered_statement([selection["version"]], {"application_ids": list(requested)}, statement=statement)
@@ -108,22 +139,26 @@ def analysis_for(session, project_id, identifier, version, scope):
 
 
 def create_selection(session, project, research, body):
-    version, scope = context(project, research)
+    current, scope = context(project, research)
     args = body.model_dump(mode="json")
-    require_current(args, version, scope)
+    version = args["version"]
+    parent = frozen(session, project.id, body.parent) if body.parent else None
+    search_scope = body.search_scope or ("selection" if parent else "research")
+    if (search_scope == "selection") != bool(parent):
+        raise AppError(422, "INVALID_SEARCH_SCOPE", "在当前结果内检索需要指定原集合，其他检索范围不能指定原集合")
+    if args["scope"] != scope or (search_scope == "research" and version != current):
+        raise AppError(409, "SELECTION_CHANGED", "数据或研究范围已切换，请在当前范围重新检索")
+    if parent:
+        require_selection_context(parent, current, scope)
+        require_current(parent, version, scope)
     if owned(session, DatasetVersion, version).status != "ready":
         raise AppError(409, "DATASET_NOT_READY", "请选择就绪的数据版本")
     filters = {k: args[k] for k in ("q", "mode", "applicant", "application_number", "publication_number",
                                     "start", "end", "ipc", "ipc_exact") if args[k] is not None}
     validate_scope({"start": body.start, "end": body.end})
-    parent = frozen(session, project.id, body.parent) if body.parent else None
-    search_scope = body.search_scope or ("selection" if parent else "research")
-    if (search_scope == "selection") != bool(parent):
-        raise AppError(422, "INVALID_SEARCH_SCOPE", "在当前结果内检索需要指定原集合，其他检索范围不能指定原集合")
-    research_statement = research_scope_statement(session, project.id, version, scope)
+    research_statement = research_scope_statement(session, project.id, current, scope)
     research_count = session.scalar(select(func.count()).select_from(research_statement.subquery()))
     if parent:
-        require_current(parent, version, scope)
         filters["application_ids"] = parent["ids"]
         base = _filtered_statement([version], {"application_ids": parent["ids"]})
         base_count = len(parent["ids"])
@@ -169,6 +204,8 @@ def create_selection(session, project, research, body):
                "scope_application_count": research_count, "search_scope": search_scope, "base_count": base_count,
                "analysis_id": args["analysis_id"], "filters": {k: v for k, v in filters.items() if k != "application_ids"},
                "label": body.label or body.q[:200] or body.ipc or "筛选结果"}
+    if version != current:
+        content["research_version"] = current
     if research:
         content["research_id"] = research.id
     if body.chart:
@@ -184,6 +221,7 @@ def create_selection(session, project, research, body):
 
 
 def versions(session):
+    default = default_dataset_version(session, get_settings().dev_owner_id)
     rows = session.execute(select(DatasetVersion.id, Dataset.name, DatasetVersion.source_metadata, func.count(Patent.id),
                                   func.count(Vector.id), func.min(Patent.application_date),
                                   func.max(Patent.application_date))
@@ -191,9 +229,10 @@ def versions(session):
         .join(Patent, Patent.dataset_version_id == DatasetVersion.id)
         .outerjoin(Vector, (Vector.application_id == Patent.id) & index_condition())
         .where(Dataset.owner_id == get_settings().dev_owner_id, DatasetVersion.status == "ready")
-        .group_by(DatasetVersion.id, Dataset.name).order_by(DatasetVersion.created_at.desc()))
-    return [dict(id=v, name=n, total=t, indexed=i, start=a, end=b,
-                 source=meta.get("source"), license=meta.get("license")) for v,n,meta,t,i,a,b in rows]
+        .group_by(DatasetVersion.id, Dataset.name).order_by(DatasetVersion.created_at, DatasetVersion.id))
+    result = [dict(id=v, name=n, total=t, indexed=i, start=a, end=b, default=v == default,
+                   source=meta.get("source"), license=meta.get("license")) for v,n,meta,t,i,a,b in rows]
+    return sorted(result, key=lambda row: not row["default"])
 
 
 def analysis_choices(session, project, research):
@@ -240,14 +279,18 @@ def list_metadata(source):
         Patent.raw_record["演示主题"].astext.label("topic"))
 
 
-def explore(session, project, research, identifier=None, analysis_id=None, search_scope="research", offset=0, limit=None):
+def explore(session, project, research, identifier=None, analysis_id=None, search_scope="research", offset=0, limit=None,
+            search_dataset_version_id=None):
     current, current_scope = context(project, research)
     saved = frozen(session, project.id, identifier) if identifier else {}
-    version, scope = saved.get("version", current), saved.get("scope", current_scope)
+    version = saved["version"] if saved else search_version(session, project, current, search_scope, search_dataset_version_id)
+    scope = saved["scope"] if saved else current_scope
+    snapshot_version = selection_research_version(saved) if saved else current
+    historical = bool(saved and (snapshot_version, scope) != (current, current_scope))
     if not version:
         return {"items": [], "version": None, "search_scope": search_scope, "total_count": 0,
                 "base_count": 0, "dataset_count": 0, "research_count": 0, "research_overlap_count": 0,
-                "scope_application_count": 0}
+                 "scope_application_count": 0, "research_version": current, "cross_dataset": False}
     ready = owned(session, DatasetVersion, version)
     if ready.status != "ready":
         raise AppError(409, "DATASET_NOT_READY", "此数据版本不可用")
@@ -256,7 +299,7 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
         raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
     dataset = _filtered_statement([version], {})
     dataset_count = session.scalar(select(func.count()).select_from(dataset.with_only_columns(Patent.id).subquery()))
-    research_source = _filtered_statement([version], scope_row.content)
+    research_source = research_scope_statement(session, project.id, snapshot_version, scope)
     research_ids = research_source.with_only_columns(Patent.id)
     research_count = session.scalar(select(func.count()).select_from(research_ids.subquery()))
     if saved:
@@ -279,7 +322,7 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
         members = None
         source = dataset
         total_count = base_count = dataset_count
-        research_overlap_count = research_count
+        research_overlap_count = research_count if version == snapshot_version else 0
     else:
         members = research_ids
         source = research_source
@@ -339,7 +382,8 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
             if member:
                 item.update(status=member.status, labels={k: member.assignment.get(k, []) for k in taxonomy})
     return {**{k:v for k,v in saved.items() if k != "ids"}, "items": items, "version": version, "scope": scope,
-            "confirmed": scope_row.confirmed, "historical": (version, scope) != (current, current_scope),
+            "confirmed": scope_row.confirmed, "historical": historical,
+            "research_version": current, "cross_dataset": version != current,
             "analysis_id": active, "taxonomy": taxonomy, "choices": choices, "batch_size": BATCH_SIZE,
             "classification_counts": classification_counts,
             "matched_panel": ready.source_metadata.get("matched_panel"),
@@ -349,12 +393,15 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
             "scope_application_count": research_count}
 
 
-def detail(session, project, research, patent_id, identifier, analysis_id, search_scope="research"):
+def detail(session, project, research, patent_id, identifier, analysis_id, search_scope="research", search_dataset_version_id=None):
     saved = frozen(session, project.id, identifier) if identifier else None
-    version, scope = (saved["version"], saved["scope"]) if saved else context(project, research)
+    current, current_scope = context(project, research)
+    version = saved["version"] if saved else search_version(session, project, current, search_scope, search_dataset_version_id)
+    scope = saved["scope"] if saved else current_scope
+    snapshot_version = selection_research_version(saved) if saved else current
     if not version or owned(session, DatasetVersion, version).status != "ready":
         raise AppError(404, "DATASET_UNAVAILABLE", "此数据版本不可用")
-    research_statement = research_scope_statement(session, project.id, version, scope)
+    research_statement = research_scope_statement(session, project.id, snapshot_version, scope)
     if saved:
         source = _filtered_statement([version], {"application_ids": saved["ids"]})
     elif search_scope == "dataset":

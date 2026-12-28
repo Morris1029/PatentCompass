@@ -34,6 +34,8 @@ class ExploreScopeUpdate(RequestModel):
     expected_scope_version_id: UUID
     operation: Literal["add", "replace", "new"]
     preview: bool = False
+    expected_revision: int | None = Field(None, ge=0)
+    confirmed: bool = False
 
 
 class DatasetBinding(RequestModel):

@@ -9,19 +9,27 @@ from app.config import get_settings
 from app.conversation_study import load_skill, project_task, task_context, tool
 from app.db import session_scope
 from app.errors import AppError
-from app.models import Dataset, DatasetVersion, Message, Project, ScopeVersion, PatentApplication
+from app.models import Message, Project, ScopeVersion, PatentApplication
 from app.strategy_service import strategy_quotes
 
 
 def pin_scope(ctx, route):
     from app.main import update_scope
+    from app.orchestration import ready_dataset_choices, wait_for_input
 
+    pending = None
     with session_scope() as session:
         run = ctx.guard(session)
         scope = session.get(ScopeVersion, ctx.scope_version_id)
         if ctx.payload.get("research_id") or scope.content.get("fixed_selection") or (scope.confirmed and any(scope.content.get(k) for k in ("ipc", "q", "applicant"))):
             return
         question = session.get(Message, run.payload["message_id"]).content
+        project = session.get(Project, ctx.project_id)
+        if not project.dataset_version_id and not exploration.default_dataset_version(session, project.owner_id):
+            choices = ready_dataset_choices(session, project)
+            pending = {"versions": choices, "expected_project_revision": project.revision}
+    if pending:
+        wait_for_input(ctx, "dataset_selection", "请选择本次研究的数据版本", **pending)
     ipc = re.search(r"(?<![A-Z0-9])[A-H]\d{2}[A-Z]\s*\d{1,4}/\d*", question.upper())
     query = route.get("query", {})
     if not ipc:
@@ -42,13 +50,11 @@ def pin_scope(ctx, route):
                 [project.dataset_version_id] if project.dataset_version_id else []):
             raise AppError(409, "AGENT_CONTEXT_CHANGED", "数据或范围已变化，请核对后重试")
         if not project.dataset_version_id:
-            latest = session.scalar(select(DatasetVersion).join(Dataset).where(
-                Dataset.owner_id == project.owner_id, DatasetVersion.status == "ready")
-                .order_by(DatasetVersion.created_at.desc()).limit(1))
-            if not latest:
-                raise AppError(409, "DATASET_REQUIRED", "尚无就绪的专利数据")
-            project.dataset_version_id = latest.id
-            run.dataset_version_ids = [latest.id]
+            default = exploration.default_dataset_version(session, project.owner_id)
+            if not default:
+                raise AppError(409, "DATASET_REQUIRED", "请选择本次研究的数据版本")
+            project.dataset_version_id = default
+            run.dataset_version_ids = [default]
             session.flush()
         version = project.dataset_version_id
         options = {k: query[k] for k in ("start", "end") if query.get(k)}

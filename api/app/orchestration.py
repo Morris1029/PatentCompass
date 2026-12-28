@@ -222,10 +222,14 @@ def _persist_payload(ctx, **values):
 
 
 def ready_dataset_choices(session, project):
-    return [{"id": version.id, "name": dataset.name, "quality": version.quality}
+    from app.exploration import default_dataset_version
+    default = default_dataset_version(session, project.owner_id)
+    result = [{"id": version.id, "name": dataset.name, "quality": version.quality, "default": version.id == default}
             for version, dataset in session.execute(select(DatasetVersion, Dataset).join(
                 Dataset, DatasetVersion.dataset_id == Dataset.id).where(
-                Dataset.owner_id == project.owner_id, DatasetVersion.status == "ready"))]
+                Dataset.owner_id == project.owner_id, DatasetVersion.status == "ready")
+                .order_by(DatasetVersion.created_at, DatasetVersion.id))]
+    return sorted(result, key=lambda version: not version["default"])
 
 
 def _require_scope_confirmation(ctx, changes=None, require_dataset=False):

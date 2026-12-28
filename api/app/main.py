@@ -123,7 +123,7 @@ def revision_metadata(session, value):
 
 
 def update_scope(session, project, expected_id, changes, confirmed, research=None, *, selection=None,
-                 exact_selection=False):
+                 exact_selection=False, dataset_version=None):
     current_id = research.scope_version_id if research else project.scope_version_id
     if current_id != str(expected_id):
         raise AppError(409, "SCOPE_VERSION_CONFLICT", "范围已被更新，请刷新后重试")
@@ -140,21 +140,33 @@ def update_scope(session, project, expected_id, changes, confirmed, research=Non
     session.flush()
     if research:
         from app.research_service import set_context
-        set_context(session, research, scope_id=scope.id, analysis_id=None)
+        changes = {"dataset_ids": [dataset_version]} if dataset_version else {}
+        set_context(session, research, scope_id=scope.id, analysis_id=None, **changes)
     else:
+        if dataset_version:
+            project.dataset_version_id = dataset_version
         project.scope_version_id = scope.id
-        if selection or old.content.get("fixed_selection"):
+        if selection or old.content.get("fixed_selection") or dataset_version:
             project.current_analysis_id = None
         project.revision += 1
     return scope
 
 
 def adopt_explore_scope(session, project, research, body):
-    version, scope_id = exploration.context(project, research)
+    current, scope_id = exploration.context(project, research)
     if scope_id != str(body.expected_scope_version_id):
         raise AppError(409, "SCOPE_VERSION_CONFLICT", "范围已被更新，请刷新后重试")
     selected = exploration.frozen(session, project.id, body.selection_id)
-    exploration.require_current(selected, version, scope_id)
+    exploration.require_selection_context(selected, current, scope_id)
+    version = selected["version"]
+    cross_dataset = version != current
+    revision = research.revision if research else project.revision
+    if (body.expected_revision is not None or cross_dataset) and body.expected_revision != revision:
+        raise AppError(409, "PROJECT_REVISION_CONFLICT", "项目或研究已发生变化，请刷新后重试")
+    if cross_dataset and body.operation == "add":
+        raise AppError(409, "CROSS_DATASET_ADOPTION_REQUIRED", "请将跨库集合设为研究范围或创建新研究")
+    if cross_dataset and not body.preview and not body.confirmed:
+        raise AppError(409, "CROSS_DATASET_CONFIRMATION_REQUIRED", "请确认采用新数据库及所选研究范围")
     selected_ids = set(selected["ids"])
     if not selected_ids:
         raise AppError(422, "EMPTY_SELECTION", "所选集合没有申请")
@@ -164,10 +176,11 @@ def adopt_explore_scope(session, project, research, body):
         PatentApplication.dataset_version_id == version, PatentApplication.id.in_(selected_ids)))
     if available != len(selected_ids):
         raise AppError(409, "INCOMPLETE_SELECTION", "原集合存在不可访问记录")
-    previous = exploration.research_member_ids(session, project.id, version, scope_id)
+    previous = exploration.research_member_ids(session, project.id, current, scope_id)
     members = previous | selected_ids if body.operation == "add" else selected_ids
     result = {"count": len(selected_ids), "previous_count": len(previous), "new_count": len(members),
-              "scope_version_id": scope_id, "research_id": research.id if research else None}
+              "scope_version_id": scope_id, "research_id": research.id if research else None,
+              "previous_version": current, "new_version": version, "cross_dataset": cross_dataset}
     if body.preview or (body.operation == "add" and previous == members and
                         session.get(ScopeVersion, scope_id).confirmed):
         return result
@@ -194,7 +207,7 @@ def adopt_explore_scope(session, project, research, body):
 
     scope = update_scope(session, project, scope_id, {}, True, research,
                          selection={"id": selection_id, "version": version, "count": len(members)},
-                         exact_selection=True)
+                         exact_selection=True, dataset_version=version if cross_dataset else None)
     return {**result, "scope_version_id": scope.id}
 
 
@@ -208,6 +221,7 @@ def select_run_dataset(session, run, project, research, values):
     version = owned(session, DatasetVersion, values.get("dataset_version_id"))
     if version.status != "ready":
         raise AppError(409, "DATASET_NOT_READY", "所选数据版本尚未就绪")
+    exploration.require_dataset_binding_scope(session, research.scope_version_id if research else project.scope_version_id, version.id)
     if research:
         from app.research_service import set_context
         set_context(session, research, dataset_ids=[version.id], analysis_id=None)
@@ -249,7 +263,8 @@ def check_reference(session, project, reference):
 
 
 def create_project_record(session, name, scope):
-    project = Project(owner_id=get_settings().dev_owner_id, name=name)
+    owner = get_settings().dev_owner_id
+    project = Project(owner_id=owner, name=name, dataset_version_id=exploration.default_dataset_version(session, owner))
     session.add(project)
     session.flush()
     version = ScopeVersion(project_id=project.id, number=1, confirmed=False, content=validate_scope(scope))
@@ -622,6 +637,7 @@ def create_app(start_dispatcher=True):
             version = owned(session, DatasetVersion, body.dataset_version_ids[0])
             if version.status != "ready":
                 raise AppError(409, "DATASET_NOT_READY", "数据版本尚未通过质量检查")
+            exploration.require_dataset_binding_scope(session, research.scope_version_id if research else project.scope_version_id, version.id)
             if research:
                 from app.research_service import set_context
                 set_context(session, research, dataset_ids=[version.id], analysis_id=None)
@@ -641,20 +657,20 @@ def create_app(start_dispatcher=True):
     def explore(id: UUID, session: DB, research_id: UUID | None = None, selection_id: UUID | None = None,
                 analysis_id: UUID | None = None, summary_only: bool = False,
                 search_scope: Literal["dataset", "research"] = "research", offset: int = Query(0, ge=0),
-                limit: int | None = Query(None, ge=1, le=500)):
+                limit: int | None = Query(None, ge=1, le=500), search_dataset_version_id: UUID | None = None):
         project = owned(session, Project, id)
         if summary_only:
             return exploration.analysis_choices(session, project, research_for(session, project, research_id))
         return exploration.explore(session, project, research_for(session, project, research_id), selection_id, analysis_id,
-                                   search_scope, offset, limit)
+                                    search_scope, offset, limit, search_dataset_version_id)
 
     @app.get("/api/projects/{id}/explore/{patent_id}", tags=["patents"])
     def explore_detail(id: UUID, patent_id: UUID, session: DB, research_id: UUID | None = None,
                        selection_id: UUID | None = None, analysis_id: UUID | None = None,
-                       search_scope: Literal["dataset", "research"] = "research"):
+                        search_scope: Literal["dataset", "research"] = "research", search_dataset_version_id: UUID | None = None):
         project = owned(session, Project, id)
         return exploration.detail(session, project, research_for(session, project, research_id), patent_id, selection_id,
-                                  analysis_id, search_scope)
+                                   analysis_id, search_scope, search_dataset_version_id)
 
     @app.post("/api/projects/{id}/explore", tags=["patents"])
     def select_patents(id: UUID, body: exploration.Selection, request: Request, response: Response, session: DB):
@@ -675,7 +691,12 @@ def create_app(start_dispatcher=True):
         def action():
             project = owned(session, Project, id, lock=True)
             return adopt_explore_scope(session, project, research_for(session, project, body.research_id), body)
-        return mutate(session, request, response, body.model_dump(mode="json"), action)
+        payload = body.model_dump(mode="json")
+        if body.expected_revision is None:
+            payload.pop("expected_revision")
+        if not body.confirmed:
+            payload.pop("confirmed")
+        return mutate(session, request, response, payload, action)
 
     @app.get("/api/projects/{id}/patents", response_model=schemas.PatentPage, tags=["patents"])
     def patents(id: UUID, session: DB, q: str = "", applicant: str | None = None, ipc: str | None = None,

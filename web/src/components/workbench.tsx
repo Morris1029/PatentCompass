@@ -310,6 +310,7 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
   const pct = (n:number) => total&&n!=null?Math.round(1000*n/total)/10:null;
   const meters = [["摘要原文",info?.abstract_count],["有效向量",source?.indexed]];
   const scope = project.scope?.content || {};
+  const requiresNewScope = !!scope.fixed_selection&&scope.fixed_selection.version!==selection;
   const scopeLabels: Record<string, string> = {
     goal: "研究目标", industry: "研究领域", need: "研究需求", focus: "关注重点", source_region: "来源地区", coverage: "覆盖说明",
     fixed_selection: "固定集合", q: "关键词", applicant: "申请人", ipc: "IPC 分类", start: "起始申请年", end: "截止申请年",
@@ -323,7 +324,7 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
   const [material, setMaterial] = useState<Json>();
   return <>
     <div className="pc-head"><div><h1>数据与范围</h1><p>核对研究所用的数据版本、字段覆盖与筛选条件。</p></div>
-      <button className="btn primary" disabled={!active} onClick={()=>navigate({tab:"search",set:null,classId:null,searchScope:"research"})}>检索研究范围 →</button>
+      <button className="btn primary" disabled={!active} onClick={()=>navigate({tab:"search",set:null,classId:null,searchScope:"research",searchDataset:null})}>检索研究范围 →</button>
     </div>
     <div className="pc-context"><strong>当前研究　{active?.dataset_name||"尚未选择数据"}</strong>
       {active&&<span>{count?.toLocaleString()??"—"} 件 · {project.scope?.confirmed?"范围已确认":"待确认范围"}</span>}
@@ -362,8 +363,9 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
       <button className="btn secondary" onClick={()=>navigate({tab:"scope"})}>修改范围与目标</button></section>}
     {view==="material"&&<section className="pc-box"><div className="section-head"><div><h2>项目资料</h2><p className="small muted">Word 正文与表格用于需求理解和证据检索，单独保存，不计入专利申请数。</p></div><button className="btn secondary" onClick={() => navigate({ view: "chat" })}>在对话中添加</button></div>{materials?.items.length ? <ul className="plain-list">{materials.items.map(item => <li key={item.id}><button className="text-button" onClick={async () => setMaterial(await api(`/api/materials/${item.id}`))}>▤ {item.file_name || item.name || "Word 资料"}</button><span className="small muted">{item.status === "ready" ? "可引用正文" : item.status} · V{item.version}</span></li>)}</ul> : <Empty title="尚未上传项目资料" />}</section>}
     {confirm&&<Modal title="确认采用数据版本" close={()=>setConfirm(false)}><div className="pc-confirm">
-      <b>{selected?.dataset_name} · {total} 件</b><p>新检索将使用此版本，当前分析需要重新选择。原会话、报告与证据保留原版本。</p>
-      <ErrorNotice error={error}/><button className="btn primary" onClick={bind}>确认采用</button></div></Modal>}
+      <b>{selected?.dataset_name} · {total} 件</b>
+      {requiresNewScope?<><p>当前研究已有固定专利集合。请先进入所选数据库检索，确认所选专利作为新的研究范围。</p><button className="btn primary" onClick={()=>{setConfirm(false);navigate({tab:"search",set:null,classId:null,searchScope:"dataset",searchDataset:selection});}}>前往所选数据库检索</button></>
+        :<><p>研究将采用此版本，当前分析需要重新执行。原会话、报告与证据保留原版本。</p><ErrorNotice error={error}/><button className="btn primary" onClick={bind}>确认采用</button></>}</div></Modal>}
     {material && <Modal title={material.file_name || "项目资料"} close={() => setMaterial(undefined)} wide><a className="text-button" href={material.download_url || `/api/files/${material.file_id}`}>下载原文件</a>{(material.blocks || []).map((block: Json) => <section key={block.id} className="material-block"><span className="label">{describe(block.location)}</span><p className="whitespace">{block.text}</p></section>)}</Modal>}
   </>;
 }
