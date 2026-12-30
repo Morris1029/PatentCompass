@@ -278,11 +278,15 @@ def check_case(prose, citations, facts):
 
 
 def check_action(prose):
-    if not all(re.search(part, prose) for part in (
+    criteria = (
             r"团队|负责人|人员|工程师|部门|研究员|分析师|小组|组[应需先负制开牵提复交整收]|由.{1,14}(?:负责|牵头|完成|组织|核查)",
             r"交付|记录|清单|报告|数据集|对照表|矩阵|台账|清册|文档|明细|样本库|原型|样机|输出|形成|提交",
-            r"停止|暂停|暂缓|终止|搁置|退出|放弃|改判|转向|变更|调整|否决|推迟|再决定|转为|才(?:可|能|进入|继续)")):
-        raise ValueError("行动建议需明确执行团队或负责人、可查验的交付物与停止或改判条件。")
+            r"停止|暂停|暂缓|终止|搁置|退出|放弃|改判|转向|变更|调整|否决|推迟|再决定|转为|才(?:可|能|进入|继续)")
+    guidance = ("缺少执行者，写明由哪个团队或负责人执行", "缺少交付物，写明须提交的清单、对照表或报告",
+                "缺少停止或改判条件，明确写出若出现什么可观察的结果就暂停或调整方案")
+    missing = [tip for pattern, tip in zip(criteria, guidance) if not re.search(pattern, prose)]
+    if missing:
+        raise ValueError("行动建议" + "。".join(missing) + "。")
 
 
 def checked_section(kind, value, facts, records):
@@ -566,7 +570,11 @@ def write_section(ctx, source, outline, section, previous):
             for key, number in keys.items():
                 case = value["cases"][key]
                 sentences = [text(case[k], 180).rstrip("。") + "。" for k in ("point", "fact", "test")]
-                quotes[key] = {"number": number, "quote": case["quote"]}
+                quote = case["quote"]
+                allowed = list(data["records"][key]["abstract"]) or [0]
+                if str(quote).isdecimal() and int(quote) not in allowed and int(quote) != 0:
+                    raise ValueError(f"{key}.quote 请从 {allowed} 选择该申请的片段键，勿引用原文内部的步骤编号。")
+                quotes[key] = {"number": number, "quote": quote}
                 if key == "S1" and kind == "decision":
                     # The cover, chat receipt and targeted edit all use the same linked paragraph.
                     conclusion = conclusion.rstrip("。") + "。" + sentences.pop(1)
@@ -589,17 +597,18 @@ def write_section(ctx, source, outline, section, previous):
         return result
 
     if keys:
-        example = {k: {"point": "判断", "fact": "该摘要实际说明的机制", "quote": 1, "test": "待核条件与核查办法"} for k in keys}
+        example = {k: {"point": "判断", "fact": "该摘要实际说明的机制",
+                       "quote": next(iter(data["records"][k]["abstract"]), 0), "test": "待核条件与核查办法"} for k in keys}
         schema = json.dumps({"cases": example, "conclusion": "本节小结或建议"}, ensure_ascii=False)
         format_instruction = (
             f'只使用 records 为每个案例各写一段。严格返回以下结构，保留所有字段名。{schema}。'
             '逐个填写实际提供的键。每个字段一两句完整中文。point 要能独立成立。fact 只说对应摘要明确写出的对象和动作。'
-            'quote 只选该 abstract 中最能支持 fact 的片段编号。没有摘要才用标题 0。'
+            'quote 只填该案例 abstract 对象的键，选最能支持 fact 的片段。原文中的步骤序号不是片段键。没有摘要才用标题 0。'
             'test 是条件、假设或检验方法。每例共 100 到 160 字。不要交叉归因。'
             'conclusion 单独用 90 至 150 字说明决策或验证计划，不再复述个案或补充其他事实。')
     else:
         format_instruction = ('返回 {"steps":["一段具体行动","另一段行动","决策条件"]}。每段约 100 字。'
-                              '只有行动计划，不添加历史判断。没有具体案例时写清为什么应补证及如何核实。')
+                              '明确写出负责团队、须提交的具体交付物，以及触发暂停或调整的条件。只有行动计划，不添加历史判断。没有具体案例时写清为什么应补证及如何核实。')
     focus = FOCUS[kind]
     if topic == "choice" and kind in {"comparison", "landscape"}:
         if previous.get("decision"):

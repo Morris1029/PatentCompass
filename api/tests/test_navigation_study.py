@@ -386,6 +386,35 @@ def test_writer_uses_local_source_keys_and_repairs_only_invalid_content(monkeypa
     assert result[0]["evidence"] == [{"number": "WO2018CN101201", "field": "abstract", "quote": row["abstract"]}]
 
 
+def test_action_repair_only_requests_missing_criterion():
+    with pytest.raises(ValueError, match="缺少停止") as error:
+        writer.check_action("研发团队负责复核洗涤效果，并提交对照表。")
+    assert "缺少执行" not in str(error.value)
+    writer.check_action("研发团队负责复核洗涤效果，并提交对照表。若出现漏水，暂停试验。")
+
+
+def test_report_corrects_step_numbers_using_visible_case_and_fragment_keys(monkeypatch):
+    from types import SimpleNamespace
+    abstract = "一种行为识别方法，包括以下步骤：(1)读取视频；(2)提取时空特征；(3)输出分类。"
+    source = {"user_brief": "比较图像增强与特征融合", "prior_questions": [],
+              "facts": {"total": 96, "query": {}, "applicants": {}},
+              "records": {"CN202310717800.4": {"title": "行为识别", "abstract": abstract}}}
+    requests = []
+
+    def answer(messages):
+        requests.append(messages)
+        case = {"point": "该方法适用于视频中的行为识别。", "fact": "该申请从视频提取时空特征。",
+                "test": "应使用相同视频核对分类结果。请将训练过程和验证过程分开记录，检查拍摄角度和识别时延是否影响识别结果。", "quote": 2 if len(requests) == 1 else 1}
+        return {"content": json.dumps({"cases": {"S1": case}, "conclusion": "需查明训练样本的来源和规模。建议在同一场景、同一标注规则下复测，记录遮挡条件与失败片段，再决定是否进入下一轮验证。单条申请只能支撑方法的存在，不能由此推断实际准确率和技术路线的市场表现。"})}
+
+    monkeypatch.setattr(writer.model_provider, "chat", answer)
+    ctx = SimpleNamespace(emit=lambda *a: None, check_cancelled=lambda: None)
+    result = writer.write_section(ctx, source, {"title": "视觉识别"}, {"id": "landscape", "title": "主体差异"}, {})
+    feedback = requests[1][-1]["content"]
+    assert "S1.quote" in feedback and "[1]" in feedback and "CN202310717800.4" not in feedback
+    assert result[0]["evidence"][0]["quote"] == abstract
+
+
 def test_visual_control_does_not_establish_a_landing_application():
     row = [{"title": "UAV", "abstract": "The flight path changes when an obstacle enters the radar coverage."}]
     with pytest.raises(ValueError, match="相邻"):
