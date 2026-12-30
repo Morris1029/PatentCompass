@@ -226,9 +226,14 @@ def extract_records(records, generate_callable):
 
 def _group_large_dimension(dimension, ids, request):
     # Separate naming from assignment so the model never has to transcribe hundreds of IDs in one reply.
-    names = request({"mode": "design", "dimension": dimension, "labels": list(ids.values())}).get("themes")
-    if (not isinstance(names, list) or not 1 <= len(names) <= 20 or
-            any(not isinstance(n, str) or not n.strip() for n in names)):
+    design = {"mode": "design", "dimension": dimension, "labels": list(ids.values())}
+    for hint in ("", "\n上次主题列表未通过校验。请重新生成 16 个不重复的中文主题，themes 只含名称字符串，不得超过 20 个。"):
+        names = request(design, hint).get("themes")
+        if (isinstance(names, list) and 1 <= len(names) <= 20
+                and all(isinstance(n, str) and n.strip() for n in names)
+                and len({n.strip() for n in names}) == len(names)):
+            break
+    else:
         raise CapabilityError(502, "TAXONOMY_INVALID", "分类体系缺少可用主题")
     themes = {f"t{i}": name.strip() for i, name in enumerate(names)}
     members = {key: [] for key in themes}

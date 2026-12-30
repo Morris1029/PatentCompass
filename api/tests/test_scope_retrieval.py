@@ -202,7 +202,7 @@ def test_title_synonym_precedes_abstract_alias(db_session, dataset, question, te
 
 
 def test_related_terms_exclude_analysis_tasks_and_duplicate_aliases():
-    concepts = ["UAV", "flight control", "semantic classification", "patent landscape",
+    concepts = ["UAV", "fl ight control", "semantic classification", "patent landscape",
                 "competitor analysis", "技术发展趋势", "Flight Control"]
     plan = search.plan_search("研究无人机技术发展趋势", {"query": {"concepts": concepts}})
     assert plan["related"] == ["flight control"]

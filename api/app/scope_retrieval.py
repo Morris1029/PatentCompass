@@ -184,7 +184,7 @@ def plan_search(question: str, route: dict | None = None, filters: dict | None =
     if groups and groups == original_groups:
         seen = {term.casefold() for term in terms}
         for term in query.get("concepts", []):
-            term = term.strip()
+            term = re.sub(r"\bfl\s+ight\b", "flight", term.strip(), flags=re.I)
             if not term or term.casefold() in seen or OBJECTIVE.search(term) or ANALYSIS_TASK.search(term):
                 continue
             seen.add(term.casefold())
