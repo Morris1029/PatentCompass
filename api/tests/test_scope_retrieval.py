@@ -120,6 +120,19 @@ def test_topic_survives_command_words(question, subject):
     assert search.plan_search(question)["filters"]["q"].split(" OR ")[0] == subject
 
 
+def test_report_audience_and_parallel_paths_are_not_required_keywords():
+    question = "为研发团队生成一份视觉识别专利导航报告，比较图像增强与特征融合两条路线。"
+    plan = search.plan_search(question, {"industry": "计算机视觉", "goal": question})
+    assert plan["industry"] == "视觉识别"
+    assert plan["groups"] == [["视觉识别", "visual recognition", "image recognition"]]
+    assert [g[0] for g in plan["branches"]] == ["图像增强", "特征融合"]
+    assert "研发团队" not in plan["boundary"] and "比较" not in plan["boundary"]
+    assert search.plan_search("请为产品团队撰写一份洗碗机专利导航报告")["industry"] == "洗碗机"
+    assert search.plan_search("为研发团队生成一份专利导航报告")["clarification"]
+    assert search.plan_search("请帮我" + question)["industry"] == "视觉识别"
+    assert search.plan_search("请只研究无人机飞行技术，不要扩大范围")["groups"][1] == ["飞行", "flight", "flying"]
+
+
 def test_plan_separates_intent_and_hard_constraints():
     plan = search.plan_search("帮我研究无人机自主降落技术的发展趋势和主要竞争企业。",
                               {"industry": "无人机", "query": {"concepts": ["drone landing"]}})

@@ -15,7 +15,7 @@ from app.models import (Conversation, Dataset, DatasetVersion, Evidence, Message
                         PatentApplication, Project, ResearchVersion, ScopeVersion, new_id)
 from app.resource_service import owned
 from app.scope_members import scope_ids, selection_hash
-from app.scope_retrieval import is_scope_change, plan_search, retrieve, screen_candidates
+from app.scope_retrieval import is_scope_change, plan_search, retrieve, screen_candidates, suggestions, supplement
 
 
 FILTERS = {"q", "ipc", "applicant", "start", "end", "application_start", "application_end", "exclude"}
@@ -55,7 +55,7 @@ def candidates(session, run, request_id, status, offset, limit):
 def _plan(question, route, draft, edit, change):
     if edit:
         draft = edit["scope"]
-        if "q" not in draft:
+        if not edit.get("recover") and "q" not in draft:
             question = draft.get("industry") or ""
             route = {**route, "query": {}}
     filters = {k: v for k, v in draft.items() if k in FILTERS and (edit or v)}
@@ -65,9 +65,63 @@ def _plan(question, route, draft, edit, change):
         plan["industry"] = draft["industry"]
     if plan.get("clarification") and not plan.get("groups") and not draft.get("industry"):
         plan["industry"] = ""
-    if edit:
+    if edit and not edit.get("recover"):
         plan.update({k: draft[k] for k in ("industry", "goal") if draft.get(k)})
+        plan["boundary"] = filters.get("q") or plan["industry"]
+        plan["strict"] = True
     return plan
+
+
+def _search(ctx, version, plan, question, within_ids):
+    """Run at most two additional searches. Only the final preview can be adopted."""
+    if plan["clarification"]:
+        return plan, {"items": [], "method": {}}
+    attempts = []
+    original = plan["industry"]
+    prior = None
+    for stage in ("initial", "synonyms", "broaden"):
+        ctx.check_cancelled()
+        if stage == "synonyms":
+            extra = supplement(ctx, plan)
+            if extra is None:
+                method.update(fallback_code="MODEL_SYNONYMS_UNAVAILABLE", fallback_reason="同义词补检暂不可用，请重新检索。")
+                break
+            if not extra:
+                continue
+            plan = {**plan, "related": [*plan["related"], *extra]}
+            prior = {item["id"]: item for item in result["items"]}
+        if stage == "broaden":
+            if not plan["parent"] or within_ids is not None:
+                break
+            limits = {k: v for k, v in plan["filters"].items() if k != "q"}
+            broader = plan_search(plan["parent"], filters=limits)
+            if not broader["groups"] or broader["clarification"] or broader["groups"] == plan["groups"]:
+                break
+            plan = {**broader, "goal": plan["goal"], "branches": plan["branches"]}
+            prior = None
+        with session_scope() as session:
+            result = retrieve(session, version, plan, within_ids=within_ids, prior=prior)
+        screen_candidates(ctx, plan, result)
+        method = result["method"]
+        if prior and attempts[0]["screened"]:
+            method["screened"] = method.get("screened", 0) + attempts[0]["screened"]
+            method.setdefault("screen_added", 0)
+            method.setdefault("screen_fallback", 0)
+        counts = method["counts"]
+        attempts.append({"stage": stage, "strategy": method["strategy"], "candidates": len(result["items"]),
+                         "included": counts["include"], "screened": method.get("screened", 0)})
+        if (counts["include"] or not counts["fields"] or not plan["groups"] or method.get("screen_fallback")
+                or method.get("fallback_code") not in (None, "MODEL_NOT_CONFIGURED") or plan["strict"]):
+            break
+    method["attempts"] = attempts
+    method["original_topic"] = original
+    if attempts[-1]["stage"] == "broaden":
+        method["broadened_to"] = plan["industry"]
+    if method.get("broadened_to") or plan["branches"]:
+        method["original_request"] = question[:1000]
+    if plan["branches"]:
+        method["branches"] = [group[0] for group in plan["branches"]]
+    return plan, result
 
 
 def ensure_scope(ctx, route=None, changes=None):
@@ -118,11 +172,10 @@ def ensure_scope(ctx, route=None, changes=None):
         total = session.scalar(select(func.count()).select_from(PatentApplication).where(
             PatentApplication.dataset_version_id == version))
         clarification = plan.get("clarification")
-        result = ({"items": [], "method": {}} if clarification else
-                  retrieve(session, version, plan, within_ids=sorted(previous) if within else None))
-    screen_candidates(ctx, plan, result)
+    within_ids = sorted(previous) if within else None
+    plan, result = _search(ctx, version, plan, question, within_ids)
     with session_scope() as session:
-        items = [{**{k: item[k] for k in ("id", "status", "sources", "reason")},
+        items = [{**{k: item[k] for k in ("id", "status", "sources", "reason", "branches") if k in item},
                   "in_research": item["id"] in previous} for item in result["items"]]
         method = result["method"]
         counts = Counter(item["status"] for item in items)
@@ -140,11 +193,18 @@ def ensure_scope(ctx, route=None, changes=None):
                 allowed.append("add")
         operation = "add" if change == "add" and "add" in allowed else (
             "new" if previous and change == "replace" else "replace")
+        broadened = bool(method.get("broadened_to"))
+        retry = bool(method.get("screen_fallback") or method.get("fallback_code") not in (None, "MODEL_NOT_CONFIGURED"))
+        alternatives = []
+        if not retry and counts["include"] <= 3 and not plan["whole"]:
+            alternatives = suggestions(session, version, plan, within_ids)
         notes = [s for s in (method.get("fallback_reason"),
                  "混合检索取排名前 500 件，相似不一定相关。关键词及字段命中完整保留。" if method.get("truncated") else None,
-                 f"智能体已判断 {method['screened']} 件边界候选，补充纳入 {method['screen_added']} 件。只需确认最终范围。" if method.get("screened") else None,
+                 f"智能体已判断 {method['screened']} 件边界候选，补充纳入 {method['screen_added']} 件。" if method.get("screened") else None,
                  f"{method['screen_fallback']} 件模型判断未完成，规则证据不足，暂不纳入。可重新检索。" if method.get("screen_fallback") else None,
-                 "未找到可直接纳入的申请，请调整检索条件或从清单中选择。" if not counts["include"] and not clarification else None)
+                 "已补检同义表达和译名。" if any(a["stage"] == "synonyms" for a in method.get("attempts", [])) else None,
+                 "样本较少，趋势和主体排名仅供参考。" if 0 < counts["include"] <= 3 else None,
+                 "限定条件下未找到可纳入的专利。可调整条件或切换检索库。" if not counts["include"] and not clarification and not retry else None)
                  if s]
         request = {"kind": "scope_proposal", "id": new_id(), "prompt": "确认研究范围",
                    "preview_id": preview.id, "preview_sha256": _digest(content),
@@ -154,6 +214,8 @@ def ensure_scope(ctx, route=None, changes=None):
                    "dataset_count": total, "versions": [{"id": v["id"], "name": v["name"]} for v in versions],
                    "operation": operation, "allowed_operations": allowed, "whole": bool(plan.get("whole")),
                    "strategy": method.get("strategy", ""), "notes": notes, "clarification": clarification,
+                   "original_topic": method.get("original_topic"), "broadened": broadened,
+                   "attempts": method.get("attempts", []), "suggestions": alternatives, "retry_search": retry,
                    "before_count": len(previous) or None, "candidate_count": len(items), "within_scope": within,
                    "overlap_count": sum(r["in_research"] and r["status"] == "include" for r in items),
                    **{k + "_count": counts[k] for k in STATUSES}}
@@ -192,6 +254,16 @@ def submit(session, project, research, run, body):
     revision = research.revision if research else project.revision
     if request["research_id"] != (research.id if research else None):
         raise AppError(409, "RESEARCH_CONTEXT_CONFLICT", "请重新核对研究归属")
+    if values.get("recover") is True:
+        if request["include_count"] and not request.get("retry_search"):
+            raise AppError(409, "SCOPE_RETRY_UNAVAILABLE", "请使用调整检索策略重新检索")
+        if scope_id != request["expected_scope_version_id"] or revision != request["expected_revision"]:
+            raise AppError(409, "SCOPE_VERSION_CONFLICT", "研究范围已变化，请重新检索")
+        if not run.payload.get("scope_requery") and run.payload.get("message_id"):
+            limits = {k: v for k, v in request["scope"].items() if k in FILTERS and k != "q"}
+            run.payload = {**run.payload, "scope_requery": {"scope": limits, "recover": True,
+                                                             "dataset_version_id": request["dataset_version_id"]}}
+        return {}
     if values.get("requery") is True:
         _requery(session, run, values, current, scope_id)
         return {}
@@ -225,6 +297,9 @@ def submit(session, project, research, run, body):
     method = {**preview["method"], "preview_id": request["preview_id"], "dataset_count": request["dataset_count"],
               "manual_changes": len(overrides),
               **{k + "_count": counts[k] for k in STATUSES}}
+    if method.get("branches"):
+        method["branch_counts"] = {name: sum(states[row["id"]] == "include" and name in row.get("branches", [])
+                                             for row in preview["items"]) for name in method["branches"]}
     adopted = adopt_explore_scope(session, project, research, schemas.ExploreScopeUpdate(
         selection_id=selection["id"], expected_scope_version_id=scope_id, expected_revision=revision,
         operation=operation, confirmed=True, confirm_all=values.get("confirm_all") is True),

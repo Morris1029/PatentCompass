@@ -7,7 +7,7 @@ const labels = { include: "拟纳入", review: "待复核", exclude: "拟排除"
 type Status = keyof typeof labels;
 const sourceLabels: Record<string, string> = { keywords: "关键词", related: "相邻表达", hybrid: "混合检索", ipc: "IPC", fields: "字段" };
 const fields = { industry: "研究主题", goal: "研究目标", q: "关键词", exclude: "排除词（多项用 OR 分隔）", applicant: "申请人", ipc: "IPC 分类号", start: "起始申请年", end: "截止申请年" };
-type Candidate = { id: string; application_number: string; application_date?: string; title: string; reason: string; sources: string[]; status: Status; in_research: boolean };
+type Candidate = { id: string; application_number: string; application_date?: string; title: string; reason: string; branches?: string[]; sources: string[]; status: Status; in_research: boolean };
 type Change = { initial: Status; status: Status; overlap: boolean };
 const count = (n: number) => n.toLocaleString("zh-CN") + " 件";
 const limit = 25;
@@ -56,6 +56,10 @@ export default function ScopeProposal({ runId, request, context, busy, submit, c
       [key, key === "start" || key === "end" ? Number(scope[key]) || null : (scope[key] || "").trim()]));
     submit({ requery: true, scope: filters, dataset_version_id: dataset, expected_revision: context.revision });
   };
+  const suggest = (topic: string) => submit({
+    requery: true, scope: { industry: topic },
+    dataset_version_id: request.dataset_version_id, expected_revision: request.expected_revision,
+  });
   const confirm = () => submit({
     confirmed: true, operation, expected_revision: request.expected_revision, confirm_all: whole && allConfirmed,
     overrides: Object.fromEntries(Object.entries(changes).map(([id, value]) => [id, value.status])),
@@ -67,8 +71,27 @@ export default function ScopeProposal({ runId, request, context, busy, submit, c
     {request.clarification && <p>{request.clarification}</p>}
     {!!request.dataset_name && !editing && <p className="small muted">检索数据库 · {request.dataset_name} · {count(request.dataset_count)}
       {request.within_scope && ` · 仅在已确认的 ${count(request.before_count)} 中筛选`}</p>}
-    {!editing && request.notes?.map((note: string) => <p key={note} className="small muted">{note}</p>)}
-    {!request.clarification && !request.candidate_count && <p className="notice">本次检索命中 0 件。可调整关键词、年份或检索库，当前研究范围保持不变。</p>}
+    {(!editing || !request.candidate_count) && request.notes?.map((note: string) => <p key={note} className="small muted">{note}</p>)}
+    {request.broadened && <p className="notice">
+      「{request.original_topic}」未找到可直接纳入的专利，已扩大到「{request.scope.industry}」。
+      确认后将按扩大后的范围统计，原问题仅作为专题分析。
+    </p>}
+    {request.attempts?.length > 1 && <details className="small muted">
+      <summary>查看检索过程</summary>
+      {request.attempts.map((step: Json) => <p key={step.stage}>
+        {step.stage === "initial" ? "原主题" : step.stage === "synonyms" ? "同义补检" : "扩大主题"} · {step.strategy} · 拟纳入 {count(step.included)}
+      </p>)}
+    </details>}
+    {!request.clarification && !request.candidate_count && !request.retry_search && <p className="notice">当前范围保持不变，可调整关键词、年份或检索库。</p>}
+    {((!request.include_count && !request.clarification) || request.retry_search) &&
+      <button type="button" className="btn primary" disabled={busy || !!stale} onClick={() => submit({ recover: true })}>
+        {request.retry_search ? "重试检索与筛选" : "按原问题重新检索"}
+      </button>}
+    {!!request.suggestions?.length && <div className="proposal-actions">
+      <span className="small muted">可选方向（按标题命中）</span>
+      {request.suggestions.map((item: Json) => <button type="button" className="text-button" key={item.topic}
+        disabled={busy || !!stale} onClick={() => suggest(item.topic)}>检索{item.topic} · {count(item.count)}</button>)}
+    </div>}
     {editing ? <form onSubmit={requery}>
       <div className="form-grid">
         {request.versions?.length > 0 && <label className="form-field">检索数据库
@@ -113,7 +136,7 @@ export default function ScopeProposal({ runId, request, context, busy, submit, c
           <div className="proposal-scroll" key={params.toString()}>
             {data.items.map(row => <article key={row.id}>
               <div><strong>{row.title || "未提供标题"}</strong>
-                <p className="small muted">{[row.application_number, row.application_date, row.sources.map(key => sourceLabels[key] || key).join("、"), row.in_research && "已在范围内"].filter(Boolean).join(" · ")}</p>
+                <p className="small muted">{[row.application_number, row.application_date, ...(row.branches || []), row.sources.map(key => sourceLabels[key] || key).join("、"), row.in_research && "已在范围内"].filter(Boolean).join(" · ")}</p>
                 <p>{row.reason}</p></div>
               <select aria-label={`复核 ${row.application_number}`} disabled={busy} value={changes[row.id]?.status || row.status} onChange={e => revise(row, e.target.value as Status)}>
                 {statuses.map(key => <option key={key} value={key}>{labels[key]}</option>)}
@@ -136,9 +159,9 @@ export default function ScopeProposal({ runId, request, context, busy, submit, c
           确认分析「{request.dataset_name}」全部 {count(next)}，全量分类将逐件处理。</label>
         : <p className="small muted">仅拟纳入的申请会用于后续统计、分类和报告。</p>}
       <div className="proposal-actions">
-        <button className="btn primary" disabled={busy || !!stale || !counts.include || (operation === "add" && !added) || (whole && !allConfirmed)} onClick={confirm}>
-          {busy ? "提交中…" : `确认${operation === "add" ? "追加 " + count(added) : "采用 " + count(next)}并继续研究`}
-        </button>
+        {counts.include > 0 && <button className="btn primary" disabled={busy || !!stale || (operation === "add" && !added) || (whole && !allConfirmed)} onClick={confirm}>
+          {busy ? "提交中…" : `确认${operation === "add" ? "追加 " + count(added) : (request.broadened ? "采用「" + request.scope.industry + "」" : "采用 ") + count(next)}并继续研究`}
+        </button>}
         {cancelButton}
       </div>
     </>}

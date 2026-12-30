@@ -2,7 +2,7 @@
 import { patentCitation } from "@/lib/patent-citation";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { ArrowUp, ChartNoAxesCombined, ChevronDown, ChevronRight, Database, FileText, Folder, GitCompare, Layers, MapPinned, Plus, RefreshCw, Route, ScanSearch, SlidersHorizontal, Users } from "lucide-react";
+import { ArrowUp, ChevronDown, ChevronRight, Database, Drone, Folder, Plus, RefreshCw, SlidersHorizontal, Utensils } from "lucide-react";
 import { CompassMark, ProjectArt, Wave } from "./project-art";
 import { api, ApiError, Json, Page, post, refresh, statusLabel, useApi } from "@/lib/api";
 import { researchLabel } from "@/lib/research";
@@ -21,14 +21,8 @@ const EMPTY_ATTACHMENTS: Attachment[] = [];
 // Keep reading positions in this tab only. A link to a specific message takes priority.
 const readingPositions = new Map<string, number>();
 const examples = [
-  [ScanSearch, "专利检索", "检索复杂光照下的图像增强专利，找出有代表性的技术方案。"],
-  [ChartNoAxesCombined, "技术趋势", "分析视觉识别技术近年的申请趋势，哪些方向值得关注？"],
-  [Users, "竞争分析", "视觉识别领域有哪些主要申请人？他们的技术方向有何不同？"],
-  [FileText, "导航报告", "为研发团队生成一份视觉识别专利导航报告，比较图像增强与特征融合两条路线。"],
-  [GitCompare, "路线对比", "比较图像增强和特征融合，优先验证哪条技术路线？"],
-  [MapPinned, "地域分析", "对比视觉识别专利的申请人来源地与公开局分布。"],
-  [Layers, "技术主题", "按技术方法梳理视觉识别专利，列出每个方向的代表案例。"],
-  [Route, "布局计划", "如何安排低照度图像识别的研发顺序和验收指标？"],
+  [Drone, "无人机", "请开展无人机技术的全流程研究，分析技术发展趋势和主要竞争企业，完成语义分类，生成完整专利导航报告并导出 Word。"],
+  [Utensils, "洗碗机", "请开展洗碗机整机与专用部件技术的全流程研究，分析技术发展趋势和主要竞争企业，完成语义分类，生成完整专利导航报告并导出 Word。"],
 ] as const;
 
 function projectStatus(project: Json) {
@@ -48,7 +42,6 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
   const params = useSearchParams(); const targetMessage = companion ? null : params.get("message"); const located = useRef<string | undefined>(undefined);
   const key = `${project?.id || "welcome"}:${conversationId || "draft"}`;
   const home = !project && !conversationId;
-  const [exampleStart, setExampleStart] = useState(0);
   const [setup, setSetup] = useState<"data" | "word">();
   const draft = useStore(s => s.drafts[key]); const setDraft = useStore(s => s.draft); const track = useStore(s => s.track);
   const suggestedName = Array.from((draft?.content || "").trim().split(/[。！？!?\n]/, 1)[0]).slice(0, 32).join("") || "新研究";
@@ -347,9 +340,8 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
       {!setup && <ErrorNotice error={error} />}
       {composer}
       <div className="chat-ideas" role="group" aria-label="试试这样问">
-        {examples.slice(exampleStart, exampleStart + 4).map(([Icon, label, question]) =>
+        {examples.map(([Icon, label, question]) =>
           <button type="button" key={label} title={question} onClick={() => suggest(question)}><Icon size={17} aria-hidden />{label}</button>)}
-        <button type="button" aria-label="换一组示例" title="换一组示例" onClick={() => setExampleStart(exampleStart ? 0 : 4)}><RefreshCw size={17} aria-hidden /></button>
       </div>
       {!!projects?.length && <section className="chat-recent">
         <div className="chat-recent-head"><h2>继续研究</h2>

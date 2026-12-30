@@ -48,7 +48,7 @@ report 明确要写完整或正式报告。revision 只改文字、标题、选�
 export 导出或下载已有稿，即使选的是旧稿也用 export。history 仅基于报告追问、解释或查看，不切换、不修改。revision 字段指报告版本，初稿用 first，上一版用 previous，修订版或当前版用 current。
 chart 改图，restore 明确恢复覆盖，other 材料、联网、全库语义分类、需澄清的歧义或不支持的任务。请求禁止的操作不可执行。
 样本研究要用中文给出简短 industry 和 goal。query 只给本题条件，literal 仅限用户明确指定的原词/子串，逐个原样写，不扩词。找案例时用 concepts。
-首次专题研究、补检或更换主题时，另给 term_groups，研究对象与必需技术各一组，组首为用户原文中的短语，其余为严格同义词和译名，例如 [["储能系统","energy storage system"],["热管理","thermal management"]]。分析目标不要放入检索词。明确把握的相关 IPC 前缀放入 ipc_hints，仅补检用，不作硬性筛选。
+首次专题研究、补检或更换主题时，另给 term_groups，研究对象与必需技术各一组，组首为用户原文中的短语，其余为严格同义词和译名，例如 [["储能系统","energy storage system"],["热管理","thermal management"]]。研究对象应剔除受众、交付动作与分析目标。需要比较的两条路线属于并列概念，写入 concepts，不得作为必须同时出现的检索条件。明确把握的相关 IPC 前缀放入 ipc_hints，仅补检用，不作硬性筛选。
 concepts 为主题原文检索提供 3–7 个区分度高的英文短语，每个只给英文，不附翻译或“案例”等指令词。包括主题直译、场景与具体技术。词形贴近专利原文。
 applicants 填指定申请人原名，不合并集团。中文简称给英文缩写待核，不推测完整法人名。numbers 填明确的申请号，不放入 literal。
 仅在用户指定申请日且有确定年份时在 query 内给整数 start/end，含首尾；只给下限时省略 end。仅明确沿用时设 persist_years=true。没有年份的“五年”不臆定起止。"""

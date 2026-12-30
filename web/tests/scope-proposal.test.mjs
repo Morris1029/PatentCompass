@@ -101,7 +101,20 @@ test("zero candidates, no included applications and missing subject cannot be co
     assert.equal(button(render(), /确认采用/), undefined);
     assert.ok(render().some(n => n.type === "form"));
   }
-  assert.equal(button(card({ include_count: 0 }).render(), /确认采用/).props.disabled, true);
+  const empty = card({ include_count: 0 });
+  assert.equal(button(empty.render(), /确认采用/), undefined);
+  button(empty.render(), /按原问题重新检索/).props.onClick();
+  assert.equal(empty.submissions[0].recover, true);
+  assert.equal(empty.submissions[0].confirmed, undefined);
+});
+
+test("a wider scope has a distinct confirmation and optional alternatives only start searches", () => {
+  const { render, submissions } = card({ broadened: true, original_topic: "洗碗机烘干", suggestions: [{ topic: "烘干", count: 2 }] });
+  assert.ok(button(render(), /确认采用「洗碗机」23 件/));
+  button(render(), /检索烘干/).props.onClick();
+  assert.equal(submissions[0].requery, true);
+  assert.equal(submissions[0].confirmed, undefined);
+  assert.equal(submissions[0].scope.industry, "烘干");
 });
 
 test("adding overlapping results to cover the database requires explicit full-library confirmation", () => {

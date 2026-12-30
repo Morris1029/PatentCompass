@@ -137,6 +137,20 @@ def _author(ctx, state, draft_id, basis, saved_outline=None):
     _verify_frozen_basis(source["facts"], basis)
     source["research_goal"] = str((basis.get("scope") or {}).get("goal") or "")[:500]
     source["records"] = _small_sample_records(source["records"], basis)
+    method = basis.get("scope", {}).get("fixed_selection", {}).get("method", {})
+    if method.get("broadened_to"):
+        source["user_brief"] += (f"\n确认后的总体是「{method['broadened_to']}」。原主题「{method['original_topic']}」"
+                                 "只作专题讨论。没有直接证据时明确说明，不能把总体数量、趋势当作专题结果。")
+    if branches := method.get("branch_counts"):
+        from app.scope_retrieval import TERMS
+        source["route_cases"] = [
+            [number for number, row in source["records"].items()
+             if any(term.casefold() in (row["title"] + " " + (row.get("abstract") or "")).casefold()
+                    for term in [name, *TERMS.get(name, [])])]
+            for name in branches]
+        source["user_brief"] += ("\n按两条路线分别核对原文。标题或摘要的词面命中为"
+                                 + "、".join(f"{k} {v} 件" for k, v in branches.items())
+                                 + "。仅将明确支撑该路线的个案用于比较，证据不足时要指出缺口，不得强行判优。")
     plans = (basis.get("views", {}).get("roadmap", {}).get("data") or {}).get("items", [])
     if state["route"].get("complete_study"):
         # Read the saved supporting and opposing records even when retrieval terms were in another language.
@@ -145,9 +159,10 @@ def _author(ctx, state, draft_id, basis, saved_outline=None):
         cases = {r["application_id"]: r["content"] for r in basis["evidence"] if r["kind"] == "patent"}
         selected = {cases[k]["application_number"]: cases[k] for k in ids if k in cases}
         source["records"] = {**selected, **source["records"]}
-        source["route_cases"] = [[cases[r["application_id"]]["application_number"]
+        planned_cases = [[cases[r["application_id"]]["application_number"]
                                   for r in plan.get("evidence", []) if r["application_id"] in cases]
                                  for plan in plans[:2] if plan.get("basis") != "mock"]
+        source.setdefault("route_cases", planned_cases)
     source["saved_directions"] = [{k: plan[k] for k in ("title", "goal_fit", "technical_difference", "evidence_gaps")
                                    if plan.get(k)} for plan in plans if plan.get("basis") != "mock"]
     _progress(ctx, state, "outline", 0, "提炼决策问题与检索口径")

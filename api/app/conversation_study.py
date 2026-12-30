@@ -102,8 +102,16 @@ def study_facts(ctx, state):
     query = dict(route.get("query", {}))
     with session_scope() as session:
         prior = previous_query(session, ctx)
-        from app.models import Message
+        from app.models import Message, ScopeVersion
         request = session.get(Message, ctx.payload["message_id"]).content
+        if route["intent"] == "report":
+            scope = session.get(ScopeVersion, ctx.scope_version_id).content
+            method = scope.get("fixed_selection", {}).get("method", {})
+            if method.get("broadened_to") or method.get("branches"):
+                from app.scope_retrieval import TERMS
+                topics = [*method.get("branches", []), scope.get("industry", "")]
+                words = [word for topic in topics for word in [topic, *TERMS.get(topic, [])] if 0 < len(word) <= 200]
+                query["concepts"] = list(dict.fromkeys(words + query.get("concepts", [])))[:12]
     if route.get("persist_years") or ctx.payload.get("scope_adopted") or route["intent"] == "report":
         # The user may have edited the proposal. Only apply the value they confirmed.
         query.pop("start", None)

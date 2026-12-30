@@ -39,6 +39,16 @@ def scope_method(snapshot):
     if not method:
         return ""
     parts = [f"检索库为{method['dataset_name']}（版本 {fixed['version']}，共 {method['dataset_count']} 件）。"]
+    if method.get("original_request"):
+        parts.append(f"原研究问题为“{method['original_request']}”。")
+    if method.get("broadened_to"):
+        parts.append(f"原主题「{method['original_topic']}」没有可直接纳入的申请，"
+                     f"经确认将研究范围扩大到「{method['broadened_to']}」。总体统计不能作为原专题的统计结果。")
+    if branches := method.get("branch_counts"):
+        hits_by_branch = "、".join(f"「{name}」{n} 件" for name, n in branches.items())
+        parts.append(f"本次选入申请中，标题或摘要分别命中{hits_by_branch}，可有重合。词面命中不能证明技术效果。")
+        if not all(branches.values()):
+            parts.append("部分路线缺少直接文字依据，不能据此判定路线优劣。")
     if method.get("strategy"):
         parts.append(f"检索策略为“{method['strategy']}”。")
     filters = method.get("filters") or {}
