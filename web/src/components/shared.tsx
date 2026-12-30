@@ -115,7 +115,8 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
           if (refreshTimer) clearTimeout(refreshTimer);
           refreshTimer = undefined;
           source?.close(); setConnected(false); mutate();
-        } else if (["agent.phase.changed", "plan.ready", "evidence.ready", "activity.updated", "artifact.ready"].includes(event.event_type) && !refreshTimer) {
+        } else if ((["agent.phase.changed", "plan.ready", "evidence.ready", "activity.updated", "artifact.ready"].includes(event.event_type)
+            || event.payload?.step === "recovery") && !refreshTimer) {
           refreshTimer = setTimeout(() => { refreshTimer = undefined; void mutate(); }, 250);
         }
       };
@@ -214,15 +215,23 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
     return labels[key] || (key.includes("extract") ? "提取原文技术要素" : key.includes("classif") ? "归类并保存检查点" : key.includes("batch") ? "批次处理原文" : key.includes("embed") ? "生成语义索引" : key.includes("persist") ? "保存研究成果" : key.includes("model") || key.includes("chat") ? "调用对话模型" : key.includes("search") ? "检索原文证据" : key.includes("report") ? "处理报告内容" : key.includes("rewrite") ? "修订目标正文" : "执行研究步骤");
   };
   const progressEvent = events.filter(event => event.event_type === "report.progress").at(-1);
-  const writing = progressEvent && progressEvent.seq > (run.event_seq || 0) ? progressEvent.payload : run.report_progress;
+  const latest = progressEvent && progressEvent.seq > (run.event_seq || 0) ? progressEvent.payload : undefined;
+  const writing = run.report_progress?.run_id && !latest?.run_id ? run.report_progress : latest || run.report_progress;
+  const saving = writing?.phase === "saving" || writing?.phase === "publishing";
+  const progressTitle = saving
+    ? writing.next_section_title ? `正在保存「${writing.next_section_title}」` : "正在发布完整报告"
+    : writing?.title || "整理报告";
   return wrap(<>
     {draftReply}
     {samples}
-    {chat && writing && run.status === "running" && <div className="draft-progress" role="status">
-      <span>{writing.title || "整理报告"}</span>
+    {chat && writing && ["running", "queued", "failed"].includes(run.status) && <div className="draft-progress" role="status">
+      <span>{run.status === "failed" ? "已保留报告进度" : progressTitle}</span>
       <progress aria-label="导航报告进度" max={writing.total_count || 1} value={writing.completed_count || 0} />
-      <small>{writing.completed_count} / {writing.total_count}</small>
+      <small>{writing.completed_count} / {writing.total_count}{saving ? " 章已保存" : ""}</small>
     </div>}
+    {run.recovery_count > 0 && ["running", "queued"].includes(run.status) && <p className="notice" role="status">
+      工作进程连续中断 {run.recovery_count} 次，{run.status === "queued" ? "等待从检查点恢复" : "正在从检查点恢复"}。连续中断 {run.recovery_limit} 次后停止自动恢复。
+    </p>}
     {!chat && <div className="section-head"><strong>{runTitle}</strong><span className={`status-chip ${run.status}`}>{statusLabel[run.status] || run.status}</span></div>}
     {!chat && (run.steps || []).length > 0 && <details className="task-step-details"><summary className="small muted">{run.steps.filter((step: Json) => step.status === "succeeded").length} / {run.steps.length} 个步骤已完成 · 查看检查点</summary><ol className="task-steps">{run.steps.map((step: Json) => <li key={step.id || step.step_key}><span>{statusLabel[step.status] || step.status}</span>{stepLabel(step.step_key || step.key || "")}</li>)}</ol></details>}
     {chat && results}

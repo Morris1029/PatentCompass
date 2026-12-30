@@ -91,6 +91,21 @@ def test_report_outline_sections_and_publication_run_without_user_confirmation(c
     assert version.content["title"] == "视觉降落技术证据及布局路径研究"
     assert len(version.content["blocks"]) == 123
     assert sum(block["type"] == "chart" for block in version.content["blocks"]) == 1
+    steps = dict(db_session.execute(select(RunStep.key, RunStep.result).where(RunStep.run_id == version.run_id)).all())
+    assert "blocks" not in steps["report_section_evidence"]["content"]
+    assert "content" not in steps["report_candidate"]
+    assert all("selections" not in chart for chart in steps["report_basis"]["charts"])
+    key, chart = next(iter(version.content["assets"].items()))
+    assert chart["version_ref"] and "application_ids" not in chart["provenance"]
+    path = f"/api/reports/{version.report_id}/versions/{version.id}"
+    display = client.get(path + "?view=display").json()["content"]
+    assert display["assets"][key]["option"] == chart["option"]
+    full = client.get(path).json()["content"]
+    assert full["assets"][key]["provenance"]["application_ids"] == report_analysis.patent_ids
+    assert full["assets"][key] == next(b["chart"] for b in full["blocks"] if b["type"] == "chart")
+    assert client.get(path.rsplit("/", 1)[0]).json()["items"][0]["content"] == full
+    assert tool_service.invoke(db_session, "get_report_version", {"request": {
+        "report_version_id": version.id}})["content"] == full
 
 
 def test_sections_resume_idempotently_and_cannot_publish_incomplete_report(db_session, project, report_analysis):
@@ -110,6 +125,7 @@ def test_sections_resume_idempotently_and_cannot_publish_incomplete_report(db_se
 
 
 def test_large_rankings_are_bounded_for_writing_but_frozen_basis_stays_complete(db_session, project, report_analysis):
+    from app.chart_service import report_chart
     from app.report_draft_service import compact_section
     ranking = [{"name": "Applicant " + str(index), "count": 100 - index} for index in range(80)]
     raw = {"facts": {"summary": {"application_count": 520, "applicants": ranking},
@@ -123,6 +139,8 @@ def test_large_rankings_are_bounded_for_writing_but_frozen_basis_stays_complete(
         "returned_groups": 30, "total_groups": 80, "truncated": True}
     assert compact["facts"]["charts"][0]["version_id"] == "fixed-version"
     assert compact["facts"]["charts"][0]["data"]["total_groups"] == 80
+    pinned = report_chart({**raw["facts"]["charts"][0], "data_sha256": "fixed", "provenance": {}})
+    assert pinned["data"] == compact["facts"]["charts"][0]["data"]
     assert "all_rows" not in compact["facts"]["charts"][0]["data"]
     assert compact_section(compact) == compact and raw == frozen
 

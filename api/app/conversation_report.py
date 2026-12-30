@@ -1,7 +1,7 @@
 """Run a local navigation study through existing analysis, draft, revision and export tools."""
 
 import re
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 
 from sqlalchemy import select
 
@@ -212,28 +212,61 @@ def _publish(ctx, state):
         draft = tool(ctx, state, "start_report_draft", key="draft", request=request)
         draft_id = state["draft_id"] = draft["run_id"]
         runtime._save(ctx, state)
+    from app.report_draft_service import _read_step, progress
     with session_scope() as session:
         ctx.guard(session)
         run = session.get(ResearchRun, draft_id)
-        saved = _steps(session, run, "report_")
+        if run.project_id != ctx.project_id or draft_id not in state["children"]:
+            raise AppError(404, "RUN_NOT_FOUND", "报告草稿不属于本轮任务")
         status = run.status
-    if status == "waiting_input":
-        title, directory, body = _author(ctx, state, draft_id, saved["report_basis"], saved.get("report_outline"))
-        if "report_outline" not in saved:
+        receipt = progress(session, run)
+        paused = (run.input_request or {}).get("publication_paused")
+        needs_sections = status == "waiting_input" and (not receipt["sections"] or receipt["next_section_id"])
+        if needs_sections:
+            from app.chart_service import expand_report_chart
+            basis = _read_step(session, run, "report_basis")
+            basis["charts"] = [expand_report_chart(session, run.project_id, chart) for chart in basis["charts"]]
+    if needs_sections:
+        title, directory, body = _author(ctx, state, draft_id, basis, receipt if receipt["sections"] else None)
+        del basis
+        if not receipt["sections"]:
             tool(ctx, state, "submit_report_outline", key="outline",
                  request={"run_id": draft_id, "title": title, "sections": directory})
         for section in directory:
             key = section["id"]
-            if "report_section_" + key not in saved:
+            if key not in receipt["completed_sections"]:
                 tool(ctx, state, "submit_report_section", key="section-" + key,
                      request={"run_id": draft_id, "section_id": key, "nodes": body[key]})
-        tool(ctx, state, "finish_report_draft", key="finish", request={"run_id": draft_id})
-    else:
-        runtime._collect_child(ctx, state, draft_id)
+    if status == "waiting_input":
+        # A paused publication already has a successful finish receipt. A new
+        # manual attempt must transition the same draft back to queued once.
+        key = "finish-" + ctx.run_id if paused else "finish"
+        tool(ctx, state, "finish_report_draft", key=key, request={"run_id": draft_id})
     if not state["artifacts"].get("report_version_id"):
+        _await_publication(ctx, state, draft_id)
+
+
+def _await_publication(ctx, state, draft_id):
+    from app.jobs import execute_run
+    from app.models import utcnow
+    # After a worker loss the parent and child leases can expire on different
+    # ticks. A queued child may need the single worker slot held by its parent.
+    while True:
         with session_scope() as session:
+            ctx.guard(session)
             child = session.get(ResearchRun, draft_id)
+            status = child.status
+            pending_delay = child.dispatch_pending and child.dispatched_at and child.dispatched_at > utcnow()
             error = child.error or {}
+        if status == "succeeded":
+            runtime._collect_child(ctx, state, draft_id)
+            if state["artifacts"].get("report_version_id"):
+                return
+        if status == "queued" and not pending_delay:
+            execute_run(draft_id)
+        elif status in {"running", "queued", "cancelling"}:
+            sleep(1)
+        else:
             raise AppError(409, error.get("code", "REPORT_PUBLICATION_PENDING"), error.get("message", "报告尚未完成发布"))
 
 

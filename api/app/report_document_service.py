@@ -14,11 +14,11 @@ from patentcompass_core.report_document import canonical_content, from_legacy, n
 
 def resolve_document(session, project_id, document, *, base, analysis_id, namespace, allow_new_charts=True):
     document = normalize_document(document, namespace)
-    existing = deepcopy(base.get("assets", {}))
+    existing = base.get("assets", {})
     if base.get("schema_version") != 2 and base.get("blocks"):
         _, existing = from_legacy(base)
     assets, references = {}, {}
-    evidence = {item["id"]: deepcopy(item) for item in base.get("evidence_snapshot", [])}
+    evidence = {item["id"]: item for item in base.get("evidence_snapshot", [])}
     frozen_references = {item["kind"] + ":" + item["source_id"]: item for item in base.get("source_references", [])}
     for node in walk_nodes(document):
         attrs, kind = node.get("attrs", {}), node["type"]
@@ -26,7 +26,7 @@ def resolve_document(session, project_id, document, *, base, analysis_id, namesp
             chart_id, version_id = attrs.get("chart_id"), attrs.get("chart_version_id")
             key = str(chart_id) + ":" + str(version_id)
             if key in existing:
-                asset = deepcopy(existing[key])
+                asset = existing[key]
             else:
                 if not allow_new_charts:
                     raise AppError(409, "CHART_SNAPSHOT_FIXED", "新报告只能使用开始撰写时固定的图表版本")
@@ -98,7 +98,9 @@ def resolve_document(session, project_id, document, *, base, analysis_id, namesp
                     references[key] = {"kind": "patent", "source_id": item["id"], "evidence": deepcopy(item)}
                 references[key]["number"] = len(references)
             attrs["label"] = f"[{references[key]['number']}]"
-    content = canonical_content(document, base=base, assets=assets, namespace=namespace)
+    metadata = {k: v for k, v in base.items() if k not in {
+        "assets", "document", "blocks", "evidence_snapshot", "source_references"}}
+    content = canonical_content(document, base=metadata, assets=assets, namespace=namespace)
     content["source_references"] = list(references.values())
     content["evidence_snapshot"] = list(evidence.values())
     return content

@@ -12,7 +12,7 @@ function savedFilters(chart: Json) {
 function ChartScope({ chart }: { chart: Json }) {
   const filters = savedFilters(chart);
   const labels: Record<string, string> = { q: "关键词", applicant: "申请人", ipc: "IPC", start: "开始年份", end: "结束年份", application_start: "申请日开始", application_end: "申请日结束", application_number: "申请号", publication_number: "公开号", theme_ids: "主题" };
-  const count = Array.isArray(chart.provenance?.application_ids) ? chart.provenance.application_ids.length : undefined;
+  const count = Array.isArray(chart.provenance?.application_ids) ? chart.provenance.application_ids.length : chart.application_count;
   return <div className="coverage-strip"><span>此图表版本：<strong>{count === undefined ? "申请数未记录" : `${count} 条申请`}</strong></span><span>{filters.length ? `已保存的局部筛选：${filters.map(([key, value]) => `${labels[key] || key}＝${key === "theme_ids" && Array.isArray(value) ? value.map(id => chart.data?.all_rows?.find((row: Json) => row.value === id)?.label || "已选主题").join("、") : String(value)}`).join("；")}` : "沿用冻结分析的全部入选申请"}</span></div>;
 }
 
@@ -117,7 +117,7 @@ export function ChartDialog({ id, initial, projectId, close, frozen, onInsert }:
   const [error, setError] = useState<unknown>(); const [run, setRun] = useState<string>();
   const { data: history } = useApi<Page>(`/api/charts/${id}/versions?limit=200`);
   const { data: current } = useApi(`/api/charts/${id}?version_id=${version}`);
-  const chart = frozen && version === initial.version_id ? initial : current || initial;
+  const chart = frozen && !initial.version_ref && version === initial.version_id ? initial : current || initial;
   const [cursors, setCursors] = useState<string[]>([]);
   const displayName = chart.data?.all_rows?.find((row: Json) => row.value === name)?.label || name;
   const { data: drill, error: drillError } = useApi<Page>(name ? `/api/projects/${projectId}/patents?chart_id=${id}&chart_version_id=${version}&dimension_value=${encodeURIComponent(name)}&limit=50${cursors.length ? `&cursor=${encodeURIComponent(cursors.at(-1)!)}` : ""}` : null);

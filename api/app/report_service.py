@@ -69,7 +69,7 @@ def _load_snapshot(ctx):
         return load_snapshot(session, ctx)
 
 
-def load_snapshot(session, ctx):
+def load_snapshot(session, ctx, *, pin_charts=False):
     project = session.get(Project, ctx.project_id)
     if not project:
         raise AppError(404, "PROJECT_NOT_FOUND", "项目不存在")
@@ -93,10 +93,13 @@ def load_snapshot(session, ctx):
                         "file_name": source_file.original_name, "sha256": source_file.sha256,
                         "rule_version": dataset.rule_version, "quality": deepcopy(dataset.quality),
                         "source_metadata": deepcopy(dataset.source_metadata)})
-    from app.chart_service import snapshot as chart_snapshot
-    charts = [chart_snapshot(session, chart) for chart in session.scalars(select(Chart).where(
+    from app.chart_service import report_chart, snapshot as chart_snapshot
+    charts = []
+    for chart in session.scalars(select(Chart).where(
         Chart.analysis_id == analysis.id).options(load_only(Chart.id, Chart.analysis_id, Chart.kind, Chart.version_id))
-        .order_by(Chart.kind, Chart.id))]
+        .order_by(Chart.kind, Chart.id)):
+        frozen = chart_snapshot(session, chart, copy_content=False)
+        charts.append(report_chart(frozen) if pin_charts else frozen)
     # Freeze every original evidence item, but only fetch the patent fields needed to
     # enrich older snapshots. Raw workbook columns and other ORM state are unnecessary.
     selected = set(analysis.patent_ids)
@@ -153,7 +156,7 @@ def load_snapshot(session, ctx):
             years = offices.setdefault(code, {})
             years[str(date.year)] = years.get(str(date.year), 0) + 1
     from app.study_evidence import selection_hash
-    views = deepcopy(analysis.views)
+    views = dict(analysis.views)
     if "technology" in views:
         from app.analysis_read import materialize_semantic_view
         views["technology"] = materialize_semantic_view(session, analysis.id, views["technology"], analysis.dataset_version_ids)
@@ -163,7 +166,7 @@ def load_snapshot(session, ctx):
                      "project_name": project.name, "analysis_id": analysis.id,
                      "analysis_run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
                      "scope": deepcopy(scope.content), "dataset_version_ids": list(analysis.dataset_version_ids),
-                     "summary": deepcopy(analysis.summary), "views": views, "sources": sources,
+                     "summary": analysis.summary, "views": views, "sources": sources,
                      "charts": charts, "evidence": evidence, "representatives": representatives}
 
 
@@ -198,7 +201,13 @@ def _report_target(ctx):
 
 
 def _complete_candidate(ctx, key, candidate):
-    result = {"_report_candidate": ctx.step(key, lambda: deepcopy(candidate))}
+    if ctx.kind == "agent_report":
+        # The immutable sections already checkpoint the entire document. Only the
+        # final version needs the assembled JSON, in the publication transaction.
+        ctx.step(key, lambda: {k: v for k, v in candidate.items() if k != "content"})
+        result = {"_report_candidate": candidate}
+    else:
+        result = {"_report_candidate": ctx.step(key, lambda: deepcopy(candidate))}
     if getattr(ctx, "defer_report_publish", False):
         return result
     with session_scope() as session:
@@ -442,7 +451,12 @@ def export_report(ctx):
             version = session.get(ReportVersion, payload["report_version_id"])
             if not report or report.project_id != ctx.project_id or not version or version.report_id != report.id:
                 raise AppError(404, "REPORT_VERSION_NOT_FOUND", "报告版本不存在")
-            return {"content": deepcopy(version.content), "number": version.number,
+            content = version.content
+            if content.get("schema_version") == 2:
+                content = {key: content[key] for key in ("schema_version", "title", "document", "layout",
+                           "assets", "source_references") if key in content} | {
+                    "source": {"study": version.content.get("source", {}).get("study")}}
+            return {"content": content, "number": version.number,
                     "report_id": report.id, "report_version_id": version.id}
 
     snapshot = ctx.step("export_snapshot", prepare)

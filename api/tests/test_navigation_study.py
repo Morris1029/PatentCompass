@@ -147,6 +147,50 @@ def test_navigation_report_real_services_and_pinned_sources(client, db_session, 
     assert db_session.get(ReportVersion, combined["report_version_id"]).content["title"] == "相机方案评审"
 
 
+@pytest.mark.parametrize("publication", ["paused", "failed", "queued"])
+def test_resume_publication_without_rewriting_or_replaying_finish(client, db_session, source, monkeypatch, publication):
+    from app import report_service
+    from app.errors import AppError
+    from app.models import RunEvent
+
+    director(monkeypatch)
+    run_id = send(client, source.id, "写一份完整导航报告")
+    with monkeypatch.context() as patch:
+        def interrupted(*args, **kwargs):
+            raise AppError(503, "WORKER_RECOVERY_LIMIT", "模拟发布中断")
+
+        patch.setattr(report_service, "_complete_candidate", interrupted)
+        jobs.execute_run(run_id)
+    db_session.expire_all()
+    parent = db_session.get(ResearchRun, run_id)
+    assert parent.status == "failed" and parent.error["code"] == "WORKER_RECOVERY_LIMIT"
+    draft = db_session.get(ResearchRun, parent.payload["agent_runtime"]["draft_id"])
+    if publication == "paused":
+        draft.status = "waiting_input"
+        draft.input_request = {"kind": "agent_report", "internal": True, "publication_paused": True}
+    elif publication == "queued":
+        draft.status, draft.dispatch_pending = "queued", True
+    db_session.flush()
+    progress = client.get(f"/api/runs/{run_id}?view=progress").json()["report_progress"]
+    assert progress["completed_count"] == progress["total_count"] and progress["phase"] == "publishing"
+    assert progress["completed_count"] > 0
+    monkeypatch.setattr(model_provider, "chat", lambda *a, **kw: pytest.fail("replayed model call"))
+    response = client.post(f"/api/runs/{run_id}/retry", json={}, headers={"Idempotency-Key": "resume"})
+    assert response.status_code == 202, response.text
+    retry_id = response.json()["run_id"]
+    jobs.execute_run(retry_id)
+    jobs.execute_run(retry_id)
+    db_session.expire_all()
+    retry = db_session.get(ResearchRun, retry_id)
+    assert retry.status == "succeeded", retry.error
+    version = db_session.get(ReportVersion, retry.result["report_version_id"])
+    assert version.operation_id == draft.id
+    assert not db_session.scalar(select(RunEvent).where(
+        RunEvent.run_id == retry_id, RunEvent.event_type == "model.started"))
+    assert not db_session.scalar(select(RunEvent).where(
+        RunEvent.run_id == retry_id, RunEvent.payload["name"].astext == "submit_report_section"))
+
+
 def test_targeting_only_allows_the_requested_section_and_keeps_freeform_requests():
     from app.conversation_report import _targets
     keys = [f"body-{kind}-{n}" for kind in writer.FOCUS for n in (1, 2)]
@@ -481,6 +525,19 @@ def test_short_editor_patches_replace_only_a_unique_phrase(monkeypatch):
         patch["phrase"] = invalid
         with pytest.raises(ValueError):
             writer.review(None, source, outline, draft)
+    patch.pop("phrase")
+    patch.update(sentence=2, replacement="建议对照实测数据核查负载条件，评估哪些场景需要复测。")
+    edit = writer.review(None, source, outline, draft)["changes"]["decision-1"]
+    assert edit["phrase"] == "根据当前材料确认负载条件，评估哪些场景需要复测。"
+    assert edit["text"] == first["text"].replace(edit["phrase"], patch["replacement"])
+    for invalid in (0, 4, True, 1.5, "2"):
+        patch["sentence"] = invalid
+        with pytest.raises(ValueError):
+            writer.review(None, source, outline, draft)
+    patch["sentence"] = 1
+    repeated = {**first, "text": "建议核对输入参数。" + first["text"]}
+    with pytest.raises(ValueError, match="唯一定位"):
+        writer.review(None, source, outline, {**draft, "decision": [repeated, last]})
 
 
 def test_decision_depends_on_the_original_request_and_the_specific_research_task():
@@ -616,6 +673,7 @@ def test_editor_receives_the_ids_used_in_the_manuscript_and_only_the_cited_recor
     def review(ctx, task, prompt, data, check):
         assert task == "review"
         assert data["manuscript"]["1"]["sources"] == [number]
+        assert "".join(data["manuscript"]["1"]["sentences"].values()) == case["text"]
         assert data["records"] == {number: record}
         return check({"issues": [], "changes": []})
 

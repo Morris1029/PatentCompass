@@ -338,7 +338,13 @@ def _execute(session, name, request, ctx=None):
         return read_analysis(session, str(request.analysis_id), request.view)
     if name in {"get_evidence", "get_report_version"}:
         model, value = (Evidence, request.evidence_id) if name == "get_evidence" else (ReportVersion, request.report_version_id)
-        return record(owned(session, model, value))
+        row = owned(session, model, value)
+        if name == "get_report_version":
+            from app.chart_service import expand_report_content
+            from app.models import Report
+            project_id = session.get(Report, row.report_id).project_id
+            return {**record(row, exclude=("content",)), "content": expand_report_content(session, project_id, row.content)}
+        return record(row)
     if name == "build_chart_options":
         if any(not {"label", "count"} <= set(row) or isinstance(row.get("count"), bool)
                or not isinstance(row.get("count"), (int, float)) or not math.isfinite(row["count"]) for row in request.rows):

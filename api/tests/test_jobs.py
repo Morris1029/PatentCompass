@@ -164,13 +164,18 @@ def test_dispatch_survives_broker_outage_and_later_sends_pending_job(db_session,
 
 def test_dispatch_filters_recently_sent_jobs_before_applying_batch_limit(db_session, project, monkeypatch):
     rows = [jobs.create_run(db_session, "analyze", project) for _ in range(25)]
+    now = utcnow()
     for row in rows[:20]:
-        row.dispatch_pending, row.dispatched_at = False, utcnow()
+        row.created_at = now - timedelta(seconds=1)
+        row.dispatch_pending, row.dispatched_at = False, now
+    # Equal timestamps are ordered by ID. Keep the recently sent jobs first in the queue.
+    for row in rows[20:]:
+        row.created_at = now
     db_session.flush()
     sent = []
     monkeypatch.setattr(celery_app, "send_task", lambda *args, **kwargs: sent.append(kwargs["task_id"]))
     jobs.dispatch_pending()
-    assert sent == [row.id for row in rows[20:]]
+    assert sent == sorted(row.id for row in rows[20:])
 
 
 def test_low_resource_dispatch_bounds_backlog_and_recovers_missing_delivery(db_session, project, monkeypatch):
@@ -282,6 +287,47 @@ def test_lease_recovery_fences_old_worker_and_reuses_completed_step(db_session, 
     assert run.status == "succeeded" and run.result == {"value": 11}
     with pytest.raises(jobs.LeaseLost):
         stale.emit("artifact.ready", {"late": True})
+
+
+def test_recovery_budget_counts_only_consecutive_losses_and_honors_cancel(db_session, project, context_factory, monkeypatch):
+    ctx = context_factory(project, "auto")
+    draft = context_factory(project, "agent_report")
+    row = db_session.get(ResearchRun, ctx.run_id)
+    row.payload = {"agent_runtime": {"draft_id": draft.run_id}}
+    row.attempt = 55
+    sent = []
+    monkeypatch.setattr(celery_app, "send_task", lambda *args, **kwargs: sent.append(kwargs["args"][0]))
+
+    def lose_lease():
+        row.status, row.lease_token = "running", new_id()
+        row.lease_expires_at = utcnow() - timedelta(seconds=1)
+        db_session.flush()
+        jobs.dispatch_pending()
+        db_session.expire_all()
+
+    lose_lease()
+    assert sent == [ctx.run_id]
+    draft.step("report_section_one", lambda: {"saved": True})
+    assert jobs.recovery_count(db_session, row) == 0
+    lose_lease()
+    assert sent == [ctx.run_id] * 2
+    lose_lease()
+    assert row.status == "queued" and row.dispatched_at > utcnow()
+    jobs.execute_run(ctx.run_id)
+    db_session.expire_all()
+    assert row.status == "queued" and row.attempt == 55
+    lose_lease()
+    assert row.status == "failed" and not row.dispatch_pending
+    assert row.error["code"] == "WORKER_RECOVERY_LIMIT"
+    assert db_session.scalar(select(RunEvent).where(RunEvent.run_id == row.id, RunEvent.event_type == "run.failed"))
+    assert sent == [ctx.run_id] * 2
+    cancelled = db_session.get(ResearchRun, draft.run_id)
+    cancelled.cancellation_requested = True
+    cancelled.lease_expires_at = utcnow() - timedelta(seconds=1)
+    db_session.flush()
+    jobs.dispatch_pending()
+    db_session.expire_all()
+    assert cancelled.status == "cancelled" and not cancelled.dispatch_pending
 
 
 def test_heartbeat_cannot_revive_expired_or_replace_another_lease(db_session, project, context_factory):

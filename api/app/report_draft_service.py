@@ -3,12 +3,13 @@ from copy import deepcopy
 import hashlib
 import json
 
-from sqlalchemy import select
+from sqlalchemy import column, func, select, true
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.errors import AppError
-from app.models import AnalysisResult, Evidence, PatentApplication, PatentPublication, Report, ResearchRun
+from app.models import AnalysisResult, Evidence, PatentApplication, PatentPublication, Report, ResearchRun, RunStep
 from app.resource_service import owned
-from patentcompass_core.report_document import canonical_content, node_text
+from patentcompass_core.report_document import node_text, normalize_document, project_blocks, walk_nodes
 
 
 def _draft(session, run_id, writing=False):
@@ -20,16 +21,40 @@ def _draft(session, run_id, writing=False):
     return run
 
 
-def _saved(session, run):
-    from app.agent_service import _steps
-    return _steps(session, run, "report_")
+def _read_step(session, run, key, field=RunStep.result):
+    return session.scalar(select(field).where(RunStep.run_id == run.id, RunStep.key == key,
+                                              RunStep.status == "succeeded"))
 
 
 def _base(basis):
-    return {"schema_version": 2, "source": {key: deepcopy(value) for key, value in basis.items()
+    from app.chart_service import report_chart
+    return {"schema_version": 2, "source": {key: value for key, value in basis.items()
             if key not in {"charts", "evidence", "representatives", "project_name"}},
-            "evidence_snapshot": deepcopy(basis["evidence"]), "representative_snapshot": deepcopy(basis["representatives"]),
-            "assets": {chart["id"] + ":" + chart["version_id"]: deepcopy(chart) for chart in basis["charts"]}}
+            "evidence_snapshot": basis["evidence"], "representative_snapshot": basis["representatives"],
+            "assets": {chart["id"] + ":" + chart["version_id"]: report_chart(chart) for chart in basis["charts"]}}
+
+
+def _section_base(session, run, document):
+    """Select only the referenced frozen assets, including from older, embedded drafts."""
+    from app.chart_service import report_chart
+    chart_ids, evidence_ids = set(), set()
+    for node in walk_nodes(document):
+        attrs = node.get("attrs", {})
+        if node["type"] == "reportChart":
+            chart_ids.add(attrs.get("chart_id"))
+        elif node["type"] == "citation" and attrs["kind"] == "patent":
+            evidence_ids.add(attrs["source_id"])
+
+    def matching(field, ids):
+        if not ids:
+            return []
+        items = func.jsonb_array_elements(RunStep.result[field]).table_valued(column("value", JSONB))
+        return session.scalars(select(items.c.value).select_from(RunStep).join(items, true()).where(
+            RunStep.run_id == run.id, RunStep.key == "report_basis", RunStep.status == "succeeded",
+            items.c.value["id"].astext.in_(ids))).all()
+
+    return {"schema_version": 2, "evidence_snapshot": matching("evidence", evidence_ids),
+            "assets": {c["id"] + ":" + c["version_id"]: report_chart(c) for c in matching("charts", chart_ids)}}
 
 
 def compact_section(value):
@@ -71,13 +96,16 @@ def publication_receipt(value):
 
 
 def progress(session, run):
-    saved = _saved(session, run)
-    outline = saved.get("report_outline", {})
+    from app.agent_service import _step_rows
+    outline = _read_step(session, run, "report_outline") or {}
     sections = outline.get("sections", [])
-    completed = [section["id"] for section in sections if "report_section_" + section["id"] in saved]
+    keys = set(_step_rows(session, run, "report_section_", keys_only=True).scalars())
+    completed = [section["id"] for section in sections if "report_section_" + section["id"] in keys]
+    next_section = next((section for section in sections if section["id"] not in completed), {})
     return {"run_id": run.id, "status": run.status, "title": outline.get("title"), "sections": sections,
             "completed_sections": completed, "completed_count": len(completed), "total_count": len(sections),
-            "next_section_id": next((section["id"] for section in sections if section["id"] not in completed), None)}
+            "next_section_id": next_section.get("id"), "next_section_title": next_section.get("title"),
+            "phase": "saving" if next_section else "publishing" if sections else "outline"}
 
 
 def include_applications(session, analysis, selected):
@@ -132,7 +160,7 @@ def start(session, project, research, context, request):
                     for key in (plan.get("supporting_application_ids", [])[:2] +
                                 [row["application_id"] for row in plan.get("counterexample_search", {}).get("results", [])[:2]])]
     include_applications(session, analysis, [*request.evidence_application_ids, *plan_sources])
-    snapshot = load_snapshot(session, run)
+    snapshot = load_snapshot(session, run, pin_charts=True)
     if request.evidence_application_ids:
         by_id = {item["application_id"]: item["content"] for item in snapshot["evidence"] if item["kind"] == "patent"}
         snapshot["representatives"] = [by_id[str(value)] for value in dict.fromkeys(request.evidence_application_ids)]
@@ -149,48 +177,61 @@ def step(session, name, request):
     from app.agent_service import _save_step
     from app.jobs import emit_event
     run = _draft(session, request.run_id, writing=name != "get_report_section")
-    saved = _saved(session, run)
     if name == "submit_report_outline":
         _save_step(session, run, "report_outline", {"title": request.title,
             "sections": [section.model_dump() for section in request.sections]})
     else:
-        outline = saved.get("report_outline")
-        if not outline:
-            raise AppError(409, "REPORT_OUTLINE_REQUIRED", "请先提交报告标题和动态大纲")
         receipt = progress(session, run)
+        if not receipt["sections"]:
+            raise AppError(409, "REPORT_OUTLINE_REQUIRED", "请先提交报告标题和动态大纲")
         section_id = getattr(request, "section_id", None) or receipt["next_section_id"]
-        section = next((item for item in outline["sections"] if item["id"] == section_id), None)
+        section = next((item for item in receipt["sections"] if item["id"] == section_id), None)
         if name == "get_report_section":
             if not section:
                 return receipt
-            basis = saved["report_basis"]
+            from app.chart_service import expand_report_content
+            fields = ("summary", "scope", "sources", "charts")
+            basis = session.execute(select(*(RunStep.result[key].label(key) for key in fields)).where(
+                RunStep.run_id == run.id, RunStep.key == "report_basis", RunStep.status == "succeeded")).mappings().one()
+            views = func.jsonb_each(RunStep.result["views"]).table_valued("key", column("value", JSONB))
+            statuses = session.execute(select(views.c.key, views.c.value["status"].astext)
+                .select_from(RunStep).join(views, true()).where(RunStep.run_id == run.id,
+                    RunStep.key == "report_basis", RunStep.status == "succeeded"))
+            saved = _read_step(session, run, "report_section_" + section_id)
+            if saved and "blocks" not in saved["content"]:
+                content = saved["content"]
+                content["blocks"] = project_blocks(content["document"], content["assets"])
+                saved["content"] = expand_report_content(session, run.project_id, content)
+            summaries = dict(session.execute(select(RunStep.key, RunStep.result["summary"].astext).where(
+                RunStep.run_id == run.id, RunStep.key.startswith("report_section_", autoescape=True),
+                RunStep.status == "succeeded")).all())
             return compact_section({**receipt, "section": section,
-                "saved_content": saved.get("report_section_" + section_id),
+                "saved_content": saved,
                 "facts": {"analysis_id": run.payload["analysis_id"], "summary": basis["summary"], "scope": basis["scope"],
-                          "available_views": {key: {"status": value.get("status")} for key, value in basis.get("views", {}).items()},
+                          "available_views": {key: {"status": status} for key, status in statuses},
                           "sources": basis["sources"], "charts": [{"id": chart["id"], "version_id": chart["version_id"],
                               "kind": chart["kind"], "data": chart["data"]} for chart in basis["charts"]]},
-                "previous_sections": [{"id": item["id"], "summary": saved["report_section_" + item["id"]]["summary"]}
-                                      for item in outline["sections"] if "report_section_" + item["id"] in saved]})
+                "previous_sections": [{"id": item["id"], "summary": summaries["report_section_" + item["id"]]}
+                                      for item in receipt["sections"] if "report_section_" + item["id"] in summaries]})
         if name == "submit_report_section":
             if not section:
                 raise AppError(404, "REPORT_SECTION_NOT_FOUND", "章节不属于本次报告大纲")
             fingerprint = hashlib.sha256(json.dumps(request.nodes, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-            previous = saved.get("report_section_" + section_id)
-            if previous:
-                if previous["input_sha256"] != fingerprint:
+            if section_id in receipt["completed_sections"]:
+                previous = _read_step(session, run, "report_section_" + section_id, RunStep.result["input_sha256"].astext)
+                if previous != fingerprint:
                     raise AppError(409, "REPORT_SECTION_CONFLICT", "已保存章节不能覆盖；请完成报告后通过版本修改")
                 return receipt
-            basis = saved["report_basis"]
-            base = _base(basis)
             document = {"type": "doc", "content": [
-                {"type": "reportTitle", "attrs": {"id": "report-title"}, "content": [{"type": "text", "text": outline["title"]}]},
+                {"type": "reportTitle", "attrs": {"id": "report-title"}, "content": [{"type": "text", "text": receipt["title"]}]},
                 {"type": "heading", "attrs": {"id": "section-" + section_id, "level": section["level"]},
                  "content": [{"type": "text", "text": section["title"]}]}, *request.nodes]}
             from app.report_document_service import resolve_document
-            content = resolve_document(session, run.project_id, document, base=base, analysis_id=run.payload["analysis_id"],
-                                       namespace=run.id + ":" + section_id, allow_new_charts=False)
-            content = {key: value for key, value in content.items() if key not in {"source", "evidence_snapshot", "representative_snapshot"}}
+            namespace = run.id + ":" + section_id
+            document = normalize_document(document, namespace)
+            content = resolve_document(session, run.project_id, document, base=_section_base(session, run, document),
+                                       analysis_id=run.payload["analysis_id"], namespace=namespace, allow_new_charts=False)
+            content = {key: value for key, value in content.items() if key not in {"blocks", "source", "evidence_snapshot", "representative_snapshot"}}
             _save_step(session, run, "report_section_" + section_id, {"content": content, "input_sha256": fingerprint,
                 "summary": " ".join(node_text(node) for node in content["document"]["content"][2:])[:800]})
         elif name == "finish_report_draft":
@@ -205,7 +246,7 @@ def step(session, name, request):
         parent = session.get(ResearchRun, run.payload["parent_run_id"])
         if parent and parent.project_id == run.project_id and parent.status == "running":
             emit_event(session, parent.id, "report.progress", {key: result[key] for key in
-                ("run_id", "completed_count", "total_count", "next_section_id", "title")})
+                ("run_id", "phase", "completed_count", "total_count", "next_section_id", "next_section_title", "title")})
     return result
 
 
@@ -219,21 +260,29 @@ def publish(ctx):
     with session_scope() as session:
         run = ctx.guard(session)
         check_context(session, ctx)
-        saved = _saved(session, run)
-        outline = saved.get("report_outline", {})
-        if not outline or any("report_section_" + section["id"] not in saved for section in outline["sections"]):
+        receipt = progress(session, run)
+        if not receipt["sections"] or receipt["completed_count"] != receipt["total_count"]:
             raise AppError(409, "REPORT_SECTIONS_INCOMPLETE", "报告尚未完成全部章节")
-        contents = [saved["report_section_" + section["id"]]["content"] for section in outline["sections"]]
-        document = {"type": "doc", "content": [contents[0]["document"]["content"][0],
-            *[node for content in contents for node in content["document"]["content"][1:]]]}
-        assets = {key: deepcopy(value) for content in contents for key, value in content["assets"].items()}
-        base = _base(saved["report_basis"])
+        # Legacy checkpoints can embed megabytes of chart data twice. Fetch just
+        # the canonical nodes and frozen references, in the original outline order.
+        base = _base(_read_step(session, run, "report_basis"))
+        document = {"type": "doc", "content": []}
+        base["source_references"] = []
+        part = RunStep.result["content"]
+        for section in receipt["sections"]:
+            key = "report_section_" + section["id"]
+            nodes, refs = session.execute(select(part["document"], part["source_references"]).where(
+                RunStep.run_id == run.id, RunStep.key == key, RunStep.status == "succeeded")).one()
+            document["content"].extend(nodes["content"][1:] if document["content"] else nodes["content"])
+            base["source_references"].extend(refs or [])
+            for node in walk_nodes(nodes):
+                if node["type"] in {"reportDiagram", "reportImage"}:
+                    asset_id = node["attrs"]["asset_id"]
+                    base["assets"][asset_id] = _read_step(session, run, key, part["assets"][asset_id])
         from patentcompass_core.reports import NAVIGATION_REPORT_LAYOUT
         base["layout"] = deepcopy(NAVIGATION_REPORT_LAYOUT)
         if run.payload.get("study"):
             base["source"]["study"] = run.payload["study"]
-        base["assets"].update(assets)
-        base["source_references"] = [reference for part in contents for reference in part.get("source_references", [])]
         from app.report_document_service import resolve_document
         content = resolve_document(session, ctx.project_id, document, base=base, analysis_id=ctx.payload["analysis_id"],
                                    namespace=ctx.run_id, allow_new_charts=False)

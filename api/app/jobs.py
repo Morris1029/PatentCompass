@@ -18,6 +18,8 @@ from app.models import ResearchRun, RunEvent, RunStep, ScopeVersion, new_id, utc
 
 logger = logging.getLogger(__name__)
 TERMINAL = {"succeeded", "failed", "cancelled"}
+RECOVERY_LIMIT = 3
+RECOVERY_DELAY_SECONDS = 15
 
 
 class Cancelled(Exception):
@@ -249,6 +251,8 @@ def execute_run(run_id: str):
             run.status = "cancelled"
             emit_event(session, run.id, "run.completed", {"status": "cancelled"})
             return
+        if run.dispatch_pending and run.dispatched_at and run.dispatched_at > utcnow():
+            return
         run.status, run.lease_token = "running", token
         run.attempt += 1
         run.heartbeat_at = utcnow()
@@ -327,23 +331,69 @@ def execute_run(run_id: str):
                 run.lease_token, run.lease_expires_at = None, None
                 session.execute(update(RunStep).where(RunStep.run_id == run_id, RunStep.status == "running")
                                 .values(status=run.status))
-                if run.kind in {"import", "merge_import"}:
-                    from app.models import DatasetVersion
-                    version = session.get(DatasetVersion, run.payload.get("dataset_version_id"))
-                    if version and version.status != "ready":
-                        version.status = run.status
-                        version.quality = ({key: value for key, value in version.quality.items() if key != "error"}
-                                           if run.status == "cancelled" else {**version.quality, "error": error})
-                if run.kind == "parse_material":
-                    from app.models import Material
-                    material = session.get(Material, run.payload["material_id"])
-                    if material and material.status != "ready":
-                        material.status, material.error = run.status, run.error
-                emit_event(session, run.id, "run.failed" if run.status == "failed" else "run.completed",
-                           {"status": run.status, "error": run.error})
+                _finish_interrupted(session, run)
     finally:
         stopped.set()
         heartbeat.join(timeout=2)
+
+
+def _finish_interrupted(session, run):
+    run.dispatch_pending = False
+    if run.kind in {"import", "merge_import"}:
+        from app.models import DatasetVersion
+        version = session.get(DatasetVersion, run.payload.get("dataset_version_id"))
+        if version and version.status != "ready":
+            version.status = run.status
+            version.quality = ({key: value for key, value in version.quality.items() if key != "error"}
+                               if run.status == "cancelled" else {**version.quality, "error": run.error})
+    if run.kind == "parse_material":
+        from app.models import Material
+        material = session.get(Material, run.payload["material_id"])
+        if material and material.status != "ready":
+            material.status, material.error = run.status, run.error
+    emit_event(session, run.id, "run.failed" if run.status == "failed" else "run.completed",
+               {"status": run.status, "error": run.error})
+
+
+def recovery_count(session, run):
+    """Normal continuations and durable work reset the consecutive lease loss count."""
+    last = session.execute(select(RunEvent.created_at, RunEvent.seq, RunEvent.payload).where(
+        RunEvent.run_id == run.id, RunEvent.event_type == "step.updated",
+        RunEvent.payload["step"].astext == "recovery").order_by(RunEvent.seq.desc()).limit(1)).first()
+    if not last:
+        return 0
+    if session.scalar(select(RunEvent.seq).where(RunEvent.run_id == run.id, RunEvent.seq > last.seq,
+            RunEvent.event_type.in_(["agent.continuing", "input.required"])).limit(1)):
+        return 0
+    run_ids = [run.id]
+    draft = run.payload.get("agent_runtime", {}).get("draft_id")
+    if draft:
+        run_ids.append(draft)
+    if session.scalar(select(RunStep.id).where(RunStep.run_id.in_(run_ids), RunStep.status == "succeeded",
+            RunStep.finished_at > last.created_at).limit(1)):
+        return 0
+    return last.payload.get("recovery_count", 0)
+
+
+def _recover_expired(session, run):
+    session.execute(update(RunStep).where(RunStep.run_id == run.id, RunStep.status == "running")
+                    .values(status="interrupted"))
+    run.lease_token, run.lease_expires_at = None, None
+    if run.cancellation_requested:
+        run.status, run.error = "cancelled", None
+        _finish_interrupted(session, run)
+        return
+    count = recovery_count(session, run) + 1
+    run.status = "failed" if count >= RECOVERY_LIMIT else "queued"
+    run.dispatch_pending = run.status == "queued"
+    delay = RECOVERY_DELAY_SECONDS if count == 2 else 0
+    run.dispatched_at = utcnow() + timedelta(seconds=delay) if delay else None
+    emit_event(session, run.id, "step.updated", {"step": "recovery", "status": run.status,
+        "recovery_count": count, "recovery_limit": RECOVERY_LIMIT, "delay_seconds": delay})
+    if run.status == "failed":
+        run.error = {"code": "WORKER_RECOVERY_LIMIT", "status_code": 503,
+                     "message": f"工作进程连续中断 {count} 次，已停止自动恢复。可从已保存的进度重试。"}
+        _finish_interrupted(session, run)
 
 
 def dispatch_pending():
@@ -359,15 +409,11 @@ def dispatch_pending():
                                                           ResearchRun.lease_expires_at < utcnow())
                                   .with_for_update(skip_locked=True).limit(20)).all()
         for run in expired:
-            session.execute(update(RunStep).where(RunStep.run_id == run.id, RunStep.status == "running")
-                            .values(status="interrupted"))
-            run.lease_token, run.lease_expires_at = None, None
-            run.status = "cancelled" if run.cancellation_requested else "queued"
-            run.dispatch_pending = not run.cancellation_requested
-            emit_event(session, run.id, "step.updated", {"step": "recovery", "status": run.status})
+            _recover_expired(session, run)
         retry_before = utcnow() - timedelta(seconds=settings.dispatch_retry_seconds)
         queued = ResearchRun.status == "queued"
-        eligible = or_(ResearchRun.dispatch_pending.is_(True), ResearchRun.dispatched_at.is_(None),
+        eligible = or_(and_(ResearchRun.dispatch_pending.is_(True), ResearchRun.dispatched_at <= utcnow()),
+                       ResearchRun.dispatched_at.is_(None),
                        ResearchRun.dispatched_at <= retry_before)
         limit = 20
         if settings.dispatch_max_inflight:

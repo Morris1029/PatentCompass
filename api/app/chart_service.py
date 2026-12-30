@@ -73,6 +73,46 @@ def snapshot(session, chart, version_id=None, *, copy_content=True):
                ("option", "data", "provenance", "selections", "data_sha256", "interpretation")}}
 
 
+def report_chart(chart):
+    """Keep the frozen renderer inputs, referring to the exact version for drill-down data."""
+    if chart.get("version_ref") or not chart.get("data_sha256"):
+        return chart
+    data = dict(chart["data"])
+    if "rows" in data and "all_rows" in data:
+        data["total_groups"] = len(data.pop("all_rows"))
+    return {**{key: value for key, value in chart.items() if key not in {"selections", "provenance", "data"}},
+            "version_ref": True, "application_count": len(chart["provenance"].get("application_ids", [])),
+            "data": data,
+            "provenance": {"filters": chart["provenance"].get("filters", {})}}
+
+
+def expand_report_chart(session, project_id, chart):
+    if not chart.get("version_ref"):
+        return chart
+    version = session.scalar(select(ChartVersion).join(Chart, Chart.id == ChartVersion.chart_id).where(
+        Chart.project_id == project_id, Chart.analysis_id == chart["analysis_id"], Chart.id == chart["id"],
+        ChartVersion.id == chart["version_id"], ChartVersion.data_sha256 == chart["data_sha256"]))
+    if not version:
+        raise AppError(409, "CHART_SNAPSHOT_FIXED", "报告固定的图表版本缺失或数据已变化")
+    return {**{key: value for key, value in chart.items() if key not in {"version_ref", "application_count"}},
+            "data": version.data, "provenance": version.provenance, "selections": version.selections}
+
+
+def expand_report_content(session, project_id, content):
+    """Full API consumers still receive the complete embedded v2 chart snapshots."""
+    assets = content.get("assets", {})
+    if not any(asset.get("version_ref") for asset in assets.values()):
+        return content
+    expanded = {key: expand_report_chart(session, project_id, asset) for key, asset in assets.items()}
+    blocks = []
+    for block in content["blocks"]:
+        if block.get("chart", {}).get("version_ref"):
+            key = block["chart_id"] + ":" + block["chart_version_id"]
+            block = {**block, "chart": expanded[key]}
+        blocks.append(block)
+    return {**content, "assets": expanded, "blocks": blocks}
+
+
 def adopt(session, chart, version_id, expected_current_version_id):
     chart = session.scalar(select(Chart).where(Chart.id == chart.id).with_for_update()
                            .execution_options(populate_existing=True))

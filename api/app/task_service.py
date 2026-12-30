@@ -1,10 +1,10 @@
 """Durable task operations, independent of the transport that invokes them."""
 
-from sqlalchemy import select
+from sqlalchemy import func, insert, literal, select
 from sqlalchemy.orm import defer
 
 from app.errors import AppError
-from app.jobs import TERMINAL, create_run, emit_event
+from app.jobs import RECOVERY_LIMIT, TERMINAL, create_run, emit_event, recovery_count
 from app.models import (ImportConflict, Material, Message, ReportVersion,
                         ResearchRun, ResearchVersion, RunStep, ScopeVersion)
 from app.resource_service import owned, public_value, record
@@ -67,9 +67,23 @@ def get_run(session, run_id, view="full"):
         progress["study_preview"] = study_preview(data, agent.get("citations", []), window)
     if agent.get("progress", {}).get("writing"):
         progress["report_progress"] = agent["progress"]["writing"]
-    if run.kind == "agent_report":
+    draft = run if run.kind == "agent_report" else None
+    if agent.get("draft_id"):
+        child = session.get(ResearchRun, agent["draft_id"])
+        if child and child.project_id == run.project_id and child.payload.get("parent_run_id") == run.id:
+            draft = child
+    if draft:
         from app.report_draft_service import progress as report_progress
-        progress["report_progress"] = report_progress(session, run)
+        receipt = report_progress(session, draft)
+        if receipt["total_count"] or draft == run:
+            progress["report_progress"] = receipt
+    if run.status in {"running", "queued", "failed"}:
+        count = recovery_count(session, run)
+        if draft and draft != run and draft.status in {"running", "queued", "failed"}:
+            count = max(count, recovery_count(session, draft))
+        if count:
+            progress["recovery_count"] = count
+            progress["recovery_limit"] = RECOVERY_LIMIT
     if view == "progress" and run.kind == "agent_analysis":
         from app.agent_service import _batch_progress
         receipt = _batch_progress(session, run, run.payload["sources"], 0)
@@ -121,6 +135,16 @@ def cancel_run(session, run_id):
     return {"run_id": run.id, "status": run.status}
 
 
+def _copy_draft(session, old, run):
+    # Keep the checkpoint JSON inside PostgreSQL, even for embedded legacy assets.
+    rows = select(func.gen_random_uuid(), literal(run.id, type_=RunStep.run_id.type), RunStep.key,
+                  RunStep.status, RunStep.fingerprint, RunStep.result, RunStep.finished_at, func.now()).where(
+        RunStep.run_id == old.id, RunStep.status == "succeeded", RunStep.key != "report_candidate",
+        RunStep.key.startswith("report_", autoescape=True))
+    session.execute(insert(RunStep).from_select(
+        ["id", "run_id", "key", "status", "fingerprint", "result", "finished_at", "created_at"], rows))
+
+
 def retry_run(session, run_id):
     old = owned(session, ResearchRun, run_id, lock=True)
     if old.status != "failed":
@@ -130,10 +154,17 @@ def retry_run(session, run_id):
     run = create_run(session, old.kind, payload=dict(old.payload), conversation_id=old.conversation_id, retry_of_id=old.id)
     run.project_id, run.scope_version_id, run.dataset_version_ids = old.project_id, old.scope_version_id, list(old.dataset_version_ids)
     if old.kind == "agent_report":
-        from app.agent_service import _save_step, _steps
-        for key, value in _steps(session, old, "report_").items():
-            if key != "report_candidate":
-                _save_step(session, run, key, value)
+        _copy_draft(session, old, run)
+    agent = old.payload.get("agent_runtime", {})
+    if agent.get("draft_id"):
+        draft = owned(session, ResearchRun, agent["draft_id"], lock=True)
+        if draft.status == "failed" and draft.kind == "agent_report" and draft.payload.get("parent_run_id") == old.id:
+            child = create_run(session, draft.kind, payload={**draft.payload, "parent_run_id": run.id}, retry_of_id=draft.id)
+            child.project_id, child.scope_version_id = draft.project_id, draft.scope_version_id
+            child.dataset_version_ids = list(draft.dataset_version_ids)
+            _copy_draft(session, draft, child)
+            run.payload = {**run.payload, "agent_runtime": {**agent, "draft_id": child.id,
+                "children": [child.id if item == draft.id else item for item in agent["children"]]}}
     # Rebind in the retry transaction, before the new worker can start or the
     # caller can cancel the queued retry. Completed children remain historical.
     children = session.scalars(select(ResearchRun).where(ResearchRun.owner_id == old.owner_id,

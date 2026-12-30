@@ -12,6 +12,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic_core import to_json
 from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.orm import Session, load_only
 from starlette.exceptions import HTTPException
@@ -120,6 +121,23 @@ def revision_metadata(session, value):
     return {**result, "research_number": research.number if research else None,
             "main_conversation_id": research.main_conversation_id if research else None,
             "source_conversation_id": source.conversation_id if source else result.get("conversation_id")}
+
+
+def _full_versions(project_id, items, page):
+    """Serialize one immutable version at a time, releasing the connection before sending bytes."""
+    from app.chart_service import expand_report_content
+    yield b'{"items":['
+    for index, item in enumerate(items):
+        with db.session_scope() as session:
+            version = owned(session, ReportVersion, item["id"])
+            content = expand_report_content(session, project_id, version.content)
+            data = to_json(schemas.ReportVersionResponse.model_validate({**item, "content": content}))
+        del version, content
+        if index:
+            yield b","
+        yield data
+        del data
+    yield b"]," + to_json(page)[1:]
 
 
 def update_scope(session, project, expected_id, changes, confirmed, research=None, *, selection=None,
@@ -1188,7 +1206,8 @@ def create_app(start_dispatcher=True):
         columns = (ReportVersion.id, ReportVersion.number, ReportVersion.parent_id,
                    ReportVersion.created_at, ReportVersion.summary, ReportVersion.research_id,
                    ReportVersion.change_kind, ReportVersion.change_count, ReportVersion.change_summary,
-                   ReportVersion.conversation_id, ReportVersion.source_message_id, ReportVersion.restored_from_id) if summary else tuple(ReportVersion.__table__.columns)
+                   ReportVersion.conversation_id, ReportVersion.source_message_id, ReportVersion.restored_from_id) if summary else tuple(
+                       column for column in ReportVersion.__table__.columns if column.key != "content")
         query = select(*columns).where(ReportVersion.report_id == report.id)
         if research_id:
             research = owned(session, ResearchVersion, research_id)
@@ -1219,8 +1238,11 @@ def create_app(start_dispatcher=True):
         if research_id:
             count_query = count_query.where(ReportVersion.research_id == str(research_id))
         total = session.scalar(count_query)
-        return {"items": items, "next_cursor": next_cursor, "total": total, "returned_count": len(items),
+        page = {"next_cursor": next_cursor, "total": total, "returned_count": len(items),
                 "current_version_id": report.current_version_id}
+        if summary:
+            return {"items": items, **page}
+        return StreamingResponse(_full_versions(report.project_id, items, page), media_type="application/json")
 
     @app.get("/api/reports/{id}/versions/{version}", response_model=schemas.ReportVersionResponse, tags=["reports"])
     def report_version(id: UUID, version: UUID, session: DB, view: Literal["full", "display"] = "full"):
@@ -1251,7 +1273,9 @@ def create_app(start_dispatcher=True):
         row = owned(session, ReportVersion, version)
         if row.report_id != report.id:
             raise AppError(404, "REPORT_VERSION_NOT_FOUND", "报告版本不属于此报告")
-        return revision_metadata(session, {**record(row), "selection_id": session.scalar(
+        from app.chart_service import expand_report_content
+        content = expand_report_content(session, report.project_id, row.content)
+        return revision_metadata(session, {**record(row, exclude=("content",)), "content": content, "selection_id": session.scalar(
             select(ResearchRun.payload["explore_set_id"].astext).where(
                 ResearchRun.id == row.run_id, ResearchRun.project_id == report.project_id))})
 
