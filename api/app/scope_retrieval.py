@@ -337,6 +337,10 @@ def _screen_batch(ctx, plan, batch, *, verify=False):
                                                "研究边界": plan.get("boundary"), "并列路线": plan.get("branches"),
                                                "排除": plan.get("exclude"),
                                                "专利": records}, ensure_ascii=False)}]
+    if len(plan["groups"]) > 1:
+        messages[0]["content"] += (
+            "复合技术限定中的场景和功能必须逐项有原文支撑。专用辅助设备不能替代其未体现的功能，"
+            "例如起降平台不等于自主降落控制。核验时优先返回体现限定功能的证据片段。")
     if verify:
         messages[0]["content"] += (
             "这是独立核验。先逐件寻找不符合条件的反例，严格检查对象、用途和限定特征。"
@@ -373,6 +377,15 @@ def _uav_evidence(item):
         r"|\b(?:uavs?|uas|drones?|quadcopter[s]?)\b"
         r"|\b(?:unmanned|uncrewed|pilotless|remotely piloted)\b.{0,32}\b(?:air\s*craft|aerial|flight|helicopter|flying|airplane)",
         text, re.I))
+
+
+def _landing_control_evidence(item):
+    text = item["title"] + " " + item["abstract"]
+    return re.search(
+        r"(?:自主|自动|自動|自律|精准|精确|引导|制御|誘導|자동|자율).{0,12}(?:着陆|着陸|降落|降下|착륙)"
+        r"|(?:着陆|降落|着陸).{0,8}(?:引导|控制|制御|誘導)"
+        r"|(?:autonom\w*|automatic\w*|precision|guided|guidance|controls?)\b.{0,40}\bland(?:s|ing)?\b"
+        r"|\blanding[ -](?:guidance|control|autopilot)\b", text, re.I)
 
 
 def _reject(item, plan, failed):
@@ -412,10 +425,17 @@ def screen_candidates(ctx, plan, result):
             else:
                 _reject(item, plan, keep is None)
     if any("无人机" in group for group in plan["groups"]):
+        landing = any("自主降落" in group[0] for group in plan["groups"])
         for item in shortlist:
-            if item["status"] == "include" and not _uav_evidence(item):
+            if item["status"] != "include":
+                continue
+            if not _uav_evidence(item):
                 item.update(status="exclude", reason="缺少无人飞行的明确文字或分类依据，无法确认属于无人机。")
-                added -= 1
+            elif landing and not _landing_control_evidence(item):
+                item.update(status="exclude", reason="缺少自主降落控制或着陆引导的直接依据。")
+            else:
+                continue
+            added -= 1
     result["items"].sort(key=lambda item: item["status"] != "include")
     method = result["method"]
     method.update(screened=len(pending) - failed, screen_added=added, screen_fallback=failed)

@@ -49,6 +49,22 @@ def test_uav_requires_unmanned_flight_evidence(text, expected):
     assert search._uav_evidence(item) == expected
 
 
+@pytest.mark.parametrize("abstract,expected", [
+    ("A takeoff/landing apparatus for making a flight device take off/land, which can stably float on water.", "exclude"),
+    ("A drone autonomously lands on a floating platform at sea.", "include"),
+    ("控制无人机自动降落在海上浮动平台上。", "include"),
+])
+def test_floating_platform_requires_landing_control(monkeypatch, abstract, expected):
+    monkeypatch.setattr(search, "get_settings", lambda: SimpleNamespace(llm_enabled=True))
+    monkeypatch.setattr(search, "_screen_batch", lambda *a, **kw: {"1": abstract})
+    plan = search.plan_search("研究无人机海上浮动平台自主降落技术")
+    item = {"title": "Takeoff/landing apparatus", "abstract": abstract, "sources": ["ipc"], "status": "review"}
+    result = {"method": {"counts": {}}, "items": [item]}
+    search.screen_candidates(None, plan, result)
+    assert item["status"] == expected
+    assert result["method"]["screen_added"] == int(expected == "include")
+
+
 def test_abstract_keyword_gets_independent_check(monkeypatch):
     from app import model_provider
     monkeypatch.setattr(search, "get_settings", lambda: SimpleNamespace(llm_enabled=True))
