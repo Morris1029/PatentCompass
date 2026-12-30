@@ -143,7 +143,8 @@ def test_proposal_adoption_discards_old_analysis_and_executes_once_with_confirme
     updated = execute(client, pending["id"])
     assert updated["input_request"]["scope"]["start"] == 2023
     candidate = rows(client, updated)["items"][0]
-    assert candidate["status"] == "review"
+    assert updated["input_request"]["review_count"] == 0
+    assert candidate["status"] == "exclude"
     accepted = submit(client, updated, confirmed=True, confirm_all=True, overrides={candidate["id"]: "include"})
     assert accepted.status_code == 202, accepted.text
     db_session.expire_all()

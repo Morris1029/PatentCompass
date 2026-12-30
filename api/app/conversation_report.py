@@ -132,6 +132,14 @@ def _check_citations(sections, basis):
                                    {"section": kind, "paragraph": position})
 
 
+def _report_title(title, method):
+    if topic := method.get("broadened_to"):
+        return f"{topic[:60]}专利导航报告（已扩大研究范围）"
+    if "专利导航" not in title:
+        return re.sub(r"(?:导航|分析|研究)?报告$|导航$", "", title) + "专利导航报告"
+    return title
+
+
 def _author(ctx, state, draft_id, basis, saved_outline=None):
     source = _source(ctx, state)
     _verify_frozen_basis(source["facts"], basis)
@@ -205,10 +213,7 @@ def _author(ctx, state, draft_id, basis, saved_outline=None):
     if not saved_outline or saved_outline["sections"][0]["id"] == "overview":
         from app.navigation_chapters import chapters
         directory, body = chapters(basis, source["user_brief"], body, outline)
-        title = outline["title"]
-        if "专利导航" not in title:
-            title = re.sub(r"(?:导航|分析|研究)?报告$|导航$", "", title) + "专利导航报告"
-        return title, directory, body
+        return _report_title(outline["title"], method), directory, body
     directory = list(outline["sections"])
     directory.insert(1, {"id": "methods", "title": "样本范围与复核口径"})
     directory.append({"id": "sources", "title": "申请号与原文定位"})

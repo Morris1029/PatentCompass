@@ -78,6 +78,9 @@ def test_empty_topic_widens_once_and_freezes_only_filtered_members(client, sampl
     from patentcompass_core.reports import scope_method
     description = scope_method({"scope": db_session.get(ScopeVersion, saved["id"]).content})
     assert "洗碗机超声烘干" in description and "扩大到「洗碗机」" in description
+    from app.conversation_report import _report_title
+    assert _report_title("洗碗机超声烘干专利导航", method) == "洗碗机专利导航报告（已扩大研究范围）"
+    assert _report_title("洗碗机超声烘干专利导航", {}) == "洗碗机超声烘干专利导航"
 
 
 @pytest.mark.parametrize("failed", [False, True])
