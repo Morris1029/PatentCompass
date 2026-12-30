@@ -30,6 +30,8 @@ APPLICANT = re.compile(r"申请人(?:为|是|含|包括|[：:=])\s*([^，。；,
 EXCLUSION = re.compile(r"(?:排除|不含|不包括|剔除)\s*([^，。；,]+)")
 OBJECTIVE = re.compile(r"(?:技术)?(?:发展趋势|趋势|竞争格局|主要竞争|技术路线|申请量|申请数|专利数量|态势分析|"
                        r"分析报告|导航报告|语义分类|布局计划|年度统计|地域分布|报告|统计|目标是)")
+ANALYSIS_TASK = re.compile(r"\b(?:semantic classification|patent (?:landscape|navigation|analysis|report)|"
+                           r"competit(?:or|ive|ion) analysis|(?:technology|development) trends?|word export)\b", re.I)
 CHANGE_TOPIC = re.compile(r"改做|改为研究|改研究|改成研究|换个?主题|更换(?:研究)?(?:主题|领域)|"
                           r"替换(?:项目|研究)?范围|(?:研究)?(?:主题|范围|对象)改[为成]")
 
@@ -178,7 +180,15 @@ def plan_search(question: str, route: dict | None = None, filters: dict | None =
     hints = [code for word in IPC_HINTS if word in terms and not fields["ipc"] for code in IPC_HINTS[word]]
     if groups and groups == original_groups and not fields["ipc"]:
         hints = list(dict.fromkeys(hints + [code.upper() for code in route.get("ipc_hints", [])[:4] if IPC.fullmatch(code)]))
-    related = [term for term in query.get("concepts", []) if term not in terms] if groups and groups == original_groups else []
+    related = []
+    if groups and groups == original_groups:
+        seen = {term.casefold() for term in terms}
+        for term in query.get("concepts", []):
+            term = term.strip()
+            if not term or term.casefold() in seen or OBJECTIVE.search(term) or ANALYSIS_TASK.search(term):
+                continue
+            seen.add(term.casefold())
+            related.append(term)
     if "自主降落" in terms:
         related += ["降落", "着陆", "landing", "land"]
     subject = subject or q or fields["ipc"] or fields["applicant"] or ("按申请年筛选" if start or end else "")
