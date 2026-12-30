@@ -19,6 +19,8 @@ from zipfile import ZipFile
 from docx import Document
 import httpx
 
+from scope_setup import adopt_sample
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_VERSION = "responses-v2"
@@ -145,6 +147,10 @@ def run(args):
                   f"{method} {path}: expected {expected_status}, received {response.status_code}: {response.text[:1200]}")
             return response.json()
 
+        def select_sample(project, **filters):
+            return adopt_sample(lambda method, path, body: request(method, path, json=body),
+                                f"/api/projects/{project['id']}", project, result["dataset"]["dataset_version_id"], **filters)
+
         def wait_run(run_id, name, confirmation=None):
             deadline = time.monotonic() + args.timeout
             last_status, last_progress = None, 0
@@ -232,10 +238,10 @@ def run(args):
             project = request("POST", "/api/projects", expected_status=201, json={"name": f"无人机真实模型验收 {identity}",
                 "scope": {"industry": "无人机", "source_region": "中国", "coverage": "部分检索结果"}})
             result["project_id"] = project["id"]
-            request("PUT", f"/api/projects/{project['id']}/datasets", json={"expected_revision": project["revision"],
+            project = request("PUT", f"/api/projects/{project['id']}/datasets", json={"expected_revision": project["revision"],
                     "dataset_version_ids": [selected["dataset_version_id"]]})
-            scope = request("PATCH", f"/api/projects/{project['id']}/scope", json={"expected_scope_version_id": project["scope_version_id"],
-                            "changes": {}, "confirmed": True})
+            scope = select_sample(project)
+            check(scope["application_count"] == 520, "Initial scope differs from the acceptance sample")
             result["initial_scope_version_id"] = scope["id"]
             return {"project_id": project["id"], "dataset_version_id": selected["dataset_version_id"], "scope_version_id": scope["id"]}
 
@@ -339,10 +345,12 @@ def run(args):
 
         def historical_question():
             project = request("GET", f"/api/projects/{result['project_id']}")
-            scope = request("PATCH", f"/api/projects/{project['id']}/scope", json={"expected_scope_version_id": project["scope_version_id"],
-                "changes": {"q": "model-acceptance-no-such-keyword-" + uuid4().hex}, "confirmed": True})
+            sample = request("GET", f"/api/projects/{project['id']}/explore", params={"search_scope": "dataset", "limit": 1})
+            member = sample["items"][0]["id"]
+            scope = select_sample(project, mode="field", ids=[member])
             current = request("GET", f"/api/projects/{project['id']}/patents")
-            check(current["total"] == 0, "Current scope was not narrowed for historical snapshot verification")
+            check(current["total"] == 1 and current["items"][0]["id"] == member,
+                  "Current scope was not narrowed for historical snapshot verification")
             v1 = result["v1"]
             block = next(item for item in v1["content"]["blocks"] if item["type"] == "paragraph" and "520" in item.get("text", ""))
             body = {"content": "请只依据我引用的旧版报告解释：该历史报告统计了多少条申请、多少个公开标识，为什么不能代表全部检索结果？请明确给出这两个数量。不要使用当前项目的新范围替换旧报告数据。",
@@ -370,9 +378,8 @@ def run(args):
         def restore_scope():
             project = request("GET", f"/api/projects/{result['project_id']}")
             restored = project["scope"]
-            if restored["content"].get("q"):
-                restored = request("PATCH", f"/api/projects/{project['id']}/scope", json={
-                    "expected_scope_version_id": project["scope_version_id"], "changes": {"q": None}, "confirmed": True})
+            if restored["application_count"] != 520:
+                restored = select_sample(project)
                 start_run("analyze", "restore_current_analysis")
             page = request("GET", f"/api/projects/{project['id']}/patents")
             check(page["total"] == 520, "Acceptance project did not return to the complete 520-record sample scope")

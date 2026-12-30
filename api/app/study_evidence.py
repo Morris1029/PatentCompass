@@ -1,6 +1,5 @@
 """Reproducible, scoped counts and a bounded set of inspectable source records."""
 
-import hashlib
 import re
 from collections import Counter, defaultdict
 from typing import Annotated
@@ -15,6 +14,7 @@ from app.db import session_scope
 from app.errors import AppError
 from app.models import Message, PatentApplication, ResearchRun, ScopeVersion
 from app.schemas import RequestModel
+from app.scope_members import scope_ids, selection_hash
 
 
 Term = Annotated[str, Field(min_length=1, max_length=200)]
@@ -96,10 +96,6 @@ def name_candidates(counts, query, request):
             best = sorted(matches, key=lambda s: (-counts[s], s))[:4]
             result[hint] = {s: counts[s] for s in best}
     return result
-
-
-def selection_hash(ids):
-    return hashlib.sha256("\n".join(sorted(str(value) for value in ids)).encode()).hexdigest()
 
 
 def summarize(rows, query):
@@ -249,9 +245,9 @@ def read_study(ctx, query):
         ctx.guard(session)
         scope = session.get(ScopeVersion, ctx.scope_version_id)
         exploratory = exploration_filters(session, ctx)
-        if (not scope or scope.project_id != ctx.project_id or not ctx.dataset_version_ids
-                or (exploratory is None and not scope.confirmed)):
+        if not scope or scope.project_id != ctx.project_id or not ctx.dataset_version_ids:
             raise AppError(409, "SCOPE_SNAPSHOT_FIXED", "请确认当前研究的数据版本与范围")
+        members = scope_ids(session, ctx.project_id, scope.id, ctx.dataset_version_ids, required=exploratory is None)
         p = PatentApplication
         statement = _filtered_statement(ctx.dataset_version_ids, scope.content if exploratory is None else exploratory).options(load_only(
             p.id, p.application_number, p.dataset_version_id, p.application_date, p.title, p.abstract,
@@ -259,7 +255,8 @@ def read_study(ctx, query):
         data = summarize(session.scalars(statement.execution_options(yield_per=500)), query)
         from app.patent_bibliography import add_publications
         add_publications(session, data["records"])
-        data.update(scope=scope.content if exploratory is None else {}, dataset_version_ids=ctx.dataset_version_ids, scope_version_id=scope.id)
+        data.update(scope=scope.content if exploratory is None else {}, dataset_version_ids=ctx.dataset_version_ids,
+                    scope_version_id=scope.id, scope_application_count=len(members) or None)
         if exploratory is not None:
             data.update(search_scope="selection" if ctx.payload.get("explore_set_id") else "dataset",
                         selection_id=ctx.payload.get("explore_set_id"))

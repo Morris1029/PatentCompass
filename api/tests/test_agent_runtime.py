@@ -21,6 +21,7 @@ from app.errors import AppError
 from app.main import create_app
 from app.mcp_server import create_mcp
 from app.models import AnalysisResult, Message, PatentApplication, ResearchRun, RunEvent
+from conftest import freeze_sample
 from patentcompass_agent import read_skill, read_system_prompt
 from test_portable_agent import source, extraction
 
@@ -351,6 +352,7 @@ def test_multiple_batches_keep_model_context_bounded_after_submission(client, db
             application_date=date(2024, 1, 1), title="Camera landing", abstract="A camera supports autonomous landing on a moving platform.",
             applicants=["A"], ipc_codes=["G01"], countries=["CN"], source_sheet="Sample", source_row=index + 4))
     db_session.flush()
+    freeze_sample(db_session, source)
     _, state, director, _ = _run_message(client, source, None, "全量分析22条样本，不生成报告", monkeypatch, _analysis(source))
     analysis = db_session.get(AnalysisResult, state["result"]["analysis_id"])
     assert analysis.summary["semantic"]["processed_count"] == 22
@@ -453,20 +455,33 @@ def test_polling_a_child_completed_by_another_worker_collects_parent_artifacts(d
 
 
 def test_single_slot_parent_resumes_queued_child_when_polling(db_session, source, context_factory, monkeypatch):
-    from app import data_service
-
     monkeypatch.setattr(get_settings(), "dispatch_max_inflight", 1)
     monkeypatch.setattr(jobs, "_heartbeat", lambda *args: None)
     parent = context_factory(source, "auto", {"plan": {"action": "analyze"}})
     child = jobs.create_run(db_session, "analyze", source, {"parent_run_id": parent.run_id})
-    artifact = {"analysis_id": str(uuid4())}
-    monkeypatch.setattr(data_service, "analyze", lambda ctx: artifact)
     db_session.flush()
     state = {"skills": {}, "children": [child.id], "artifacts": {}}
     result = agent_runtime._invoke(parent, state, "get_run", {"run_id": child.id}, "poll-child")
     assert result["status"] == "succeeded"
-    assert state["artifacts"] == artifact
+    db_session.refresh(child)
+    assert state["artifacts"] == {"analysis_id": child.result["analysis_id"]}
+    assert len(db_session.get(AnalysisResult, child.result["analysis_id"]).patent_ids) == 2
     assert db_session.get(ResearchRun, parent.run_id).status == "running"
+
+
+def test_retry_failed_classifier_uses_a_fresh_attempt(db_session, source, context_factory):
+    parent = context_factory(source, "auto")
+    child = jobs.create_run(db_session, "agent_analysis", source, {"parent_run_id": parent.run_id})
+    child.status, child.dispatch_pending = "failed", False
+    old = db_session.get(ResearchRun, parent.run_id)
+    old.status = "failed"
+    old.payload = {"operation_id": old.id, "agent_runtime": {"children": [child.id]}}
+    db_session.flush()
+    retry = task_service.retry_run(db_session, old.id)
+    new = db_session.get(ResearchRun, retry["run_id"])
+    assert new.payload["classification_attempt_id"] == new.id
+    assert new.payload["operation_id"] == old.id
+    assert new.scope_version_id == old.scope_version_id
 
 
 def test_cancel_retry_before_worker_starts_cancels_old_waiting_child(db_session, source, context_factory):

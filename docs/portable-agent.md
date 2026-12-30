@@ -55,7 +55,7 @@ Codex 的 AGENTS.md 是工作区指令，不是替换平台自身的最高级系
 | --- | --- |
 | list_projects / list_datasets | 分页发现授权项目和数据版本 |
 | get_agent_context | 读取项目或明确研究的 scope、数据、analysis、revision 和研究目录 |
-| create_agent_project / update_agent_scope / bind_agent_dataset | 创建项目、确认范围、绑定就绪数据 |
+| create_agent_project / update_agent_scope / bind_agent_dataset | 创建项目、保存待确定的检索草稿、绑定就绪数据。正式研究前在工作台确认专利清单，再读取最新上下文 |
 | create_agent_research / adopt_agent_research | 明确新研究或切换采用项，保留历史 |
 | start_semantic_analysis | 冻结原文、范围、数据和宿主模型/技能声明 |
 | get_semantic_batch / submit_semantic_batch | 按批次读取和提交语义结果，保留检查点 |

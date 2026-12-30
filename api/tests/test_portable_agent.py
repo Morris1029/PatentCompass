@@ -51,6 +51,8 @@ def source(db_session, project):
                 publication_number=f"EXAMPLE-{index}-{suffix}A", publication_date=date(2025, 1, 1), kind_code="A"))
     project.dataset_version_id = version.id
     db_session.flush()
+    from conftest import freeze_sample
+    freeze_sample(db_session, project)
     return project
 
 
@@ -225,9 +227,20 @@ def test_progress_idempotency_cancel_and_source_change(db_session, source):
 
 
 def test_context_change_prevents_external_analysis_overwriting_new_scope(db_session, source):
+    from app import exploration, schemas
+    from app.main import adopt_explore_scope
     task = submit_all(db_session, start(db_session, source))
-    call(db_session, "update_agent_scope", {"project_id": source.id, "expected_scope_version_id": source.scope_version_id,
-        "changes": {"q": "other"}, "confirmed": True})
+    with pytest.raises(AppError) as error:
+        call(db_session, "update_agent_scope", {"project_id": source.id, "expected_scope_version_id": source.scope_version_id,
+            "changes": {"q": "other"}, "confirmed": True})
+    assert error.value.code == "SCOPE_SELECTION_REQUIRED"
+    group = exploration.create_selection(db_session, source, None, exploration.Selection(
+        version=source.dataset_version_id, scope=source.scope_version_id, search_scope="dataset",
+        application_number="EXAMPLE-0"))
+    assert group["count"] == 1
+    adopt_explore_scope(db_session, source, None, schemas.ExploreScopeUpdate(
+        selection_id=group["id"], operation="replace", expected_scope_version_id=source.scope_version_id,
+        expected_revision=source.revision, confirmed=True))
     db_session.flush()
     jobs.execute_run(task["run_id"])
     db_session.expire_all()
@@ -265,6 +278,8 @@ def test_multiple_batches_resume_and_retry_reuse_persisted_analysis(db_session, 
             abstract="A camera supports autonomous landing on a moving platform.",
             applicants=["A"], ipc_codes=["G01"], countries=["CN"], source_sheet="Sample", source_row=index + 4))
     db_session.flush()
+    from conftest import freeze_sample
+    freeze_sample(db_session, source)
     task = start(db_session, source)
     assert task["batch_count"] == 2 and task["total_count"] == 22
     queued = submit_all(db_session, task)

@@ -10,8 +10,10 @@ from app.config import get_settings
 from app.jobs import RunContext
 from app.main import create_app
 from app.models import AnalysisResult, Conversation, DatasetVersion, Message, Report, ReportVersion, ResearchRun, ScopeVersion, new_id
+from conftest import freeze_sample
 from test_orchestration import _confirm_execution, _message, _plan, _ready_data
 from test_reports import report_analysis
+from test_scope_proposals import execute, submit
 
 
 @pytest.fixture
@@ -51,40 +53,43 @@ def test_dataset_wait_does_not_silently_replace_concurrent_adoption(client, db_s
     assert accepted.json()["run_id"] == task["run_id"]
 
 
-def test_scope_wait_requires_explicit_acknowledgement_of_concurrent_scope(client, db_session, project, monkeypatch):
+def test_scope_wait_requires_requery_after_concurrent_adoption(client, db_session, project, monkeypatch):
     version = _ready_data(db_session, project)
     project.dataset_version_id = version.id
     db_session.get(ScopeVersion, project.scope_version_id).confirmed = False
     db_session.flush()
     _plan(monkeypatch)
-    task = _message(client, project)
-    jobs.execute_run(task["run_id"])
-    waiting = client.get(f"/api/runs/{task['run_id']}").json()
-    assert waiting["input_request"]["kind"] == "scope_confirmation"
-    concurrent = client.patch(f"/api/projects/{project.id}/scope", json={
-        "expected_scope_version_id": waiting["scope_version_id"],
-        "changes": {"goal": "Concurrent research goal", "q": "drone"}, "confirmed": True})
-    assert concurrent.status_code == 200
+    task = _message(client, project, "分析无人机技术发展趋势")
+    waiting = execute(client, task["run_id"])
+    assert waiting["input_request"]["kind"] == "scope_proposal"
+    _plan(monkeypatch, scope_changes={"goal": "Concurrent research goal"})
+    other = execute(client, _message(client, project, "研究无人机技术")["run_id"])
+    concurrent = submit(client, other, confirmed=True, confirm_all=True)
+    assert concurrent.status_code == 202, concurrent.text
     # A polling UI may know the latest ID while still displaying an older form.
-    body = {"input_request_id": waiting["input_request"]["id"], "expected_scope_version_id": concurrent.json()["id"],
-            "values": {"confirmed": True, "scope": {"goal": "Outdated form goal"}}}
+    body = {"input_request_id": waiting["input_request"]["id"],
+            "expected_scope_version_id": concurrent.json()["scope_version_id"],
+            "values": {"confirmed": True, "confirm_all": True}}
     rejected = client.post(f"/api/runs/{task['run_id']}/inputs", json=body)
     assert rejected.status_code == 409 and rejected.json()["code"] == "SCOPE_VERSION_CONFLICT"
     current = client.get(f"/api/projects/{project.id}").json()
     assert current["scope"]["content"]["goal"] == "Concurrent research goal"
-    body["values"] = {"confirmed": True, "confirm_scope_change": True, "scope": {"focus": "Explicitly reviewed"}}
-    accepted = client.post(f"/api/runs/{task['run_id']}/inputs", json=body)
+    assert submit(client, waiting, requery=True, scope={"goal": "Explicitly reviewed"}).status_code == 202
+    fresh = execute(client, task["run_id"])
+    assert fresh["input_request"]["expected_scope_version_id"] == current["scope"]["id"]
+    assert fresh["input_request"]["before_count"] == fresh["input_request"]["include_count"] == 1
+    assert client.get(f"/api/projects/{project.id}").json()["scope"] == current["scope"]
+    accepted = submit(client, fresh, confirmed=True, confirm_all=True, operation="replace")
     assert accepted.status_code == 202, accepted.text
     current = client.get(f"/api/projects/{project.id}").json()
-    assert current["scope"]["content"]["goal"] == "Concurrent research goal"
-    assert current["scope"]["content"]["focus"] == "Explicitly reviewed"
-    assert current["scope"]["content"]["q"] == "drone"
+    assert current["scope"]["content"]["goal"] == "Explicitly reviewed"
+    assert current["scope"]["number"] == 2
 
 
 def test_auto_report_reuses_full_analysis_without_statistical_downgrade(client, db_session, project, context_factory, monkeypatch):
     version = _ready_data(db_session, project)
     project.dataset_version_id = version.id
-    db_session.flush()
+    freeze_sample(db_session, project)
     result = jobs.run_analysis(context_factory(project, "analyze", {}))
     existing = db_session.get(AnalysisResult, result["analysis_id"])
     existing.summary = {**existing.summary, "semantic": {"processed_count": 1, "classified_count": 1, "review_count": 0}}

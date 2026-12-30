@@ -11,7 +11,8 @@ from app.data_service import _filtered_statement, embedding_index_condition as i
 from app.errors import AppError
 from app.models import (AnalysisResult, Dataset, DatasetVersion, Evidence, PatentApplication as Patent,
                         PatentEmbedding as Vector, PatentPublication, ResearchRun, ScopeVersion, SemanticMembership)
-from app.resource_service import owned
+from app.resource_service import owned, record
+from app.scope_members import scope_ids, selection_hash
 from app.schemas import ClassificationCorrection
 from patentcompass_core.retrieval import resolve_search
 from patentcompass_core.semantics import BATCH_SIZE, DIMENSION_LABELS, REVIEW_LABELS
@@ -81,6 +82,8 @@ def frozen(session, project_id, identifier):
     row = session.get(Evidence, str(identifier))
     if not row or row.project_id != project_id or row.kind != "explore_set":
         raise AppError(404, "SET_NOT_FOUND", "无法访问该专利集合，请返回原研究核对范围")
+    if "selection_sha256" in row.content and row.content["selection_sha256"] != selection_hash(row.content["ids"]):
+        raise AppError(409, "SELECTION_CHANGED", "冻结清单已变化，请重新检索")
     return row.content
 
 
@@ -108,12 +111,21 @@ def research_scope_statement(session, project_id, version, scope):
     row = session.get(ScopeVersion, scope)
     if not row or row.project_id != project_id:
         raise AppError(404, "SCOPE_NOT_FOUND", "原研究范围不可用")
-    return _filtered_statement([version], row.content) if version else select(Patent).where(false())
+    if not research_member_ids(session, project_id, version, scope):
+        return select(Patent).where(false())
+    return _filtered_statement([version], row.content)
 
 
 def research_member_ids(session, project_id, version, scope):
-    statement = research_scope_statement(session, project_id, version, scope)
-    return set(session.scalars(statement.with_only_columns(Patent.id)))
+    return scope_ids(session, project_id, scope, [version] if version else [], required=False)
+
+
+def scope_record(session, row, version):
+    members = research_member_ids(session, row.project_id, version, row.id)
+    fixed = row.content.get("fixed_selection") or {}
+    status = ("all" if fixed.get("full_dataset") else "selection") if members else "pending"
+    return {**record(row), "confirmed": bool(members), "status": status,
+            "application_count": len(members) or None, "number": fixed.get("number", 1) if members else 0}
 
 
 def require_research_members(session, project_id, selection):
@@ -157,7 +169,9 @@ def create_selection(session, project, research, body):
                                     "start", "end", "ipc", "ipc_exact") if args[k] is not None}
     validate_scope({"start": body.start, "end": body.end})
     research_statement = research_scope_statement(session, project.id, current, scope)
-    research_count = session.scalar(select(func.count()).select_from(research_statement.subquery()))
+    research_count = session.scalar(select(func.count()).select_from(research_statement.subquery())) or None
+    if search_scope == "research" and not research_count:
+        raise AppError(409, "SCOPE_REQUIRED", "研究范围待确定，请先从检索库选择专利")
     if parent:
         filters["application_ids"] = parent["ids"]
         base = _filtered_statement([version], {"application_ids": parent["ids"]})
@@ -202,6 +216,7 @@ def create_selection(session, project, research, body):
         meta.update({k: parent[k] for k in ("mode", "requested_mode", "fallback_reason")})
     content = {**meta, "version": version, "scope": scope, "ids": ids, "parent": args["parent"],
                "scope_application_count": research_count, "search_scope": search_scope, "base_count": base_count,
+               "selection_sha256": selection_hash(ids),
                "analysis_id": args["analysis_id"], "filters": {k: v for k, v in filters.items() if k != "application_ids"},
                "label": body.label or body.q[:200] or body.ipc or "筛选结果"}
     if version != current:
@@ -239,9 +254,8 @@ def analysis_choices(session, project, research):
     version, scope = context(project, research)
     scope_row = session.get(ScopeVersion, scope) if scope else None
     if not version or not scope_row or scope_row.project_id != project.id:
-        return {"choices": [], "scope_application_count": 0}
-    query = _filtered_statement([version], scope_row.content)
-    total = session.scalar(select(func.count()).select_from(query.subquery()))
+        return {"choices": [], "scope_application_count": None}
+    total = len(research_member_ids(session, project.id, version, scope)) or None
     rows = session.execute(select(
         AnalysisResult.id, AnalysisResult.created_at, func.jsonb_array_length(AnalysisResult.patent_ids),
         AnalysisResult.summary["semantic"], ResearchRun.payload["explore_set_id"].astext,
@@ -289,8 +303,8 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
     historical = bool(saved and (snapshot_version, scope) != (current, current_scope))
     if not version:
         return {"items": [], "version": None, "search_scope": search_scope, "total_count": 0,
-                "base_count": 0, "dataset_count": 0, "research_count": 0, "research_overlap_count": 0,
-                 "scope_application_count": 0, "research_version": current, "cross_dataset": False}
+                "base_count": 0, "dataset_count": 0, "research_count": None, "research_overlap_count": 0,
+                "scope_application_count": None, "research_version": current, "cross_dataset": False}
     ready = owned(session, DatasetVersion, version)
     if ready.status != "ready":
         raise AppError(409, "DATASET_NOT_READY", "此数据版本不可用")
@@ -382,15 +396,15 @@ def explore(session, project, research, identifier=None, analysis_id=None, searc
             if member:
                 item.update(status=member.status, labels={k: member.assignment.get(k, []) for k in taxonomy})
     return {**{k:v for k,v in saved.items() if k != "ids"}, "items": items, "version": version, "scope": scope,
-            "confirmed": scope_row.confirmed, "historical": historical,
+            "confirmed": bool(research_count), "historical": historical,
             "research_version": current, "cross_dataset": version != current,
             "analysis_id": active, "taxonomy": taxonomy, "choices": choices, "batch_size": BATCH_SIZE,
             "classification_counts": classification_counts,
             "matched_panel": ready.source_metadata.get("matched_panel"),
             "geography_note": ready.source_metadata.get("geography_note"),
             "search_scope": search_scope, "total_count": total_count, "base_count": base_count,
-            "dataset_count": dataset_count, "research_count": research_count, "research_overlap_count": research_overlap_count,
-            "scope_application_count": research_count}
+            "dataset_count": dataset_count, "research_count": research_count or None, "research_overlap_count": research_overlap_count,
+            "scope_application_count": research_count or None}
 
 
 def detail(session, project, research, patent_id, identifier, analysis_id, search_scope="research", search_dataset_version_id=None):
@@ -457,8 +471,7 @@ def execute(session, project, research, body):
     require_current(selected, *context(project, research))
     if not selected["ids"]:
         raise AppError(422, "EMPTY_SELECTION", "所选集合没有申请")
-    if not session.get(ScopeVersion, selected["scope"]).confirmed:
-        raise AppError(409, "SCOPE_REQUIRED", "请先确认研究范围并重新检索")
+    scope_ids(session, project.id, selected["scope"], [selected["version"]])
     require_research_members(session, project.id, selected)
     payload = {"explore_set_id": str(body.selection_id)}
     if research:
@@ -511,6 +524,7 @@ def execute(session, project, research, body):
 
 
 def task_filters(session, ctx):
+    scope_ids(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids)
     filters = {"scope_version_id": ctx.scope_version_id, "dataset_version_ids": ctx.dataset_version_ids}
     if identifier := ctx.payload.get("explore_set_id"):
         group = frozen(session, ctx.project_id, identifier)

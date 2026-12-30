@@ -119,7 +119,9 @@ export default function Workspace() {
   const { data: conversation, error: conversationError } = useApi(conversationId ? `/api/conversations/${conversationId}` : null);
   const { data: noticeFeed, error: noticeError } = useApi<ConversationNoticeFeed>("/api/conversation-notifications", noticeInterval);
   const { data: selectedRevision } = useReportVersion(project?.report_id, view === "report" ? query.get("version") : null);
-  const researchId = view === "chat" ? (conversationId ? conversation?.research_id : undefined) : (view === "report" ? selectedRevision?.research_id : null) || query.get("research") || project?.current_research_id;
+  const researchId = view === "chat" ? (conversationId ? conversation?.research_id : undefined)
+    : view === "report" ? selectedRevision?.research_id || query.get("research") || project?.current_research_id
+    : query.get("research") || undefined;
   const { data: research, error: researchError } = useApi(researchId ? `/api/research-versions/${researchId}` : null);
   const context = research?.context || (conversation?.research_id === researchId ? conversation?.context : undefined);
   const scopedProject = project && withResearchContext(project, research || (conversation?.research_id === researchId ? conversation?.research : undefined), context);
@@ -259,7 +261,7 @@ export default function Workspace() {
     const subjectChange = (tab === "subjects") !== ["applicants", "countries", "provinces", "cities", "offices"].includes(query.get("dim") || "");
     const resetGroup: Record<string,string|null> = subjectChange ? { dim: null, group: null, year: null } : {};
     if (view !== "workbench") navigate({ view: "workbench", research: researchId || null, tab, analysis: null, version: null, diff: null,
-      ...(view === "chat" && scopedProject?.scope?.content?.fixed_selection ? {set:null,classId:null,analysis_id:null,group:null,year:null,within:null,pg:null,job:null} : {}) });
+      ...(view === "chat" ? {set:null,classId:null,analysis_id:null,group:null,year:null,within:null,pg:null,job:null} : {}) });
     else if (["analysis", "layout"].includes(tab) && query.get("classId")) navigate({tab, analysis_id:query.get("classId"), analysis:"technology"});
     else if (["topic", "evolution", "subjects"].includes(tab)) navigate({ tab, within: null, pg: null, focusId: null, ...resetGroup });
     else navigate({ tab });
@@ -278,8 +280,8 @@ export default function Workspace() {
   };
   const inProject = !!projectId && !["projects", "reports"].includes(view);
   const side = !management && view !== "chat" && assistant?.project === projectId && assistant?.research === researchId ? assistant : undefined;
-  const linkedConversation = scopedProject?.main_conversation_id || (conversation?.research_id === researchId ? conversationId : null)
-    || (!researchId ? project?.last_conversation_id : null) || null;
+  const linkedConversation = researchId ? scopedProject?.main_conversation_id
+    : conversationId && !conversation?.research_id ? conversationId : conversations?.items.find(item => !item.research_id)?.id || null;
   const goHome = () => navigate({ project: null, conversation: null, view: "chat", research: null, tab: null });
   const library = (reports = false) => navigate({ project: null, conversation: null, research: null, view: reports ? "reports" : "projects", tab: null });
   const openProject = (item: Json) => navigate({ project: item.id, conversation: null, research: null, view: "workbench", tab: "overview", version: null, diff: null, anchor: null });
@@ -353,7 +355,9 @@ export default function Workspace() {
     <button title="新建对话" aria-label="新建对话" onClick={draft}><Plus size={17} /></button>
   </div>;
   const datasetId = researchId ? context?.dataset_version_id : project?.dataset_version_id;
-  const fixedCount = scopedProject?.scope?.content?.fixed_selection?.count;
+  const scope = scopedProject?.scope;
+  const { data: databases } = useApi<Page>(datasetId ? "/api/exploration/versions" : null);
+  const database = databases?.items.find(item => item.id === datasetId);
   return <div className={`pc-v2 ${collapsed ? "sidebar-is-collapsed" : ""} ${mobile ? "mobile-sidebar-open" : ""} ${side ? "assistant-open" : ""} workspace-view-${management ? "management" : view}`}>
     <button className="pc-mobile-nav" onClick={() => setMobile(true)} aria-label="打开项目导航" aria-expanded={mobile}>
       <Menu size={21} />{!inProject && !management && <strong>专利导航</strong>}
@@ -426,14 +430,17 @@ export default function Workspace() {
             </details>
             {research?.number && <span className="pc-version">研究 V{research.number}</span>}
             <span className="pc-spacer" />
-            {!contextLoading && project && <span className="pc-version" title={datasetId ? "数据版本 " + datasetId : undefined}>{datasetId ? "数据 " + String(datasetId).slice(0, 8) : "未绑定数据"}</span>}
+            {!contextLoading && project && <span className="pc-version" title={datasetId ? [database?.name, datasetId].filter(Boolean).join(" · ") : undefined}>
+              {database ? `检索库 ${database.total.toLocaleString("zh-CN")} 件` : datasetId ? "检索库 " + String(datasetId).slice(0, 8) : "待选检索库"}
+            </span>}
               {view !== "report" && <button className="btn secondary pc-report-entry" disabled={!project || contextLoading}
                 title={researchId ? "查看本研究的导航报告" : "查看项目导航报告"} aria-label="查看导航报告"
                 onClick={() => navigate({ view: "report", research: researchId || null, conversation: null, version: null, diff: null, anchor: null, message: null, tab: null })}>
                 <FileText size={16} /><span>查看报告</span>
               </button>}
               <button className="pc-scope" title="范围与目标" disabled={!project || contextLoading} onClick={() => openSection("scope")}>
-              <Database size={16} />{typeof fixedCount === "number" ? `${fixedCount} 件申请` : "范围与目标"}
+              <Database size={16} />{researchId ? "本研究范围" : "项目范围"} · {contextLoading || !project ? "读取中" :
+                scope?.application_count ? `V${scope.number} · ${scope.status === "all" ? "全库 " : ""}${scope.application_count.toLocaleString("zh-CN")} 件` : "待确定"}
             </button>
             {view === "chat" ? <>
               <button className="btn secondary pc-history" aria-label="历史对话" onClick={() => show("history")}><History size={17} /><span>历史对话</span></button>

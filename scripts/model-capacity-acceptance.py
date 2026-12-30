@@ -14,6 +14,8 @@ from pathlib import Path
 
 import httpx
 
+from scope_setup import adopt_sample
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"succeeded", "failed", "cancelled", "waiting_input"}
@@ -25,13 +27,19 @@ def request(client, method, path, **kwargs):
     return response.json()
 
 
+def select_sample(client, project, dataset, **filters):
+    return adopt_sample(lambda method, path, body: request(client, method, path, json=body),
+                        f"/api/projects/{project['id']}", project, dataset, **filters)
+
+
 def new_project(client, dataset, phase):
     project = request(client, "POST", "/api/projects", json={"name": f"2C2G fixture {phase} {time.time_ns()}",
                                                                "scope": {"industry": "容量验证"}})
     project = request(client, "PUT", f"/api/projects/{project['id']}/datasets", json={
         "expected_revision": project["revision"], "dataset_version_ids": [dataset]})
-    scope = request(client, "PATCH", f"/api/projects/{project['id']}/scope", json={
-        "expected_scope_version_id": project["scope_version_id"], "changes": {}, "confirmed": True})
+    if phase in {"classify-small", "index"}:
+        return project["id"], project["scope_version_id"]
+    scope = select_sample(client, project, dataset)
     return project["id"], scope["id"]
 
 
@@ -43,12 +51,11 @@ def narrow_scope(client, project, scope, dataset, count, sample_ids=None):
     else:
         ids = sample_ids
     assert len(ids) == count and len(set(ids)) == count
-    selection = request(client, "POST", path, json={"version": dataset, "scope": scope, "search_scope": "dataset",
-                                                  "mode": "field", "ids": ids})
-    adopted = request(client, "POST", f"{path}/scope", json={"selection_id": selection["id"],
-                       "expected_scope_version_id": scope, "operation": "replace"})
-    assert adopted["new_count"] == count
-    return ids, adopted["scope_version_id"]
+    current = request(client, "GET", f"/api/projects/{project}")
+    assert current["scope_version_id"] == scope
+    adopted = select_sample(client, current, dataset, mode="field", ids=ids)
+    assert adopted["application_count"] == count
+    return ids, adopted["id"]
 
 
 def percentile(values, proportion):

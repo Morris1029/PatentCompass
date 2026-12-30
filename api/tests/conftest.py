@@ -109,6 +109,24 @@ def project(db_session):
     return row
 
 
+def freeze_sample(session, project):
+    """Explicitly approve all applications in a controlled analysis fixture."""
+    from sqlalchemy import select
+    from app.models import Evidence, PatentApplication
+    scope = session.get(ScopeVersion, project.scope_version_id)
+    version = project.dataset_version_id
+    ids = list(session.scalars(select(PatentApplication.id).where(PatentApplication.dataset_version_id == version)))
+    assert ids
+    evidence = Evidence(project_id=project.id, kind="explore_set",
+                        content={"ids": ids, "version": version, "scope": scope.id, "search_scope": "dataset"})
+    session.add(evidence)
+    session.flush()
+    scope.confirmed = True
+    scope.content = {**scope.content, "fixed_selection": {
+        "id": evidence.id, "version": version, "count": len(ids), "full_dataset": True}}
+    session.flush()
+
+
 @pytest.fixture
 def context_factory(db_session):
     def make(project=None, kind="analyze", payload=None):

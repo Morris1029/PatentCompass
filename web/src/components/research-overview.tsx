@@ -61,7 +61,7 @@ export default function ResearchOverview({ project, analysis, navigate, actions,
   const summary = analysis?.summary || data;
   const steps = [
     { title: "数据准备", done: !!project.dataset_version_id, status: project.dataset_version_id ? "已选择数据" : "待准备" },
-    { title: "范围与目标", done: !!project.scope?.confirmed, status: project.scope?.confirmed ? "已确认" : "待确认" },
+    { title: "研究范围", done: !!project.scope?.application_count, status: project.scope?.application_count ? `V${project.scope.number} · ${project.scope.application_count} 件` : "待确定" },
     { title: "分析与图表", done: !!analysis?.analysis_id, status: analysis?.analysis_id ? "已有分析结果" : "待生成" },
     { title: "导航报告", done: !!project.current_report_version_id, status: project.current_report_version_id ? "已生成" : "待生成" },
   ];
@@ -108,7 +108,7 @@ export default function ResearchOverview({ project, analysis, navigate, actions,
       {art}
       <div className="study-kicker"><WorkspaceIcon name="compass" size={17} />{first ? mock ? "模拟方案" : "研究建议" : "研究目标"}</div>
       <h2>{first?.title || first?.direction || project.name}</h2>
-      <InsightText key={analysis?.analysis_id} text={first?.description || scope?.goal || "在对话中描述研发问题，选择专利数据并确认研究范围。"} />
+      <InsightText key={analysis?.analysis_id} text={first?.description || scope?.goal || (project.scope?.application_count ? "可基于已确认的申请清单开展分析。" : "在对话中描述研发问题，助手会检索专利，供你确认研究范围。")} />
       <div className="pc-actions">
         {available ? <>
           {first ? <button className="btn secondary" onClick={() => navigate({ tab: "layout", analysis: null, analysis_id: analysis?.analysis_id })}>查看布局计划 →</button>
@@ -151,7 +151,7 @@ export default function ResearchOverview({ project, analysis, navigate, actions,
       {scope?.goal && <p>{scope.goal}</p>}
       <ol>{steps.map(step => <li key={step.title}>{step.done && <WorkspaceIcon name="check" size={16} />}{step.title} · {step.status}</li>)}</ol>
       <div className="pc-actions">{[
-        ["入选申请", summary?.application_count], ["公开标识", summary?.publication_count], ["行级摘要", summary?.abstract_count],
+        ["入选申请", summary?.application_count ?? project.scope?.application_count], ["公开标识", summary?.publication_count], ["行级摘要", summary?.abstract_count],
       ].map(([label, value]) => <span key={label}>{label} <strong>{value ?? "—"}</strong></span>)}</div>
     </details>
     {children}

@@ -617,22 +617,33 @@ def read_analysis(session, analysis_id, view):
     return {"analysis_id": analysis.id, "view": view, "result": value, "records": []}
 
 
-def conversation_tool(session, name, filters, *, project_id, scope_version_id, dataset_version_ids, analysis_id=None, exploration=None):
+def conversation_tool(session, name, filters, *, project_id, scope_version_id, dataset_version_ids, analysis_id=None,
+                      exploration=None, historical=False):
     """Conversation tools supply frozen context to the same explicit read services."""
-    if name == "read_analysis":
-        if not analysis_id:
-            return {"status": "unavailable", "reason": "此任务未绑定冻结分析", "records": []}
-        return read_analysis(session, analysis_id, filters["view"])
     if name == "search_materials":
         return search_materials(session, project_id, filters["q"])
+    analysis = owned(session, AnalysisResult, analysis_id) if analysis_id and exploration is None else None
+    if analysis and (analysis.project_id != project_id or analysis.scope_version_id != scope_version_id
+                     or analysis.dataset_version_ids != dataset_version_ids):
+        raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "引用分析与本轮数据或范围版本不一致")
+    if exploration is None and not historical:
+        from app.scope_members import require_analysis_scope, scope_ids
+        if analysis:
+            require_analysis_scope(session, project_id, scope_version_id, dataset_version_ids, analysis)
+        else:
+            scope_ids(session, project_id, scope_version_id, dataset_version_ids)
+    if name == "read_analysis":
+        if not analysis:
+            return {"status": "unavailable", "reason": "此任务未绑定冻结分析", "records": []}
+        return read_analysis(session, analysis_id, filters["view"])
     from app import data_service
     project = owned(session, Project, project_id)
     query = {**{key: value for key, value in filters.items() if key != "queries"},
              "scope_version_id": scope_version_id, "dataset_version_ids": dataset_version_ids, "mode": "keywords"}
     if exploration is not None:
         query.update(exploration, scope_version_id=None)
-    elif analysis_id:
-        query["application_ids"] = owned(session, AnalysisResult, analysis_id).patent_ids
+    elif analysis:
+        query["application_ids"] = analysis.patent_ids
     identifiers, counts = {}, []
     for search in filters.get("queries") or [filters.get("q", "")]:
         found = data_service.search_patents(session, project, {**query, "q": search}, ids_only=True)

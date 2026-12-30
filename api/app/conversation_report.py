@@ -12,7 +12,7 @@ from app.conversation_versions import history_before
 from app.db import session_scope
 from app.errors import AppError
 from app.models import Message, Report, ReportVersion, ResearchRun
-from app.orchestration import confirm_study_scope, _require_data_scope
+from app.scope_proposals import ensure_scope
 
 
 def _version(ctx, version_id=None):
@@ -275,11 +275,7 @@ def generate(ctx, state):
     complete = route.get("complete_study")
     if not state["artifacts"].get("report_version_id"):
         if not ctx.payload.get("research_decision"):
-            if complete:
-                from app.autonomous_study import pin_scope
-                pin_scope(ctx, route)
-            confirm_study_scope(ctx, route)
-            _require_data_scope(ctx)
+            ensure_scope(ctx, route)
             load_skill(ctx, state, "patent-navigation-report")
             load_skill(ctx, state, "patent-evidence-qa")
             tool(ctx, state, "prepare_agent_action", action="generate_report",

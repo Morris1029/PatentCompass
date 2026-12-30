@@ -73,6 +73,8 @@ def _source(db_session, project, name):
 
 
 def _ready_dataset(db_session, project):
+    from conftest import freeze_sample
+
     source = _source(db_session, project, "execution.xlsx")
     dataset = Dataset(owner_id=project.owner_id, name="Execution sample", source_sha256="a" * 64)
     db_session.add(dataset)
@@ -81,7 +83,11 @@ def _ready_dataset(db_session, project):
     db_session.add(version)
     db_session.flush()
     project.dataset_version_id = version.id
+    db_session.add(PatentApplication(application_number="PCT/EXECUTION/1", title="UAV landing",
+                   abstract="Autonomous landing", source_sheet="Patents", source_row=2,
+                   dataset_version_id=version.id, application_date=date(2024, 1, 1)))
     db_session.flush()
+    freeze_sample(db_session, project)
     return version
 
 
@@ -118,11 +124,7 @@ def test_retrieval_approval_covers_material_search_and_followup_queries_without_
                                 location={"paragraph": 1}, text="landing reference", text_sha256="b" * 64))
     db_session.flush()
     version = _ready_dataset(db_session, project)
-    record = PatentApplication(application_number="PCT/EXECUTION/1", title="UAV landing",
-                               abstract="Autonomous landing", source_sheet="Patents", source_row=2,
-                               dataset_version_id=version.id, application_date=date(2024, 1, 1))
-    db_session.add(record)
-    db_session.flush()
+    record = db_session.scalar(select(PatentApplication).where(PatentApplication.dataset_version_id == version.id))
     model_calls, queries = [], []
 
     def model(messages, tools=None):
@@ -173,6 +175,7 @@ def test_retrieval_approval_covers_material_search_and_followup_queries_without_
 
 def test_reading_existing_analysis_does_not_request_execution_confirmation(
         db_session, project, monkeypatch, client, configured_chat):
+    _ready_dataset(db_session, project)
     calls = []
 
     def model(messages, tools=None):
@@ -248,6 +251,7 @@ def test_cancelling_pending_retrieval_never_searches(
 
 def test_retry_reuses_approval_and_anchors_original_user_message(
         db_session, project, monkeypatch, client, configured_chat):
+    _ready_dataset(db_session, project)
     model_calls, searches = [], []
 
     def model(messages, tools=None):
@@ -347,6 +351,7 @@ def test_stale_execution_confirmation_refreshes_before_approving_changed_project
 
 def test_project_scope_change_between_searches_requires_approval_without_replaying_saved_work(
         db_session, project, monkeypatch, client, configured_chat):
+    _ready_dataset(db_session, project)
     model_calls, queries = [], []
     original_scope = project.scope_version_id
 

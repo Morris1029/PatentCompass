@@ -146,10 +146,14 @@ def update_scope(session, project, expected_id, changes, confirmed, research=Non
     if current_id != str(expected_id):
         raise AppError(409, "SCOPE_VERSION_CONFLICT", "范围已被更新，请刷新后重试")
     old = session.get(ScopeVersion, current_id)
+    if not selection:
+        version, _ = exploration.context(project, research)
+        if confirmed or exploration.research_member_ids(session, project.id, version, current_id):
+            raise AppError(409, "SCOPE_SELECTION_REQUIRED", "请检索并确认实际专利清单，范围草稿不能替换已确认的研究范围")
     content = validate_scope({**old.content, **changes}, inherited=old.content)
     if selection:
         if exact_selection:
-            for key in ("q", "applicant", "ipc", "start", "end", "application_start", "application_end"):
+            for key in ("q", "applicant", "ipc", "start", "end", "application_start", "application_end", "source_region", "coverage"):
                 content.pop(key, None)
         content["fixed_selection"] = selection
     number = session.scalar(select(func.max(ScopeVersion.number)).where(ScopeVersion.project_id == project.id)) or 0
@@ -170,37 +174,54 @@ def update_scope(session, project, expected_id, changes, confirmed, research=Non
     return scope
 
 
-def adopt_explore_scope(session, project, research, body):
+def adopt_explore_scope(session, project, research, body, *, changes=None, method=None):
+    from app.scope_members import selection_hash
     current, scope_id = exploration.context(project, research)
     if scope_id != str(body.expected_scope_version_id):
         raise AppError(409, "SCOPE_VERSION_CONFLICT", "范围已被更新，请刷新后重试")
     selected = exploration.frozen(session, project.id, body.selection_id)
+    if selected.get("research_id") != (research.id if research else None):
+        raise AppError(409, "SELECTION_CHANGED", "所选集合属于其他研究，请在目标研究重新检索")
     exploration.require_selection_context(selected, current, scope_id)
     version = selected["version"]
     cross_dataset = version != current
     revision = research.revision if research else project.revision
-    if (body.expected_revision is not None or cross_dataset) and body.expected_revision != revision:
+    if body.expected_revision != revision:
         raise AppError(409, "PROJECT_REVISION_CONFLICT", "项目或研究已发生变化，请刷新后重试")
     if cross_dataset and body.operation == "add":
         raise AppError(409, "CROSS_DATASET_ADOPTION_REQUIRED", "请将跨库集合设为研究范围或创建新研究")
-    if cross_dataset and not body.preview and not body.confirmed:
-        raise AppError(409, "CROSS_DATASET_CONFIRMATION_REQUIRED", "请确认采用新数据库及所选研究范围")
+    if not body.preview and not body.confirmed:
+        raise AppError(409, "CONFIRMATION_REQUIRED", "请明确确认采用所选研究范围")
     selected_ids = set(selected["ids"])
     if not selected_ids:
         raise AppError(422, "EMPTY_SELECTION", "所选集合没有申请")
-    if owned(session, DatasetVersion, version).status != "ready":
+    dataset = owned(session, DatasetVersion, version)
+    if dataset.status != "ready":
         raise AppError(409, "DATASET_NOT_READY", "请选择就绪的数据版本")
     available = session.scalar(select(func.count()).select_from(PatentApplication).where(
         PatentApplication.dataset_version_id == version, PatentApplication.id.in_(selected_ids)))
-    if available != len(selected_ids):
+    if available != len(selected_ids) or available != len(selected["ids"]):
         raise AppError(409, "INCOMPLETE_SELECTION", "原集合存在不可访问记录")
     previous = exploration.research_member_ids(session, project.id, current, scope_id)
+    if not previous and body.operation != "replace":
+        raise AppError(409, "SCOPE_REQUIRED", "首次采用请将选中的专利设为研究范围")
     members = previous | selected_ids if body.operation == "add" else selected_ids
-    result = {"count": len(selected_ids), "previous_count": len(previous), "new_count": len(members),
+    total = session.scalar(select(func.count()).select_from(PatentApplication).where(
+        PatentApplication.dataset_version_id == version))
+    if method and method.get("dataset_count", total) != total:
+        raise AppError(409, "DATASET_CHANGED", "检索库件数已变化，请重新检索并核对清单")
+    full = len(members) == total
+    if full and not body.preview and not body.confirm_all:
+        raise AppError(409, "FULL_DATASET_CONFIRMATION_REQUIRED", f"将采用全库 {total} 件申请，请明确确认全库分析")
+    result = {"count": len(selected_ids), "previous_count": len(previous) or None, "new_count": len(members),
+              "full_dataset": full, "expected_revision": revision, "dataset_name": session.get(Dataset, dataset.dataset_id).name,
               "scope_version_id": scope_id, "research_id": research.id if research else None,
               "previous_version": current, "new_version": version, "cross_dataset": cross_dataset}
-    if body.preview or (body.operation == "add" and previous == members and
-                        session.get(ScopeVersion, scope_id).confirmed):
+    old = session.get(ScopeVersion, scope_id).content.get("fixed_selection") or {}
+    if body.operation == "add" and previous == members:
+        result["number"] = old.get("number", 1)
+        return result
+    if body.preview:
         return result
 
     if members == selected_ids:
@@ -223,10 +244,17 @@ def adopt_explore_scope(session, project, research, body):
         set_context(session, research, scope_id=scope_id, dataset_ids=[version], analysis_id=None)
         result.update(research_id=research.id, conversation_id=research.main_conversation_id)
 
-    scope = update_scope(session, project, scope_id, {}, True, research,
-                         selection={"id": selection_id, "version": version, "count": len(members)},
+    number = old.get("number", 1) + 1 if previous and body.operation != "new" else 1
+    method = method or {"strategy": selected.get("label") or "手动选择", "filters": selected.get("filters", {}),
+                        "candidate_count": len(selected_ids), "include_count": len(selected_ids),
+                        "fallback_reason": selected.get("fallback_reason"), "mode": selected.get("mode")}
+    method = {**method, "dataset_name": result["dataset_name"],
+              "dataset_count": total, "operation": body.operation, "previous_count": len(previous) or None}
+    scope = update_scope(session, project, scope_id, changes or {}, True, research,
+                         selection={"id": selection_id, "version": version, "count": len(members), "number": number,
+                                    "full_dataset": full, "selection_sha256": selection_hash(members), "method": method},
                          exact_selection=True, dataset_version=version if cross_dataset else None)
-    return {**result, "scope_version_id": scope.id}
+    return {**result, "scope_version_id": scope.id, "number": number}
 
 
 def select_run_dataset(session, run, project, research, values):
@@ -325,19 +353,7 @@ def make_message(session, project, conversation, message):
     pin = message.selection_id and message.content.strip().rstrip("。") in {
         "固定此集合为研究范围并生成态势分析", "固定此集合为研究范围并完成语义分类"}
     if pin:
-        project = owned(session, Project, project.id, lock=True)
-        if research:
-            research = owned(session, ResearchVersion, research.id, lock=True)
-        group = exploration.frozen(session, project.id, message.selection_id)
-        exploration.require_current(group, *exploration.context(project, research))
-        if not session.get(ScopeVersion, group["scope"]).confirmed:
-            raise AppError(409, "SCOPE_REQUIRED", "请先确认研究范围")
-        current_ids = exploration.research_member_ids(session, project.id, group["version"], group["scope"])
-        update_scope(session, project, group["scope"], {}, True, research, selection={
-            "id": str(message.selection_id), "version": group["version"], "count": len(group["ids"])},
-            exact_selection=not set(group["ids"]).issubset(current_ids))
-        message = message.model_copy(update={"action": "analyze", "semantic_mode":
-            "full" if "语义分类" in message.content else "off"})
+        raise AppError(409, "SCOPE_SELECTION_REQUIRED", "请先在专利清单中确认采用，再发起分析")
     if message.action in {"analyze", "generate_report"} and not (research.dataset_version_ids if research else project.dataset_version_id):
         raise AppError(409, "DATASET_REQUIRED", "请先绑定就绪的数据版本")
     row = Message(conversation_id=conversation.id, role="user", content=message.content,
@@ -349,24 +365,19 @@ def make_message(session, project, conversation, message):
                      **({"agent_runtime_version": 1} if get_settings().llm_enabled or message.action in {"auto", "chat"}
                         or message.semantic_mode == "full" or message.report_mode == "ai" else {}),
                      **({"research_id": research.id} if research else {})}, conversation.id)
-    if not research and message.action in {"chat", "auto"} and project.current_analysis_id:
+    if (not research and message.action in {"chat", "auto"} and project.current_analysis_id
+            and exploration.research_member_ids(session, project.id, project.dataset_version_id, run.scope_version_id)):
         analysis = session.get(AnalysisResult, project.current_analysis_id)
         if analysis.scope_version_id == run.scope_version_id and analysis.dataset_version_ids == run.dataset_version_ids:
             run.payload = {**run.payload, "analysis_id": analysis.id}
     from app.conversation_routing import requests_dataset_search
     if message.action == "chat" and not message.reference and requests_dataset_search(message.content):
         run.payload = {**run.payload, "reference_version_id": None, "analysis_id": None}
-    elif message.action == "chat" and not message.reference and not run.payload.get("reference_version_id"):
-        report = session.scalar(select(Report).where(Report.project_id == project.id))
-        if report and report.current_version_id:
-            run.payload = {**run.payload, "reference_version_id": report.current_version_id}
-    if message.reference or (message.action == "chat" and run.payload.get("reference_version_id")):
-        version = session.get(ReportVersion, str(message.reference.report_version_id) if message.reference else run.payload["reference_version_id"])
+    if message.reference:
+        version = session.get(ReportVersion, str(message.reference.report_version_id))
         run.scope_version_id, run.dataset_version_ids = version.scope_version_id, list(version.dataset_version_ids)
         run.payload = {**run.payload, "reference_version_id": version.id, "analysis_id": version.analysis_id}
-    if pin:
-        run.payload = {**run.payload, "fixed_set_id": str(message.selection_id), "reference_version_id": None}
-    if message.selection_id and not pin:
+    if message.selection_id:
         group = exploration.frozen(session, project.id, message.selection_id)
         run.scope_version_id, run.dataset_version_ids = group["scope"], [group["version"]]
         run.payload = {**run.payload, "explore_set_id": str(message.selection_id),
@@ -489,7 +500,9 @@ def create_app(start_dispatcher=True):
     @app.post("/api/projects", response_model=schemas.ProjectResponse, status_code=201, tags=["projects"])
     def create_project(body: schemas.ProjectCreate, request: Request, response: Response, session: DB):
         def action():
-            return record(create_project_record(session, body.name, dict(body.scope)))
+            project = create_project_record(session, body.name, dict(body.scope))
+            scope = session.get(ScopeVersion, project.scope_version_id)
+            return {**record(project), "scope": exploration.scope_record(session, scope, project.dataset_version_id)}
         return mutate(session, request, response, body.model_dump(mode="json"), action, 201)
 
     @app.get("/api/projects", response_model=schemas.Page[schemas.ProjectResponse], tags=["projects"])
@@ -511,7 +524,9 @@ def create_app(start_dispatcher=True):
                                 ResearchRun.status.not_in(TERMINAL)).order_by(ResearchRun.created_at)).all()
         last = session.scalar(select(Conversation).where(Conversation.project_id == project.id)
                               .order_by(Conversation.created_at.desc(), Conversation.id.desc()).limit(1))
-        return {**record(project), "scope": record(scope),
+        scope_data = exploration.scope_record(session, scope, project.dataset_version_id)
+        return {**record(project), "scope": scope_data,
+                "current_analysis_id": project.current_analysis_id if scope_data["confirmed"] else None,
                 "dataset_version_ids": [project.dataset_version_id] if project.dataset_version_id else [],
                 "report_id": report.id if report else None,
                 "current_report_version_id": report.current_version_id if report else None,
@@ -534,7 +549,8 @@ def create_app(start_dispatcher=True):
             project = owned(session, Project, id, lock=True)
             research = research_for(session, project, body.research_id)
             scope = update_scope(session, project, body.expected_scope_version_id, body.changes, body.confirmed, research)
-            return {**record(scope), "project_revision": research.revision if research else project.revision,
+            return {**exploration.scope_record(session, scope, exploration.context(project, research)[0]),
+                    "project_revision": research.revision if research else project.revision,
                     "analysis_status": "stale" if project.current_analysis_id else "not_generated"}
         return mutate(session, request, response, body.model_dump(mode="json"), action)
 
@@ -914,6 +930,12 @@ def create_app(start_dispatcher=True):
     def run_status(id: UUID, session: DB, view: Literal["full", "progress"] = "full"):
         return task_service.get_run(session, id, view=view)
 
+    @app.get("/api/runs/{id}/scope-candidates", tags=["runs"])
+    def scope_candidates(id: UUID, input_request_id: UUID, session: DB, offset: int = Query(0, ge=0),
+                         limit: int = Query(25, ge=1, le=200), status: Literal["include", "review", "exclude"] | None = None):
+        from app.scope_proposals import candidates
+        return candidates(session, owned(session, ResearchRun, id), input_request_id, status, offset, limit)
+
     @app.get("/api/runs/{id}/events", tags=["runs"], response_class=StreamingResponse,
              responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}})
     def run_events(id: UUID, session: DB, after: int = Query(0, ge=0), last_event_id: str | None = Header(None)):
@@ -974,14 +996,17 @@ def create_app(start_dispatcher=True):
             submitted_scope = body.values.get("scope")
             if "scope" in body.values and not isinstance(submitted_scope, dict):
                 raise AppError(422, "INVALID_SCOPE", "研究范围需要使用表格字段值")
-            if kind == "execution_confirmation":
-                from app.conversation_execution import execution_context, execution_request, scope_editable_for_run
+            if kind == "scope_proposal":
+                from app.scope_proposals import submit
+                forwarded = submit(session, project, research, run, body)
+            elif kind == "execution_confirmation":
+                from app.conversation_execution import execution_context, execution_request
                 if body.values.get("confirmed") is not True:
                     raise AppError(422, "CONFIRMATION_REQUIRED", "请明确确认本轮操作")
+                if submitted_scope is not None:
+                    raise AppError(409, "SCOPE_SNAPSHOT_FIXED", "请通过检索预览调整研究清单，执行授权不能改写范围")
                 if run.input_request.get("context") != execution_context(session, run):
                     run.input_request = execution_request(session, run, run.input_request["actions"], changed=True)
-                    if submitted_scope is not None:
-                        run.input_request = {**run.input_request, "scope": {**run.input_request.get("scope", {}), **submitted_scope}}
                     emit_event(session, run.id, "input.required", run.input_request)
                     return task_result(run)
                 from app.conversation_execution import accept_execution
@@ -993,30 +1018,7 @@ def create_app(start_dispatcher=True):
             elif kind == "dataset_selection":
                 select_run_dataset(session, run, project, research, body.values)
             elif kind in {"scope_confirmation", "plan_confirmation"}:
-                if body.values.get("confirmed") is not True:
-                    raise AppError(422, "CONFIRMATION_REQUIRED", "需要明确确认研究范围")
-                current_scope = research.scope_version_id if research else project.scope_version_id
-                if current_scope != run.scope_version_id and body.values.get("confirm_scope_change") is not True:
-                    raise AppError(409, "SCOPE_VERSION_CONFLICT", "项目范围已变化，请核对最新范围后明确重新确认",
-                                   {"scope_version_id": current_scope})
-                proposed = run.input_request.get("changes", {}) if kind == "plan_confirmation" else run.input_request.get("scope", {})
-                changes = {**proposed, **(submitted_scope or {})}
-                if run.input_request.get("initial_scope"):
-                    confirmed_content = {**session.get(ScopeVersion, current_scope).content, **changes}
-                    if any(not isinstance(confirmed_content.get(field), str) or not confirmed_content[field].strip() for field in ("industry", "goal")):
-                        raise AppError(422, "SCOPE_GOAL_REQUIRED", "请填写研究领域和研究目标后确认")
-                    if run.input_request.get("require_dataset") or body.values.get("dataset_version_id"):
-                        select_run_dataset(session, run, project, research, body.values)
-                    run.payload = {**run.payload, "plan_confirmed": True}
-                scope = update_scope(session, project, body.expected_scope_version_id, changes, True, research)
-                run.scope_version_id = scope.id
-                if kind == "scope_confirmation":
-                    run.payload = {**run.payload, "plan_confirmed": True}
-                if kind == "plan_confirmation":
-                    run.payload = {**run.payload, "plan_confirmed": True,
-                                   "plan": {**run.payload.get("plan", {}), "scope_changes": changes}}
-                run.payload = {key: value for key, value in run.payload.items()
-                               if key not in {"analysis_id", "execution_authorization"}}
+                raise AppError(409, "SCOPE_SELECTION_REQUIRED", "旧版范围确认已失效，请重新发起研究并确认清单")
             elif kind == "report_target":
                 if body.values.get("confirmed") is not True:
                     raise AppError(422, "CONFIRMATION_REQUIRED", "请明确确认修改目标与报告采用版本")
@@ -1067,7 +1069,10 @@ def create_app(start_dispatcher=True):
                       research_id: UUID | None = None, include_memberships: bool = True):
         project = owned(session, Project, id)
         research = research_for(session, project, research_id)
-        analysis_id = str(analysis_id) if analysis_id else research.analysis_id if research else project.current_analysis_id
+        version, scope = exploration.context(project, research)
+        active = bool(exploration.research_member_ids(session, project.id, version, scope))
+        if not analysis_id and active:
+            analysis_id = research.analysis_id if research else project.current_analysis_id
         if run_id:
             run = owned(session, ResearchRun, run_id,
                         columns=(ResearchRun.id, ResearchRun.owner_id, ResearchRun.project_id, ResearchRun.status))
@@ -1115,7 +1120,7 @@ def create_app(start_dispatcher=True):
                                PatentApplication.id.in_([r["application_id"] for r in reviews]))).all())
                     for review in reviews:
                         review["application_number"] = numbers.get(review["application_id"])
-        stale = analysis.scope_version_id != (research.scope_version_id if research else project.scope_version_id) or analysis.dataset_version_ids != (research.dataset_version_ids if research else [project.dataset_version_id])
+        stale = not active or analysis.scope_version_id != scope or analysis.dataset_version_ids != [version]
         payload = {"status": "stale" if stale else selected.get("status", "ready"), "analysis_id": analysis.id,
                    "run_id": analysis.run_id, "scope_version_id": analysis.scope_version_id,
                    "dataset_version_ids": analysis.dataset_version_ids, "data": selected,

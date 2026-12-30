@@ -176,7 +176,9 @@ def test_full_semantic_report_contains_real_classification_matrix_and_readable_s
                  "supporting_application_ids": [application_id], "conditions": ["逐条核对原文"], "risks": [],
                  "phases": [{"id": "phase-review", "title": "原文核查", "actions": [{"id": "action-verify", "title": "检查权利要求"}]}]}
     report_analysis.views = {
-        "technology": {"status": "ready", "data": {"classification": "semantic", "coverage": {
+        "technology": {"status": "ready", "data": {"classification": "semantic",
+            "memberships": [{"application_id": application_id, "elements": ["element-visual"],
+                             "methods": ["method-visual"], "scenarios": ["scenario-landing"]}], "coverage": {
             "processed_count": 1, "classified_count": 1, "review_count": 0}, "taxonomy": {
                 "elements": [{"id": "element-visual", "label": "视觉传感器", "count": 1}],
                 "methods": [{"id": "method-visual", "label": "视觉识别", "count": 1}],

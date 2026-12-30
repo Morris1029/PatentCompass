@@ -548,6 +548,9 @@ def test_decision_depends_on_the_original_request_and_the_specific_research_task
         writer.check_alignment("region", "action", "只需评估路径重规划与导航精度。")
     writer.check_alignment("region", "action", "收集项目实际地点与采购需求，逐一核对招标项目与当地使用单位的反馈。")
     assert writer.decision_topic({**source, "prior_questions": ["样本的申请量一直在涨吗"]}) == "annual"
+    combined = {**source, "prior_questions": [], "user_brief": "洗碗机全流程研究，分析技术发展趋势和主要竞争企业"}
+    assert writer.decision_topic(combined) == "choice"
+    assert writer.decision_topic({**combined, "user_brief": "洗碗机专利申请量年度趋势"}) == "annual"
     with pytest.raises(ValueError):
         writer.check_alignment("annual", "comparison", "设计同条件跌落试验，判断技术含金量。")
     writer.check_alignment("annual", "comparison", "分年检查样本的收录边界，判断申请人改名是否影响原名排行。")
@@ -697,8 +700,15 @@ def test_chat_fixed_set_to_strategy_report_and_export(client, source, db_session
         on_delta("已完成。")
         return {"content": "已完成。"}
     monkeypatch.setattr(model_provider, "stream_chat", answer)
+    rejected = client.post(f"/api/projects/{source.id}/conversations", json={"initial_message": {
+        "content": "固定此集合为研究范围并完成语义分类", "selection_id": group["id"], "action": "auto"}})
+    assert rejected.status_code == 409 and rejected.json()["code"] == "SCOPE_SELECTION_REQUIRED"
+    adopted = client.post(f"/api/projects/{source.id}/explore/scope", json={"operation": "replace",
+        "selection_id": group["id"], "expected_revision": source.revision,
+        "expected_scope_version_id": source.scope_version_id, "confirmed": True, "confirm_all": True})
+    assert adopted.status_code == 200, adopted.text
     turn = client.post(f"/api/projects/{source.id}/conversations", json={"initial_message": {
-        "content": "固定此集合为研究范围并完成语义分类", "selection_id": group["id"], "action": "auto"}}).json()
+        "content": "完成语义分类", "semantic_mode": "full", "action": "auto"}}).json()
 
     def finish(turn):
         jobs.execute_run(turn["run_id"])
@@ -708,6 +718,8 @@ def test_chat_fixed_set_to_strategy_report_and_export(client, source, db_session
 
     first = finish(turn)
     analysis = db_session.get(AnalysisResult, first["analysis_id"])
+    assert analysis.scope_version_id == adopted.json()["scope_version_id"]
+    assert set(analysis.patent_ids) == {a.id, b.id}
     assert analysis.summary["semantic"]["total_count"] == 2
 
     def script():

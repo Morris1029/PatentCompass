@@ -17,6 +17,7 @@ from app.errors import AppError
 from app.models import (AnalysisResult, Chart, Evidence, Message, PatentApplication,
                         Project, Report, ReportVersion, ResearchRun, ScopeVersion)
 from app.resource_service import owned, public_value
+from app.scope_proposals import ensure_scope
 from app.study_evidence import exploration_filters, is_exploration
 from patentcompass_agent import files, list_skills, read_system_prompt
 
@@ -71,10 +72,17 @@ def _context(ctx):
             materials = {"preview": serialized[:60000], "truncated": True,
                          "sources": [{"material_id": item["material_id"], "name": item["name"]} for item in materials]}
         from app.agent_service import context_assets
-        target_id = run.payload.get("reference_version_id") or run.payload.get("plan_report_version_id")
-        if not target_id and not is_exploration(ctx):
+        target_id = run.payload.get("reference_version_id")
+        action = (run.payload.get("plan") or run.payload.get("agent_runtime", {}).get("route", {})).get("action")
+        if not target_id and action in {"revise_report", "restore_report", "export"}:
+            target_id = run.payload.get("plan_report_version_id")
+        if not target_id and action in {"revise_report", "restore_report", "export"} and not is_exploration(ctx):
             report = session.scalar(select(Report).where(Report.project_id == project.id))
             target_id = report.current_version_id if report else None
+        if run.payload.get("analysis_id") and not target_id and not is_exploration(ctx):
+            from app.scope_members import require_analysis_scope
+            require_analysis_scope(session, project.id, run.scope_version_id, run.dataset_version_ids,
+                                   session.get(AnalysisResult, run.payload["analysis_id"]))
         assets = context_assets(session, project.id, {"analysis_id": run.payload.get("analysis_id")}, target_id)
         drafting = (run.payload.get("plan", {}).get("action") == "generate_report"
                     and not run.payload.get("agent_runtime", {}).get("artifacts", {}).get("report_version_id"))
@@ -158,7 +166,7 @@ def definitions():
 
 
 def _prepare(ctx, arguments):
-    from app.orchestration import Plan, _require_data_scope, _require_scope_confirmation, prepare_execution, wait_for_input
+    from app.orchestration import Plan, prepare_execution, wait_for_input
     proposed = Plan.model_validate(arguments).model_dump(mode="json")
     if is_exploration(ctx) and (proposed["action"] != "chat" or proposed["scope_changes"]):
         raise AppError(409, "TEMPORARY_SELECTION", "本轮仅探索专利，请先明确纳入研究再保存成果")
@@ -174,15 +182,13 @@ def _prepare(ctx, arguments):
     if (not ctx.payload.get("plan") and proposed["action"] == "revise_report" and not proposed["operations"]
             and not proposed["block_ids"] and not proposed["select_report_target"]):
         raise AppError(422, "REPORT_TARGET_REQUIRED", "请先明确修改操作；仅改标题使用 operations=[{op:set_title,text:目标标题}]。只有正文目标确实不明确时才设置 select_report_target=true。")
-    if proposed["action"] != "chat" or proposed["scope_changes"]:
-        _require_scope_confirmation(ctx, proposed["scope_changes"], require_dataset=proposed["action"] in {"analyze", "generate_report"})
     if proposed["action"] in {"analyze", "generate_report"} and ctx.payload.get("semantic_preference", ctx.payload.get("semantic_mode")) == "auto":
         basis = {"scope_version_id": ctx.scope_version_id, "dataset_version_ids": list(ctx.dataset_version_ids)}
         decision = ctx.payload.get("semantic_decision", {})
         if decision.get("basis") == basis:
             proposed["semantic_mode"] = decision["mode"]
         elif proposed.get("semantic_mode") == "full" and not route.get("complete_study"):
-            _require_data_scope(ctx)
+            ensure_scope(ctx, changes=proposed["scope_changes"])
             from app.data_service import patent_search_statement
             with session_scope() as session:
                 statement = patent_search_statement(session, session.get(Project, ctx.project_id), basis)
@@ -194,8 +200,6 @@ def _prepare(ctx, arguments):
         elif not route.get("complete_study"):
             proposed["semantic_mode"] = "off"
     plan = prepare_execution(ctx, proposed)
-    if plan["action"] in {"analyze", "generate_report"}:
-        _require_data_scope(ctx)
     if plan["action"] == "revise_chart" and plan["chart_mode"] == "data" and not ctx.payload.get("chart_data_confirmed"):
         wait_for_input(ctx, "chart_data_confirmation", "请确认图表局部筛选后重新计算", filters=plan["chart_filters"])
     context = _context(ctx)
@@ -236,15 +240,16 @@ def _scope_tool(ctx, state, name, arguments):
     if name not in {"load_agent_skill", "read_agent_reference", "list_agent_skills", "get_agent_context", "list_datasets"} and not ctx.payload.get("plan"):
         raise AppError(422, "AGENT_PREPARATION_REQUIRED", "请先准备本轮意图和业务上下文")
     request = arguments.get("request", arguments)
+    if is_exploration(ctx) and name in {
+            "save_research_strategy", "start_semantic_analysis", "start_report_draft", "start_agent_task"}:
+        raise AppError(409, "TEMPORARY_SELECTION", "本轮仅引用集合，请先将集合固定为研究范围再保存成果")
     if is_exploration(ctx) and name in {"search_patents", "compute_statistics", "get_patent"}:
         pass
     elif name in {"search_patents", "compute_statistics", "start_semantic_analysis", "start_report_draft"} or (
             name == "start_agent_task" and request.get("action") in {"analyze", "generate_report"}):
-        from app.orchestration import _require_data_scope
-        _require_data_scope(ctx)
-    elif name in {"search_materials", "search_web_sources", "read_web_source", "get_patent", "get_evidence", "read_analysis"}:
-        from app.orchestration import _require_scope_confirmation
-        _require_scope_confirmation(ctx)
+        ensure_scope(ctx)
+    elif name in {"get_patent", "get_evidence", "read_analysis"} and not ctx.payload.get("reference_version_id"):
+        ensure_scope(ctx)
     if name == "generate_report_image" and ctx.payload["plan"]["action"] not in {"generate_report", "revise_report"}:
         raise AppError(409, "ACTION_NOT_AUTHORIZED", "只有明确的报告编写或修改请求可以生成报告插画")
     if request.get("project_id") and str(request["project_id"]) != ctx.project_id:
@@ -262,9 +267,6 @@ def _scope_tool(ctx, state, name, arguments):
     with session_scope() as session:
         ctx.guard(session)
         scope = session.get(ScopeVersion, ctx.scope_version_id)
-        if is_exploration(ctx) and name in {
-                "save_research_strategy", "start_semantic_analysis", "start_report_draft", "start_agent_task"}:
-            raise AppError(409, "TEMPORARY_SELECTION", "本轮仅引用集合，请先将集合固定为研究范围再保存成果")
         if name in {"start_semantic_analysis", "start_report_draft", "start_agent_task"} and request.get("action", "analyze") in {"analyze", "generate_report"}:
             from app.agent_service import _context as business_context
             _, _, current = business_context(session, ctx.project_id, ctx.payload.get("research_id"))
@@ -286,6 +288,10 @@ def _scope_tool(ctx, state, name, arguments):
                 request["scope"]["application_ids"] = frozen(session, ctx.project_id, pinned["id"])["ids"]
         if name == "read_analysis" and request.get("analysis_id") != ctx.payload.get("analysis_id"):
             raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "请读取本轮固定分析")
+        if name == "read_analysis" and not ctx.payload.get("reference_version_id") and not is_exploration(ctx):
+            from app.scope_members import require_analysis_scope
+            require_analysis_scope(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids,
+                                   session.get(AnalysisResult, ctx.payload["analysis_id"]))
         if name == "get_patent":
             from app.data_service import _filtered_statement
             exploratory = exploration_filters(session, ctx)
@@ -411,8 +417,7 @@ def _invoke(ctx, state, name, arguments, call_id):
         arguments["request"].update(agent_model=get_settings().llm_model, skill_version="1")
     if name in {"search_patents", "compute_statistics"}:
         if not ctx.dataset_version_ids:
-            from app.orchestration import _require_data_scope
-            _require_data_scope(ctx)
+            ensure_scope(ctx)
         # The server restores the selection from the verified scope, never from model-supplied IDs.
         if isinstance(arguments.get("request"), dict) and isinstance(arguments["request"].get("scope"), dict):
             arguments["request"]["scope"].pop("fixed_selection", None)
@@ -692,6 +697,8 @@ def execute(ctx):
         return _respond(ctx, state)
     _phase(ctx, state, "executing")
     intent = state["route"].get("intent")
+    if not ctx.payload.get("plan") and state["route"]["action"] in {"analyze", "generate_report", "scope"}:
+        ensure_scope(ctx, state["route"])
     if intent == "classification":
         from app.conversation_study import classify_scope
         return classify_scope(ctx, state)
@@ -704,7 +711,7 @@ def execute(ctx):
             handler = {"history": conversation_report.explain, "revision": conversation_report.revise,
                        "export": conversation_report.export}[intent]
             return handler(ctx, state)
-    if intent in {"evidence", "statistics"} or (intent == "scope" and state["route"].get("persist_years")):
+    if intent in {"evidence", "statistics", "scope"}:
         from app.conversation_study import run
         return run(ctx, state)
     if intent == "strategy" and ctx.payload.get("analysis_id") and not ctx.payload.get("plan"):

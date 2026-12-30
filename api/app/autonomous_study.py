@@ -4,83 +4,13 @@ import re
 
 from sqlalchemy import select
 
-from app import exploration, navigation_writer as writer
+from app import navigation_writer as writer
 from app.config import get_settings
 from app.conversation_study import load_skill, project_task, task_context, tool
 from app.db import session_scope
 from app.errors import AppError
-from app.models import Message, Project, ScopeVersion, PatentApplication
+from app.models import Message, PatentApplication
 from app.strategy_service import strategy_quotes
-
-
-def pin_scope(ctx, route):
-    from app.main import update_scope
-    from app.orchestration import ready_dataset_choices, wait_for_input
-
-    pending = None
-    with session_scope() as session:
-        run = ctx.guard(session)
-        scope = session.get(ScopeVersion, ctx.scope_version_id)
-        if ctx.payload.get("research_id") or scope.content.get("fixed_selection") or (scope.confirmed and any(scope.content.get(k) for k in ("ipc", "q", "applicant"))):
-            return
-        question = session.get(Message, run.payload["message_id"]).content
-        project = session.get(Project, ctx.project_id)
-        if not project.dataset_version_id and not exploration.default_dataset_version(session, project.owner_id):
-            choices = ready_dataset_choices(session, project)
-            pending = {"versions": choices, "expected_project_revision": project.revision}
-    if pending:
-        wait_for_input(ctx, "dataset_selection", "请选择本次研究的数据版本", **pending)
-    ipc = re.search(r"(?<![A-Z0-9])[A-H]\d{2}[A-Z]\s*\d{1,4}/\d*", question.upper())
-    query = route.get("query", {})
-    if not ipc:
-        def terms(value):
-            product = value["product"].strip()
-            if len(product) < 2 or product not in question:
-                raise ValueError("product 必须逐字摘自研究需求中的产品名")
-            words = list(dict.fromkeys([product] + [w.strip() for w in value["translations"]
-                                                  if isinstance(w, str) and 2 <= len(w.strip()) <= 60]))[:10]
-            return words
-        words = ctx.step("study_terms", lambda: writer.checked_json(ctx, "retrieval",
-            '仅提取研究对象本身。product 是用户原句中最短完整产品名称，不含家用等限定词，不能用待比较的部件、技术路线或场景代替。translations 只列该产品本身的中英日韩译名和同义词，用于标题和摘要匹配。返回 {"product":"产品名","translations":["译名"]}。',
-            {"question": question}, terms))
-    with session_scope() as session:
-        project = session.scalar(select(Project).where(Project.id == ctx.project_id).with_for_update())
-        run = ctx.guard(session)
-        if project.scope_version_id != run.scope_version_id or run.dataset_version_ids != (
-                [project.dataset_version_id] if project.dataset_version_id else []):
-            raise AppError(409, "AGENT_CONTEXT_CHANGED", "数据或范围已变化，请核对后重试")
-        if not project.dataset_version_id:
-            default = exploration.default_dataset_version(session, project.owner_id)
-            if not default:
-                raise AppError(409, "DATASET_REQUIRED", "请选择本次研究的数据版本")
-            project.dataset_version_id = default
-            run.dataset_version_ids = [default]
-            session.flush()
-        version = project.dataset_version_id
-        options = {k: query[k] for k in ("start", "end") if query.get(k)}
-        if ipc:
-            options.update(ipc=ipc.group().replace(" ", ""), ipc_exact=False)
-        else:
-            from sqlalchemy import or_
-            from app.data_service import _filtered_statement
-            p = PatentApplication
-            filters = {**session.get(ScopeVersion, run.scope_version_id).content, **options}
-            ids = session.scalars(_filtered_statement([version], filters).with_only_columns(p.id).where(or_(*(
-                column.icontains(word, autoescape=True) for word in words for column in (p.title, p.abstract))))).all()
-            if not ids:
-                raise AppError(422, "NO_MATCHES", "未找到匹配申请，请补充技术别名或 IPC")
-            options = {"ids": ids, "label": "标题或摘要含 " + " / ".join(words)[:270]}
-        selection = exploration.create_selection(session, project, None, exploration.Selection(
-            version=version, scope=run.scope_version_id, **options))
-        if not selection["count"]:
-            raise AppError(422, "NO_MATCHES", "没有匹配的专利申请，请核对研究范围")
-        changes = {"goal": route["goal"], "industry": route.get("industry") or project.name}
-        scope = update_scope(session, project, run.scope_version_id, changes, True, selection={**selection, "version": version})
-        run.scope_version_id = ctx.scope_version_id = scope.id
-        ctx.dataset_version_ids = [version]
-        run.payload = {**run.payload, "plan_confirmed": True}
-        ctx.payload = dict(run.payload)
-    ctx.emit("study.selection", selection)
 
 
 def analyze(ctx, state):

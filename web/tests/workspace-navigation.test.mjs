@@ -114,6 +114,17 @@ test("top navigation preserves an explicitly linked historical analysis within t
   assert.equal(query.get("research"), null);
 });
 
+test("ordinary workbench and new chat keep project scope even after a report was published", () => {
+  for (const query of ["project=project&view=workbench&tab=overview", "project=project&view=chat"]) {
+    configure(query);
+    resetHooks();
+    const tree = nodes(renderWorkspace());
+    assert.ok(tree.some(node => node.props.className === "pc-scope" && text(node).includes("项目范围 · 待确定")));
+    assert.ok(tree.some(node => node.props.project?.id === "project" && node.props.project.current_research_id === "research"
+      && !node.props.project.research_id && (node.props.overviewArt || node.props.conversationId === null)));
+  }
+});
+
 test("opening patent search from an analysis resets the exploratory context to all patents", () => {
   const query = clickSection("project=project&view=workbench&tab=topic&set=previous&classId=classification&group=method&pg=3&searchDataset=us", "专利检索");
   assert.equal(query.get("tab"), "search");

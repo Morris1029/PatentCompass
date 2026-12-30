@@ -238,6 +238,19 @@ def test_large_taxonomy_checks_members_per_chunk_and_leaves_ambiguous_labels_for
     assert result["unmapped_labels"] == ["member 0"]
 
 
+def test_oversized_taxonomy_uses_separate_design_and_assignment():
+    def generate(messages):
+        request = json.loads(messages[-1]["content"])
+        if request.get("mode") == "design":
+            return {"content": '{"themes":["flight"]}'}
+        if request.get("mode") == "assign":
+            return {"content": '{"groups":[{"theme":"t0","members":["m0","m1"]}]}'}
+        return {"content": json.dumps({"methods": [{}] * 21})}
+
+    result = group_dimension("methods", {"methods": ["navigation", "landing"]}, generate)
+    assert result["themes"][0]["members"] == ["navigation", "landing"]
+
+
 def test_bad_taxonomy_retries_once_and_still_rejects_duplicates():
     calls = []
 

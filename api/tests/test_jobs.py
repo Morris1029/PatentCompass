@@ -29,7 +29,17 @@ def client(db_session):
         yield value
 
 
+@pytest.fixture
+def approved(db_session, project):
+    from conftest import freeze_sample
+    from test_orchestration import _ready_data
+    project.dataset_version_id = _ready_data(db_session, project).id
+    freeze_sample(db_session, project)
+
+
 def test_waiting_scope_resumes_same_run_after_confirming_input(db_session, project, monkeypatch, client):
+    from test_orchestration import _ready_data
+    project.dataset_version_id = _ready_data(db_session, project).id
     db_session.get(ScopeVersion, project.scope_version_id).confirmed = False
     run = jobs.create_run(db_session, "analyze", project, {"example": "original"})
     db_session.flush()
@@ -37,10 +47,10 @@ def test_waiting_scope_resumes_same_run_after_confirming_input(db_session, proje
     jobs.execute_run(run.id)
     db_session.expire_all()
     assert run.status == "waiting_input"
-    assert run.lease_token is None and run.input_request["kind"] == "scope_confirmation"
+    assert run.lease_token is None and run.input_request["kind"] == "scope_proposal" and run.input_request["include_count"] == 1
     response = client.post(f"/api/runs/{run.id}/inputs", json={
         "input_request_id": run.input_request["id"], "expected_scope_version_id": scope_id,
-        "values": {"confirmed": True, "scope": {"goal": "研究自主降落"}}})
+        "values": {"confirmed": True, "confirm_all": True}})
     assert response.status_code == 202, response.text
     db_session.expire_all()
     assert run.status == "queued" and run.input_request is None
@@ -66,7 +76,7 @@ def test_cancel_queued_job_never_calls_handler(db_session, project, monkeypatch,
     assert not run.dispatch_pending and calls == []
 
 
-def test_cancel_running_step_keeps_completed_checkpoint(db_session, project, monkeypatch):
+def test_cancel_running_step_keeps_completed_checkpoint(db_session, project, approved, monkeypatch):
     run = jobs.create_run(db_session, "analyze", project)
     db_session.flush()
 
@@ -91,7 +101,7 @@ def test_cancel_running_step_keeps_completed_checkpoint(db_session, project, mon
     assert steps["pending"].status == "cancelled"
 
 
-def test_duplicate_delivery_cannot_execute_succeeded_job_again(db_session, project, monkeypatch):
+def test_duplicate_delivery_cannot_execute_succeeded_job_again(db_session, project, approved, monkeypatch):
     run = jobs.create_run(db_session, "analyze", project)
     db_session.flush()
     calls = []
@@ -108,7 +118,7 @@ def test_duplicate_delivery_cannot_execute_succeeded_job_again(db_session, proje
     assert len(list(db_session.scalars(select(RunStep).where(RunStep.run_id == run.id)))) == 1
 
 
-def test_failed_retry_reuses_checkpoint_and_original_scope(db_session, project, context_factory, monkeypatch, client):
+def test_failed_retry_reuses_checkpoint_and_original_scope(db_session, project, approved, context_factory, monkeypatch, client):
     original = context_factory(project, "analyze", {"statistic": "yearly"})
     original.step("calculate", lambda: {"value": 520})
     run = db_session.get(ResearchRun, original.run_id)
@@ -178,7 +188,7 @@ def test_dispatch_filters_recently_sent_jobs_before_applying_batch_limit(db_sess
     assert sent == sorted(row.id for row in rows[20:])
 
 
-def test_low_resource_dispatch_bounds_backlog_and_recovers_missing_delivery(db_session, project, monkeypatch):
+def test_low_resource_dispatch_bounds_backlog_and_recovers_missing_delivery(db_session, project, approved, monkeypatch):
     from app import worker
 
     monkeypatch.setattr(get_settings(), "dispatch_max_inflight", 1)
@@ -263,7 +273,7 @@ def test_low_resource_dispatch_prioritizes_recent_chat_but_ages_bulk_tasks(db_se
     assert bulk.status == "queued"
 
 
-def test_lease_recovery_fences_old_worker_and_reuses_completed_step(db_session, project, context_factory, monkeypatch):
+def test_lease_recovery_fences_old_worker_and_reuses_completed_step(db_session, project, approved, context_factory, monkeypatch):
     stale = context_factory(project, "analyze", {})
     stale.step("saved", lambda: {"value": 11})
     run = db_session.get(ResearchRun, stale.run_id)
@@ -399,7 +409,7 @@ def test_publishing_foreign_key_does_not_block_cancellation_or_lease_check(test_
             cleanup.commit()
 
 
-def test_failed_handler_stores_error_and_does_not_claim_success(db_session, project, monkeypatch):
+def test_failed_handler_stores_error_and_does_not_claim_success(db_session, project, approved, monkeypatch):
     run = jobs.create_run(db_session, "analyze", project)
     db_session.flush()
 
@@ -449,6 +459,8 @@ def _controlled_patent(db_session, project, application_number, title, abstract)
         title=title, abstract=abstract, application_date=date(2024, 1, 1), source_sheet="Patents", source_row=2)
     db_session.add(record)
     db_session.flush()
+    from conftest import freeze_sample
+    freeze_sample(db_session, project)
     return record
 
 
@@ -616,7 +628,7 @@ def test_chat_synonym_queries_union_records_and_keep_per_query_counts(db_session
     assert queries == ["autonomous landing", "landing"]
 
 
-def test_chat_final_turn_closes_tools_and_answers_from_observed_evidence(db_session, project, context_factory,
+def test_chat_final_turn_closes_tools_and_answers_from_observed_evidence(db_session, project, approved, context_factory,
                                                                       monkeypatch, configured_chat):
     from app import model_provider
     context, _ = _chat_context(db_session, project, context_factory, "检索并说明证据边界")

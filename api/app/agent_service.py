@@ -14,6 +14,7 @@ from app.jobs import create_run, emit_event
 from app.models import (AnalysisResult, Chart, Dataset, DatasetVersion, PatentApplication, Project, Report,
                         ReportVersion, ResearchRun, ResearchVersion, RunStep, ScopeVersion)
 from app.resource_service import idempotent, owned, record
+from app.scope_members import require_analysis_scope, scope_ids
 from patentcompass_core import semantics
 from patentcompass_core.retrieval import text_hash
 
@@ -37,7 +38,7 @@ TOOLS = {
     "list_datasets": Tool(inputs.Page, "分页列出授权数据集及数据版本、质量和覆盖说明", True),
     "get_agent_context": Tool(inputs.ProjectRef, "读取项目或明确研究的范围、数据、分析、报告和研究目录", True),
     "create_agent_project": Tool(inputs.ProjectCreate, "创建项目及未确认范围"),
-    "update_agent_scope": Tool(inputs.ScopeUpdate, "以预期范围版本更新或确认范围，保留旧版本"),
+    "update_agent_scope": Tool(inputs.ScopeUpdate, "按预期版本保存检索草稿，正式范围须经用户确认专利清单"),
     "bind_agent_dataset": Tool(inputs.DatasetBind, "以预期上下文版本绑定就绪数据，旧成果保留"),
     "create_agent_research": Tool(inputs.ResearchCreate, "明确开启独立研究，保留当前采用报告"),
     "start_semantic_analysis": Tool(inputs.SemanticStart, "冻结范围和记录，创建由外部 Agent 推理的持久分析任务"),
@@ -100,13 +101,14 @@ def context_assets(session, project_id, context, report_version_id=None):
 
 def _ready(session, context):
     scope = session.get(ScopeVersion, context["scope_version_id"])
-    if not scope or not scope.confirmed:
-        raise AppError(409, "SCOPE_CONFIRMATION_REQUIRED", "请先明确确认研究范围")
+    if not scope:
+        raise AppError(409, "SCOPE_REQUIRED", "请先明确确认研究范围")
     if not context["dataset_version_ids"]:
         raise AppError(409, "DATASET_REQUIRED", "请先选择研究数据")
     for identifier in context["dataset_version_ids"]:
         if owned(session, DatasetVersion, identifier).status != "ready":
             raise AppError(409, "DATASET_NOT_READY", "数据版本尚未就绪")
+    scope_ids(session, scope.project_id, scope.id, context["dataset_version_ids"])
     return scope
 
 
@@ -126,7 +128,9 @@ def _source_digest():
 def _records(session, run, sources=None):
     from app.semantic_service import semantic_records
 
-    sources = run.payload["sources"] if sources is None else sources
+    if sources is None:
+        sources = run.payload["sources"]
+        _check_population(session, run)
     result = []
     for offset in range(0, len(sources), 500):
         batch = sources[offset:offset + 500]
@@ -140,7 +144,15 @@ def _records(session, run, sources=None):
     return result
 
 
+def _check_population(session, run):
+    expected = scope_ids(session, run.project_id, run.scope_version_id, run.dataset_version_ids)
+    sources = run.payload["sources"]
+    if len(sources) != len(expected) or {item["id"] for item in sources} != expected:
+        raise AppError(409, "AGENT_SOURCE_CHANGED", "冻结原文与研究清单不一致，请重新开始分析")
+
+
 def _check_sources(session, run):
+    _check_population(session, run)
     sources = run.payload["sources"]
     for offset in range(0, len(sources), 500):
         batch = sources[offset:offset + 500]
@@ -222,18 +234,12 @@ def _execute(session, name, request):
                     .where(DatasetVersion.dataset_id == item["id"]).order_by(DatasetVersion.created_at, DatasetVersion.id))]
         return {"items": items, "next_offset": request.offset + request.limit if len(rows) > request.limit else None}
     if name == "create_agent_project":
-        from app.data_service import validate_scope
-        from app.exploration import default_dataset_version
-        owner = get_settings().dev_owner_id
-        project = Project(owner_id=owner, name=request.name, dataset_version_id=default_dataset_version(session, owner))
-        session.add(project)
+        from app.exploration import scope_record
+        from app.main import create_project_record
+        project = create_project_record(session, request.name, dict(request.scope))
         session.flush()
-        scope = ScopeVersion(project_id=project.id, number=1, confirmed=False, content=validate_scope(dict(request.scope)))
-        session.add(scope)
-        session.flush()
-        project.scope_version_id = scope.id
-        session.flush()
-        return record(project)
+        scope = session.get(ScopeVersion, project.scope_version_id)
+        return {**record(project), "scope": scope_record(session, scope, project.dataset_version_id)}
     if name == "adopt_agent_research":
         research = owned(session, ResearchVersion, request.research_id)
         report = owned(session, Report, research.report_id)
@@ -260,10 +266,18 @@ def _execute(session, name, request):
         from app.report_draft_service import start
         return start(session, project, research, context, request)
     if name == "get_agent_context":
+        from app.exploration import scope_record
         version_id = context.get("current_revision_id") if research else report.current_version_id if report else None
+        if version_id:
+            version = session.get(ReportVersion, version_id)
+            if (version.scope_version_id != context["scope_version_id"]
+                    or version.dataset_version_ids != context["dataset_version_ids"]):
+                version_id = None
+        scope = scope_record(session, session.get(ScopeVersion, context["scope_version_id"]),
+                             next(iter(context["dataset_version_ids"]), None))
         return {**context_assets(session, project.id, context, version_id),
             "project": record(project), "research_id": research.id if research else None,
-            "context": context, "scope": record(session.get(ScopeVersion, context["scope_version_id"])),
+            "context": context, "scope": scope,
             "report_id": report.id if report else None,
             "adopted_report_version_id": report.current_version_id if report else None,
             "researches": [record(row) for row in session.scalars(select(ResearchVersion).where(
@@ -291,6 +305,8 @@ def _execute(session, name, request):
         _ready(session, context)
         if str(request.analysis_id) != context.get("analysis_id"):
             raise AppError(409, "ANALYSIS_VERSION_CONFLICT", "请在当前研究的分析版本上完善方案")
+        require_analysis_scope(session, project.id, context["scope_version_id"], context["dataset_version_ids"],
+                               owned(session, AnalysisResult, request.analysis_id))
         run = create_run(session, "agent_strategy", project, {**request.model_dump(mode="json"),
             "external_agent": True, "expected_analysis_id": context["analysis_id"]},
             conversation_id=research.main_conversation_id if research else None)
@@ -444,8 +460,7 @@ def _project_task(session, project, research, context, request):
         payload["expected_adopted_version_id"] = expected_adopted
     if action == "generate_report":
         analysis = owned(session, AnalysisResult, request.analysis_id or context.get("analysis_id"))
-        if analysis.project_id != project.id or analysis.scope_version_id != context["scope_version_id"] or analysis.dataset_version_ids != context["dataset_version_ids"]:
-            raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "分析与研究上下文不一致")
+        require_analysis_scope(session, project.id, context["scope_version_id"], context["dataset_version_ids"], analysis)
         if research.current_revision_id != payload.get("expected_current_version_id"):
             raise AppError(409, "REPORT_VERSION_CONFLICT", "报告版本已变化")
         payload.update(analysis_id=analysis.id, report_mode="statistical")

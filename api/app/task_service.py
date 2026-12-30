@@ -11,16 +11,19 @@ from app.resource_service import owned, public_value, record
 
 
 def research_record(session, research):
+    from app.exploration import scope_record
     from app.research_service import context_for
     context = context_for(session, research)
     scope = session.get(ScopeVersion, context.get("scope_version_id")) if context.get("scope_version_id") else None
     head = session.execute(select(ReportVersion.content["title"].label("title"), ReportVersion.created_at)
                            .where(ReportVersion.id == research.current_revision_id)).first() if research.current_revision_id else None
+    version = next(iter(context["dataset_version_ids"]), None)
+    scope_data = scope_record(session, scope, version) if scope else None
     return {**record(research), "current_version_id": research.current_revision_id,
             "title": head.title if head else "新一轮研究", "updated_at": head.created_at if head else research.created_at,
-            "context": {**context, "scope": record(scope) if scope else None,
-                        "dataset_version_id": next(iter(context.get("dataset_version_ids", [])), None),
-                        "current_analysis_id": context.get("analysis_id"), "revision": research.revision}}
+            "context": {**context, "scope": scope_data, "dataset_version_id": version,
+                        "current_analysis_id": context.get("analysis_id") if scope_data and scope_data["confirmed"] else None,
+                        "revision": research.revision}}
 
 
 def public_step_query(run_id):
@@ -32,7 +35,7 @@ def public_step_query(run_id):
 
 
 def get_run(session, run_id, view="full"):
-    from app.conversation_execution import activities_for_run, scope_editable_for_run
+    from app.conversation_execution import activities_for_run
     from app.chat_streaming import stream_for_run
     run = owned(session, ResearchRun, run_id)
     statement = public_step_query(run.id)
@@ -50,9 +53,9 @@ def get_run(session, run_id, view="full"):
     if request and request["kind"] in {"scope_confirmation", "plan_confirmation", "execution_confirmation"}:
         scope = session.get(ScopeVersion, run.scope_version_id)
         request["scope"] = {**(scope.content if scope else {}), **request.get("scope", {}), **request.get("changes", {})}
-        request["scope_editable"] = scope_editable_for_run(run) if request["kind"] == "execution_confirmation" else True
+        request["scope_editable"] = False
     research_id = run.payload.get("research_id")
-    progress = {}
+    progress = {"scope_adopted": run.payload["scope_adopted"]} if run.payload.get("scope_adopted") else {}
     agent = run.payload.get("agent_runtime", {})
     if agent.get("findings"):
         from app.study_evidence import review_window, study_preview
@@ -156,6 +159,12 @@ def retry_run(session, run_id):
     if old.kind == "agent_report":
         _copy_draft(session, old, run)
     agent = old.payload.get("agent_runtime", {})
+    if agent.get("children") and not agent.get("artifacts", {}).get("analysis_id"):
+        failed_analysis = session.scalar(select(ResearchRun.id).where(
+            ResearchRun.id.in_(agent["children"]), ResearchRun.kind == "agent_analysis",
+            ResearchRun.payload["parent_run_id"].astext == old.id, ResearchRun.status == "failed"))
+        if failed_analysis:
+            run.payload = {**run.payload, "classification_attempt_id": run.id}
     if agent.get("draft_id"):
         draft = owned(session, ResearchRun, agent["draft_id"], lock=True)
         if draft.status == "failed" and draft.kind == "agent_report" and draft.payload.get("parent_run_id") == old.id:

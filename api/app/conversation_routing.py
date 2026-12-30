@@ -25,6 +25,8 @@ class Intent(schemas.RequestModel):
     industry: str = Field(default="", max_length=160)
     goal: str = Field(default="", max_length=500)
     query: StudyQuery = Field(default_factory=StudyQuery)
+    term_groups: list[list[str]] = Field(default_factory=list)
+    ipc_hints: list[str] = Field(default_factory=list)
     persist_years: bool = False
     revision: Literal["first", "previous", "current"] = "current"
     export_after_edit: bool = False
@@ -46,6 +48,7 @@ report 明确要写完整或正式报告。revision 只改文字、标题、选�
 export 导出或下载已有稿，即使选的是旧稿也用 export。history 仅基于报告追问、解释或查看，不切换、不修改。revision 字段指报告版本，初稿用 first，上一版用 previous，修订版或当前版用 current。
 chart 改图，restore 明确恢复覆盖，other 材料、联网、全库语义分类、需澄清的歧义或不支持的任务。请求禁止的操作不可执行。
 样本研究要用中文给出简短 industry 和 goal。query 只给本题条件，literal 仅限用户明确指定的原词/子串，逐个原样写，不扩词。找案例时用 concepts。
+首次专题研究、补检或更换主题时，另给 term_groups，研究对象与必需技术各一组，组首为用户原文中的短语，其余为严格同义词和译名，例如 [["储能系统","energy storage system"],["热管理","thermal management"]]。分析目标不要放入检索词。明确把握的相关 IPC 前缀放入 ipc_hints，仅补检用，不作硬性筛选。
 concepts 为主题原文检索提供 3–7 个区分度高的英文短语，每个只给英文，不附翻译或“案例”等指令词。包括主题直译、场景与具体技术。词形贴近专利原文。
 applicants 填指定申请人原名，不合并集团。中文简称给英文缩写待核，不推测完整法人名。numbers 填明确的申请号，不放入 literal。
 仅在用户指定申请日且有确定年份时在 query 内给整数 start/end，含首尾；只给下限时省略 end。仅明确沿用时设 persist_years=true。没有年份的“五年”不臆定起止。"""
@@ -148,7 +151,7 @@ def short_reply(request, recent):
     return "你指的是哪个方向或方案？请告诉我名称，或贴出那一项的文字。"
 
 
-def classify(context, ctx=None):
+def classify(context, ctx=None, *, attempt=1):
     request = context["request"].strip()
     if (context.get("has_selected_patent_evidence") and not context.get("has_attachments")
             and not context.get("reference") and re.search(r"原文|原句|摘要", request)
@@ -177,7 +180,7 @@ def classify(context, ctx=None):
     messages = [
         {"role": "system", "content": ROUTING_PROMPT},
         {"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
-    response = model_provider.measured(ctx, "route", lambda: model_provider.chat(messages)) if ctx else model_provider.chat(messages)
+    response = model_provider.measured(ctx, "route", lambda: model_provider.chat(messages), attempt) if ctx else model_provider.chat(messages)
     try:
         content = response["content"].strip()
         if content.startswith("```"):
@@ -222,6 +225,8 @@ def classify(context, ctx=None):
         return {**result, "intent": intent, "mode": "direct" if selected_only or intent in {"general", "outline"} else "execute",
                 "action": action, "analysis_mode": "strategy" if intent == "strategy" else "statistics"}
     except (KeyError, AttributeError, TypeError, ValueError, ValidationError) as error:
+        if attempt == 1 and complete_request(request):
+            return classify(context, ctx, attempt=2)
         raise AppError(502, "INTENT_ROUTE_INVALID", "未能确定本轮请求类型，请重试") from error
 
 
@@ -232,12 +237,24 @@ def complete_request(request):
 
 
 def requests_dataset_search(request):
-    """Explicit full-data exploration is local to the current turn."""
-    boundary = r"(?:全库|整个(?:当前)?数据(?:版本|集|库)|(?:当前)?数据版本的?全部专利|全部专利|研究范围(?:之|以)?外)"
-    action = r"(?:检索|搜索|补检|补充检索|查找|查询|核查|找|查)"
+    """The user named the database as a search source, not necessarily as a sample."""
+    boundary = r"(?:全库|(?:平台|基础)(?:专利)?(?:数据)?库|整个(?:当前)?数据(?:版本|集|库)|(?:当前)?数据版本的?全部专利|全部专利|研究范围(?:之|以)?外)"
+    action = r"(?:检索|搜索|补检|搜|找|查|有没有|有无|是否有)"
     if re.search(r"(?:不要|不用|无需|别|不在|不从).{0,8}" + boundary, request):
         return False
     return bool(re.search(boundary + r".{0,32}" + action + "|" + action + r".{0,32}" + boundary, request))
+
+
+def _search_outcome(request):
+    """Only an explicit follow-on task turns a dataset lookup into a proposal."""
+    if re.search(r"仅本次|临时|这次只|不改|仅检索|只查|(?:不要|先别|不用|无需|暂不).{0,6}(?:分析|统计|报告|范围)", request):
+        return None
+    if re.search(r"有没有|有无|是否有", request) and not re.search(r"并|然后|，|,", request):
+        return None
+    if re.search(r"(?:生成|撰写|写|出具).{0,10}报告", request) or complete_request(request):
+        return "report"
+    if re.search(r"(?:并|后|再|，|,|开展|进行|生成|保存|做)\s*(?:做|进行|开展|生成)?(?:总体|态势|趋势|技术)?(?:分析|统计|研究)", request):
+        return "statistics"
 
 
 def route_turn(ctx):
@@ -257,9 +274,30 @@ def route_turn(ctx):
         # The selection is an evidence attachment. Only the explicit pin operation can save it as a study.
         if route["mode"] != "direct" or route["action"] != "chat" or context["selection_count"] > 30:
             return {"mode": "execute", "intent": "evidence", "action": "chat", "query": route.get("query", {})}
-    elif (not context["reference"] and route.get("action") == "chat" and route.get("intent") == "evidence"
-            and requests_dataset_search(context["request"]) and ctx.dataset_version_ids):
-        route.update(search_scope="dataset", mode="execute")
+    elif not context["reference"] and not context["has_selected_patent_evidence"]:
+        from app.scope_retrieval import is_scope_change
+        request = context["request"]
+        change = is_scope_change(request)
+        lookup = requests_dataset_search(request)
+        if (not change and re.search(r"(?:调整|更新|修改|设为|作为)(?:项目|研究|项目研究)?范围|研究范围调整[为到]", request)
+                and not re.search(r"(?:不|别|无需).{0,8}范围|如何|怎么|能否", request)):
+            change = "narrow" if route.get("persist_years") and not lookup else "replace"
+        if (change or lookup) and route["action"] in {"chat", "scope", "analyze", "generate_report"}:
+            outcome = _search_outcome(request)
+            if not change and not outcome:
+                route.update(intent="evidence", mode="execute", action="chat", search_scope="dataset", persist_years=False)
+                return route
+            # Re-search the platform even when the project already has an active
+            # sample. Preserve the requested analysis/report for after adoption.
+            route["scope_change"] = change or "replace"
+            if route["action"] in {"chat", "scope"}:
+                intent = outcome or "scope"
+                route.update(intent=intent, action=ACTIONS[intent], mode="execute")
+        elif route.get("intent") == "evidence" and route["action"] == "chat" and ctx.dataset_version_ids:
+            if (not context["scope"].get("fixed_selection") and
+                    (route.get("query", {}).get("numbers") or re.search(
+                        r"临时|仅本次|只在本轮|这次只|不改.{0,4}范围|^(?:请|帮我|请帮我)?(?:查找|查一下|检索|搜索|查询|核查)", context["request"]))):
+                route.update(search_scope="dataset", mode="execute")
     return route
 
 

@@ -17,6 +17,7 @@ from app.errors import AppError
 from app.files import resolve_file
 from app.ingest_checkpoint import restore_parse_checkpoint
 from app.model_provider import embed
+from app.scope_members import require_analysis_scope
 from app.models import (AnalysisResult, Chart, DatasetVersion, Evidence, PatentApplication,
                         PatentEmbedding, PatentPublication, Project, ResearchRun, ScopeVersion, StoredFile, new_id)
 
@@ -30,6 +31,8 @@ from patentcompass_core.retrieval import (KEYWORD_EXPANSIONS, keyword_groups as 
 
 
 def validate_scope(content, *, inherited=None):
+    if inherited and "fixed_selection" in inherited:
+        content.setdefault("fixed_selection", inherited["fixed_selection"])
     if "fixed_selection" in content:
         fixed = content.pop("fixed_selection")
         if fixed is not None:
@@ -495,11 +498,17 @@ def analyze(ctx) -> dict:
             run_ids = [ctx.run_id] + ([run.retry_of_id] if run and run.retry_of_id else [])
             existing = session.scalar(select(AnalysisResult).where(AnalysisResult.run_id.in_(run_ids)))
             if existing:
+                require_analysis_scope(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids,
+                                       existing, selection_id=ctx.payload.get("explore_set_id"))
                 return _analysis_result(session, existing)
             summary = calculated["summary"]
             analysis = AnalysisResult(id=new_id(), project_id=ctx.project_id, run_id=ctx.run_id,
                                       scope_version_id=ctx.scope_version_id, dataset_version_ids=ctx.dataset_version_ids,
                                       patent_ids=calculated["patent_ids"], summary=summary)
+            total = require_analysis_scope(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids,
+                                           analysis, selection_id=ctx.payload.get("explore_set_id"))
+            if ctx.payload.get("explore_set_id"):
+                summary.update(subset_id=ctx.payload["explore_set_id"], scope_application_count=total)
             session.add(analysis)
             session.flush()
             charts, evidence_ids = {}, []
@@ -510,6 +519,8 @@ def analyze(ctx) -> dict:
                 # Summary keeps every group; the rendered ranking shows the leading 15.
                 rows = [{"value": str(row[key]), "label": str(row[key]), "count": row["count"]} for row in summary[kind]]
                 displayed = rows if kind == "yearly" else rows[:15]
+                if summary.get("subset_id"):
+                    title += f"（专题 {len(analysis.patent_ids)} / {total} 件）"
                 chart = Chart(id=new_id(), project_id=ctx.project_id, analysis_id=analysis.id, kind=kind,
                               option=_chart_option(title, displayed, kind),
                               data={"title": title, "dimension": dimension, "rows": displayed, "all_rows": rows, "unit": "件申请"},

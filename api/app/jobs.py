@@ -14,7 +14,7 @@ from app.chat_streaming import stream_response
 from app.conversation_execution import CONTROL_FIELDS, require_execution, retrieval_details, run_activity
 from app.db import session_scope
 from app.errors import AppError
-from app.models import ResearchRun, RunEvent, RunStep, ScopeVersion, new_id, utcnow
+from app.models import ResearchRun, RunEvent, RunStep, new_id, utcnow
 
 logger = logging.getLogger(__name__)
 TERMINAL = {"succeeded", "failed", "cancelled"}
@@ -65,7 +65,7 @@ def create_run(session, kind: str, project=None, payload=None, conversation_id=N
                 report = session.get(Report, base.report_id)
                 ensure_for_report(session, report)
                 research = session.get(ResearchVersion, base.research_id)
-        if not research and not conversation_id and not payload.get("external_agent") and kind in {"chat", "auto", "analyze", "generate_report", "revise_report", "restore_report"}:
+        if not research and not conversation_id and not payload.get("external_agent") and kind in {"revise_report", "restore_report"}:
             report = session.scalar(select(Report).where(Report.project_id == project.id))
             if report:
                 research = ensure_for_report(session, report)
@@ -73,7 +73,7 @@ def create_run(session, kind: str, project=None, payload=None, conversation_id=N
         payload.update(research_id=research.id)
         if research.analysis_id and not payload.get("analysis_id"):
             payload["analysis_id"] = research.analysis_id
-        if research.current_revision_id:
+        if research.current_revision_id and kind in {"revise_report", "restore_report", "export"}:
             payload.setdefault("reference_version_id", research.current_revision_id)
     row = ResearchRun(owner_id=get_settings().dev_owner_id, project_id=project.id if project else None,
                       conversation_id=conversation_id, kind=kind, payload=payload,
@@ -184,26 +184,13 @@ def _heartbeat(run_id, token, stopped):
 
 
 def _confirm_scope(ctx):
-    if ctx.payload.get("agent_runtime_version"):
-        return
-    if ctx.kind not in {"analyze", "generate_report", "index"}:
-        return
-    if ctx.kind == "generate_report" and ctx.conversation_id and ctx.payload.get("message_id"):
-        return
-    with session_scope() as session:
-        run = ctx.guard(session)
-        scope = session.get(ScopeVersion, ctx.scope_version_id)
-        if not scope or not scope.confirmed:
-            request = {"id": new_id(), "kind": "scope_confirmation", "scope_version_id": ctx.scope_version_id,
-                       "prompt": "请确认研究范围后继续", "scope": scope.content if scope else {}}
-            run.status, run.input_request = "waiting_input", request
-            run.lease_token, run.lease_expires_at = None, None
-            emit_event(session, run.id, "input.required", request)
-            raise_after_commit = True
-        else:
-            raise_after_commit = False
-    if raise_after_commit:
-        raise WaitingForInput()
+    from app.scope_members import scope_ids
+    if ctx.kind in {"analyze", "generate_report"} and not ctx.payload.get("external_agent") and not ctx.payload.get("explore_set_id"):
+        from app.scope_proposals import ensure_scope
+        ensure_scope(ctx)
+    elif ctx.kind in {"analyze", "generate_report", "agent_analysis", "agent_report", "agent_strategy", "revise_analysis"}:
+        with session_scope() as session:
+            scope_ids(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids)
 
 
 def run_analysis(ctx):
@@ -297,6 +284,13 @@ def execute_run(run_id: str):
                 from app.models import Conversation, Message
                 conversation = session.scalar(select(Conversation).where(
                     Conversation.id == ctx.conversation_id).with_for_update())
+            if ctx.kind in {"analyze", "agent_analysis", "agent_strategy", "revise_analysis"} and result.get("analysis_id"):
+                from app.models import AnalysisResult
+                from app.scope_members import require_analysis_scope
+                analysis = session.get(AnalysisResult, result["analysis_id"])
+                subset = analysis.summary.get("subset_id") if ctx.kind == "revise_analysis" else ctx.payload.get("explore_set_id")
+                require_analysis_scope(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids,
+                                       analysis, selection_id=subset)
             result = report_service.publish_candidate(session, ctx, result)
             if ctx.payload.get("forwarding"):
                 result = {**result, "forwarding": ctx.payload["forwarding"]}
@@ -584,7 +578,8 @@ def _chat(ctx):
                     from app.study_evidence import exploration_filters
                     return conversation_tool(session, tool_name, filters, project_id=ctx.project_id,
                         scope_version_id=ctx.scope_version_id, dataset_version_ids=ctx.dataset_version_ids,
-                        analysis_id=analysis.id if analysis else None, exploration=exploration_filters(session, ctx))
+                        analysis_id=analysis.id if analysis else None, exploration=exploration_filters(session, ctx),
+                        historical=bool(ctx.payload.get("answer_version") or ctx.payload.get("reference_version_id")))
             key = f"chat_search_{turn}_{index}"
             if tool_name in {"search_patents", "search_materials"}:
                 if not read_only_version:

@@ -23,9 +23,13 @@ def test_fixed_group_keeps_all_twelve_references_after_version_switch(client, so
     other = DatasetVersion(dataset_id=base.dataset_id, source_file_id=base.source_file_id, status="ready")
     db_session.add(other)
     db_session.flush()
+    from app.models import ScopeVersion
+    scope = db_session.get(ScopeVersion, source.scope_version_id)
+    scope.confirmed, scope.content = False, {}
+    db_session.flush()
     url = f"/api/projects/{source.id}/explore"
-    group = client.post(url, json={"version": base.id, "scope": source.scope_version_id}).json()
-    ids = [row["id"] for row in client.get(url).json()["items"]]
+    group = client.post(url, json={"version": base.id, "scope": source.scope_version_id, "search_scope": "dataset"}).json()
+    ids = [row["id"] for row in client.get(url, params={"search_scope": "dataset"}).json()["items"]]
     assert group["count"] == len(ids) == 12
     turn, path = initial(client, source, selection_id=group["id"])
     jobs.execute_run(turn["run_id"])

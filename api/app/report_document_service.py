@@ -34,6 +34,8 @@ def resolve_document(session, project_id, document, *, base, analysis_id, namesp
                 chart = owned(session, Chart, chart_id)
                 if chart.project_id != project_id:
                     raise AppError(404, "CHART_NOT_FOUND", "图表不属于当前项目")
+                if chart.analysis_id != analysis_id:
+                    raise AppError(409, "REPORT_CHART_MISMATCH", "图表不属于报告冻结的分析版本")
                 asset = snapshot(session, chart, str(version_id) if version_id else None)
                 key = chart.id + ":" + asset["version_id"]
                 attrs["chart_version_id"] = asset["version_id"]

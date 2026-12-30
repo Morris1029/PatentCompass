@@ -33,6 +33,8 @@ const navigationUrl = moduleUrl(`
 `);
 const apiUrl = moduleUrl(`
   export const requests=[], writes=[];
+  let pending=false;
+  export function setPending(value){pending=value;}
   let researchVersion="version";
   export function setResearchVersion(value){researchVersion=value;}
   export function reset(){requests.length=0;writes.length=0;researchVersion="version";}
@@ -51,13 +53,14 @@ const apiUrl = moduleUrl(`
       const n=offset+i+1;
       return {id:"p"+n,number:"CN"+n,title:"专利 "+n,date:"2024-01-01",applicants:[],ipc:["G06V"],countries:[],in_research:!dataset};
     });
-    return {data:{items,version,research_version:researchVersion,cross_dataset:crossDataset,scope:"scope",dataset_count:datasetCount,research_count:229,total_count:count,
-      research_overlap_count:dataset?0:229,scope_application_count:229,search_scope:dataset?"dataset":"research",
-      label:saved?"检索结果":undefined,confirmed:true,historical:false,choices:[],taxonomy:{},mode:saved?"keywords":"field"}};
+    return {data:{items,version,research_version:researchVersion,cross_dataset:crossDataset,scope:"scope",dataset_count:datasetCount,research_count:pending?null:229,total_count:count,
+      research_overlap_count:dataset?0:229,scope_application_count:pending?null:229,search_scope:dataset?"dataset":"research",
+      label:saved?"检索结果":undefined,confirmed:!pending,historical:false,choices:[],taxonomy:{},mode:saved?"keywords":"field"}};
   }
   export async function post(path,body){
     writes.push({path,body});
     if(path.endsWith("/scope")){
+      if(pending)return {count:20000,previous_count:null,new_count:20000,full_dataset:true};
       const crossDataset=body.selection_id.startsWith("us-");
       return {count:2,previous_count:229,new_count:crossDataset?2:231,scope_version_id:body.preview?"scope":"scope-new",research_id:body.operation==="new"?"new-research":"research",cross_dataset:crossDataset,previous_version:researchVersion,new_version:crossDataset?"us":"version"};
     }
@@ -84,23 +87,45 @@ const { outputText } = ts.transpileModule(readFileSync(new URL("../src/component
 const { default: Explorer } = await import(moduleUrl(outputText.replace(/from ["']([^"']+)["']/g, (_, name) => `from "${imports[name] || pathToFileURL(require.resolve(name)).href}"`)));
 const { beginRender, reset: resetHooks, enableEffects, flushEffects } = await import(reactUrl);
 const { configure } = await import(navigationUrl);
-const { requests, writes, reset: resetApi, setResearchVersion } = await import(apiUrl);
+const { requests, writes, reset: resetApi, setResearchVersion, setPending } = await import(apiUrl);
 const destinations = [];
 const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node,...nodes(node.props.children)] : [];
 const text = node => Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : typeof node==="string"||typeof node==="number" ? String(node) : "";
-function render(query,tab="search",fresh=true,researchVersion="version",effects=false){
+function render(query,tab="search",fresh=true,researchVersion="version",effects=false,pending=false){
   if(fresh){resetHooks();resetApi();destinations.length=0;}
   if(effects)enableEffects();
   setResearchVersion(researchVersion);
+  setPending(pending);
   configure(query);
   beginRender();
-  const tree=nodes(Explorer({project:{id:"project",research_id:"research",scope_version_id:"scope",dataset_version_id:researchVersion,revision:7},tab,navigate:change=>destinations.push(change)}));
+  const tree=nodes(Explorer({project:{id:"project",research_id:"research",scope:{status:pending?"pending":"selection"},scope_version_id:"scope",dataset_version_id:researchVersion,revision:7},tab,navigate:change=>destinations.push(change)}));
   if(effects)flushEffects();
   return tree;
 }
 const button = (tree,pattern) => tree.find(node=>node.type==="button"&&pattern.test(text(node)));
 const select = (tree,n) => tree.find(node=>node.props["aria-label"]==="选择 CN"+n).props.onChange({target:{checked:true}});
 const listRequest = () => new URL(requests.findLast(path=>path.includes("/explore?")),"http://localhost").searchParams;
+
+test("pending scope shows only first replacement and all records require explicit consent",async()=>{
+  const view=(fresh=false)=>render("searchScope=research","search",fresh,"version",false,true);
+  const tree=view(true);
+  assert.equal(listRequest().get("search_scope"),"dataset");
+  assert.ok(tree.some(n=>text(n)==="当前研究范围 待确定"));
+  assert.equal(button(tree,/^加入研究范围$/),undefined);
+  assert.equal(button(tree,/^创建新研究$/),undefined);
+  assert.ok(button(tree,/查看当前研究范围/).props.disabled);
+  assert.ok(tree.find(n=>n.props.name==="region"&&n.props.value==="research").props.disabled);
+  button(tree,/全选 20,000 件/).props.onClick();
+  button(view(),/^设为研究范围$/).props.onClick();
+  await setImmediate();
+  assert.ok(button(view(),/^确认更新$/).props.disabled);
+  const confirm=view().find(n=>n.type==="label"&&text(n).includes("确认分析"));
+  nodes(confirm).find(n=>n.props.type==="checkbox").props.onChange({target:{checked:true}});
+  button(view(),/^确认更新$/).props.onClick();
+  await setImmediate();
+  assert.equal(writes.at(-1).body.confirm_all,true);
+  assert.equal(writes.at(-1).body.operation,"replace");
+});
 
 test("opening ordinary search reads one page of the dataset and separates research counts",()=>{
   const tree=render("pg=2");

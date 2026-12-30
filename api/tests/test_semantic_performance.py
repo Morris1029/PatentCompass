@@ -41,6 +41,8 @@ def add_distinct(db_session, source, count):
             abstract=f"A camera supports autonomous landing on a moving platform. Variant {index}.",
             applicants=["A"], ipc_codes=["G01"], countries=["CN"], source_sheet="Sample", source_row=index + 4))
     db_session.flush()
+    from conftest import freeze_sample
+    freeze_sample(db_session, source)
 
 
 def model_response(messages):

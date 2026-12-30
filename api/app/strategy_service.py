@@ -12,6 +12,7 @@ from app.db import session_scope
 from app.errors import AppError
 from app.models import AnalysisResult, Chart, Evidence, PatentApplication, SemanticMembership, new_id
 from app.resource_service import owned
+from app.scope_members import require_analysis_scope
 
 
 def _text(value):
@@ -148,6 +149,7 @@ def persist_strategy(ctx):
             base = owned(session, AnalysisResult, ctx.payload["analysis_id"])
             if base.project_id != ctx.project_id or base.scope_version_id != ctx.scope_version_id or base.dataset_version_ids != ctx.dataset_version_ids:
                 raise AppError(409, "STRATEGY_CONTEXT_CHANGED", "方案的分析、范围和数据必须一致")
+            require_analysis_scope(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids, base)
             proposals = [agent_contracts.StrategyDirection.model_validate(value) for value in ctx.payload["directions"]]
             from app.models import Message, ScopeVersion
             scope = session.get(ScopeVersion, base.scope_version_id)

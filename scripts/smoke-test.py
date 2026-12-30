@@ -124,7 +124,8 @@ def run(args):
             note(f"Readiness and all 29 original operation contracts verified; {len(operations)} operations available")
 
             project_body = {"name": f"无人机样本接口验收 {identity}",
-                            "scope": {"industry": "无人机", "source_region": "中国", "coverage": "部分检索结果"}}
+                            "scope": {"goal": "核验样本统计", "start": expected["yearly"][0]["year"],
+                                      "end": expected["yearly"][-1]["year"]}}
             project = request("POST", "/api/projects", json=project_body, expected_status=201, key="project")
             replay = request("POST", "/api/projects", json=project_body, expected_status=201, key="project")
             check(replay["id"] == project["id"], "Idempotent project creation returned a different ID")
@@ -156,15 +157,17 @@ def run(args):
             analyzing = request("POST", f"/api/projects/{project_id}/runs", expected_status=202, json={"action": "analyze"})
             pending = wait_run(analyzing["run_id"], waiting=True)
             check(pending["status"] == "waiting_input", "Unconfirmed scope should require input")
-            check(pending["input_request"]["kind"] == "scope_confirmation"
-                  and pending["input_request"]["scope"] == project_body["scope"]
+            proposal = pending["input_request"]
+            check(proposal["kind"] == "scope_proposal"
+                  and proposal["include_count"] == proposal["dataset_count"] == expected["application_count"]
+                  and proposal["allowed_operations"] == ["replace"]
                   and pending["scope_version_id"] == project["scope_version_id"]
                   and pending["dataset_version_ids"] == [imported["dataset_version_id"]],
                   "Initial confirmation differs from the explicitly prepared acceptance scope or data")
             request("POST", f"/api/runs/{analyzing['run_id']}/inputs", expected_status=202,
                     json={"input_request_id": pending["input_request"]["id"],
                           "expected_scope_version_id": pending["scope_version_id"],
-                          "values": {"confirmed": True, "scope": project_body["scope"]}})
+                          "values": {"confirmed": True, "operation": "replace", "confirm_all": True}})
             analyzed = summary["runs"]["analyze"] = wait_run(analyzing["run_id"])
             analysis = request("GET", f"/api/projects/{project_id}/analysis", params={"run_id": analyzed["id"]})
             for key, value in expected.items():

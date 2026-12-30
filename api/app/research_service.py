@@ -158,6 +158,18 @@ def confirm_assignment(session, run, choice):
     if choice not in {"new", "existing"} or not offered.get(f"allow_{choice}"):
         raise AppError(422, "RESEARCH_CHOICE_REQUIRED", "请选择更新原研究或开启新一轮研究")
     project = session.get(Project, run.project_id)
+    if run.payload.get("plan", {}).get("action", run.kind) == "generate_report":
+        from app.scope_members import scope_ids
+        # The proposed report destination may differ from the source of the working sample.
+        scope_id, datasets = project.scope_version_id, [project.dataset_version_id]
+        if source_id := run.payload.get("research_id"):
+            source = session.get(ResearchVersion, source_id)
+            if not source or session.get(Report, source.report_id).project_id != project.id:
+                raise AppError(404, "RESEARCH_NOT_FOUND", "原研究不属于此项目")
+            scope_id, datasets = source.scope_version_id, source.dataset_version_ids
+        if scope_id != run.scope_version_id or datasets != run.dataset_version_ids:
+            raise AppError(409, "RESEARCH_CONTEXT_CONFLICT", "研究范围或数据已变化，请重新生成报告")
+        scope_ids(session, project.id, scope_id, datasets)
     existing = session.get(ResearchVersion, proposal.get("existing_research_id")) if proposal.get("existing_research_id") else None
     if existing and session.get(Report, existing.report_id).project_id != project.id:
         raise AppError(404, "RESEARCH_NOT_FOUND", "研究版本不属于此项目")
@@ -200,13 +212,6 @@ def adopt(session, research, expected_current_version_id):
         raise AppError(409, "RESEARCH_REPORT_REQUIRED", "本轮研究尚未生成报告")
     report.current_research_id = research.id
     report.current_version_id = research.current_revision_id
-    project = session.get(Project, report.project_id)
-    values = (research.scope_version_id,
-              research.dataset_version_ids[0] if research.dataset_version_ids else None,
-              research.analysis_id)
-    if (project.scope_version_id, project.dataset_version_id, project.current_analysis_id) != values:
-        project.scope_version_id, project.dataset_version_id, project.current_analysis_id = values
-        project.revision += 1
     return research
 
 
@@ -276,6 +281,16 @@ def publish_candidate(session, ctx, result):
         raise AppError(409, "RESEARCH_CONTEXT_CONFLICT", "生成或恢复期间研究范围、数据或分析已变化，请重新核对")
     if candidate.get("legacy_adopted_check") and report.current_version_id != expected:
         raise AppError(409, "REPORT_VERSION_CONFLICT", "修改期间当前采用的报告发生变化")
+    if candidate["change_kind"] == "generate":
+        from app.models import AnalysisResult
+        from app.scope_members import require_analysis_scope
+        from app.exploration import context
+        current, scope_id = context(project, research if ctx.payload.get("research_id") else None)
+        if scope_id != candidate["scope_version_id"] or [current] != candidate["dataset_version_ids"]:
+            raise AppError(409, "RESEARCH_CONTEXT_CONFLICT", "研究范围或数据已变化，请重新生成报告")
+        require_analysis_scope(session, project.id, scope_id, [current],
+                               session.get(AnalysisResult, candidate["analysis_id"]),
+                               selection_id=ctx.payload.get("explore_set_id"))
     will_adopt = research.status == "draft" or candidate["change_kind"] == "restore"
     if will_adopt and report.current_version_id != candidate.get("expected_adopted_version_id"):
         raise AppError(409, "REPORT_VERSION_CONFLICT", "当前采用的研究报告已变化，请重新核对")
@@ -306,7 +321,7 @@ def publish_candidate(session, ctx, result):
         research.status = "published"
     research.initial_revision_id = research.initial_revision_id or version.id
     research.current_revision_id = version.id
-    if candidate["change_kind"] != "edit":
+    if candidate["change_kind"] == "generate" and not ctx.payload.get("explore_set_id"):
         set_context(session, research, scope_id=version.scope_version_id,
                     dataset_ids=version.dataset_version_ids, analysis_id=version.analysis_id)
     if not research.main_conversation_id and candidate.get("conversation_id"):

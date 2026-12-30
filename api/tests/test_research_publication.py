@@ -184,7 +184,8 @@ def test_direct_chat_pins_report_head_even_when_research_working_context_has_cha
         db_session, project, context_factory, first, report_analysis)
     conversation = ensure_conversation(db_session, research)
     response = client.post(f"/api/conversations/{conversation.id}/messages", json={
-        "content": "解释目前报告中的研究依据", "action": "chat", "research_id": research.id})
+        "content": "解释目前报告中的研究依据", "action": "chat", "research_id": research.id,
+        "reference": {"report_version_id": head.id}})
     assert response.status_code == 202, response.text
     db_session.expire_all()
     run = db_session.get(ResearchRun, response.json()["run_id"])
@@ -197,13 +198,15 @@ def test_direct_chat_pins_report_head_even_when_research_working_context_has_cha
     assert db_session.get(type(project), project.id).current_analysis_id == report_analysis.id
 
 
-def test_analysis_without_explicit_research_defaults_to_adopted_research_working_context(
+def test_analysis_without_explicit_research_uses_project_scope(
         db_session, project, context_factory, first, report_analysis):
     research, head, scope, data, analysis = _changed_working_context(
         db_session, project, context_factory, first, report_analysis)
     run = jobs.create_run(db_session, "analyze", project, {"semantic_mode": "off"})
-    assert run.payload["research_id"] == research.id
-    assert run.scope_version_id == scope.id and run.dataset_version_ids == [data.id]
-    assert run.payload["analysis_id"] == analysis.id
-    assert run.scope_version_id != head.scope_version_id and run.dataset_version_ids != head.dataset_version_ids
+    assert not run.payload.get("research_id")
+    assert run.scope_version_id == project.scope_version_id and run.dataset_version_ids == [project.dataset_version_id]
+    assert run.scope_version_id != scope.id and run.dataset_version_ids != [data.id]
+    bound = jobs.create_run(db_session, "analyze", project, {"research_id": research.id})
+    assert bound.scope_version_id == scope.id and bound.dataset_version_ids == [data.id]
+    assert bound.payload["analysis_id"] == analysis.id
     assert db_session.get(type(project), project.id).current_analysis_id == report_analysis.id

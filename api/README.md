@@ -4,7 +4,9 @@
 
 项目列表的“更多操作”支持永久删除项目。`DELETE /api/projects/{id}` 校验所有权并一并清除该项目的对话、研究和报告版本、分析图表、项目资料及导出文件，保留共享数据集。存在未结束任务时返回 `409 PROJECT_HAS_ACTIVE_TASKS`；支持 `Idempotency-Key` 重试。文件清理在数据库事务提交后执行。
 
-明确的内置 Agent 指令在已确认范围内直接执行，仍固定项目、研究、数据和报告版本。首次检索或分析须通过“研究范围与目标”卡片确认领域、目标和数据版本；普通问答可直接回答。检索默认 `auto`，编号和 IPC 走字段检索，自然语言优先混合检索；缺少向量索引时安排补建并说明关键词回退原因。联网政策、市场与企业资料使用 `search_web_sources` / `read_web_source`，保存原文与来源快照，不计入本地专利总量。
+新项目绑定 `DEFAULT_DATASET_VERSION_ID` 指向的可用检索库，研究范围初始为 `pending`。首次专题研究由 Agent 生成检索策略，合并关键词、IPC 和可用的混合检索结果，去重后展示拟纳入、待复核、拟排除清单。用户确认一次样本后继续原任务。没有就绪检索库时先选择数据，普通问答无需确认范围。
+
+混合补检最多返回 500 件，完整关键词命中不受该上限影响。向量模型或索引不可用时，候选卡会说明原因并保留关键词与字段命中。未配置生成模型时可手动检索、确认样本并运行统计。联网政策、市场与企业资料使用 `search_web_sources` / `read_web_source`，保存原文与来源快照，不计入本地专利总量。
 
 候选方向与布局路线图直接由模型结合当前检索原文、研究目标和范围生成，经证据校验保存到两个工作台视图。没有分析时先建立快速统计底稿，已有统计或语义结果均可复用。完整语义分析仅在需要全量技术分类和主题矩阵时按需执行，不是生成研究方案的前置条件；仅完成统计或聊天建议不会被视为方案已保存。
 
@@ -115,10 +117,12 @@ uv run --project api --frozen python examples/capabilities.py
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `POST /api/projects` | 创建项目与初始范围 |
+| `POST /api/projects` | 创建项目与待确定的范围草稿 |
 | `GET /api/projects` | 项目列表 |
 | `GET /api/projects/{id}` | 项目详情及最新资源引用 |
-| `PATCH /api/projects/{id}/scope` | 保存或确认范围版本 |
+| `PATCH /api/projects/{id}/scope` | 仅在范围待确定时保存草稿 |
+| `POST /api/projects/{id}/explore` | 手动检索并保存候选集合 |
+| `POST /api/projects/{id}/explore/scope` | 预览或确认采用指定集合 |
 | `GET /api/datasets` | 数据集及版本列表 |
 | `POST /api/datasets/imports` | 上传 Excel 或复用已上传文件，创建导入任务 |
 | `GET /api/datasets/{id}/quality` | 读取指定数据版本的质量及覆盖说明 |
@@ -132,7 +136,8 @@ uv run --project api --frozen python examples/capabilities.py
 | `POST /api/projects/{id}/runs` | 创建分析、报告或向量建索引任务 |
 | `GET /api/runs/{id}` | 状态、待输入问题、错误、步骤与产物引用 |
 | `GET /api/runs/{id}/events` | SSE 事件及按序号补读 |
-| `POST /api/runs/{id}/inputs` | 确认范围并继续等待输入的任务 |
+| `GET /api/runs/{id}/scope-candidates` | 按 `input_request_id` 分页查看候选清单及判定理由 |
+| `POST /api/runs/{id}/inputs` | 调整条件重新检索、确认样本或提交其他任务输入 |
 | `POST /api/runs/{id}/cancel` | 请求取消任务 |
 | `POST /api/runs/{id}/retry` | 创建关联重试任务 |
 | `GET /api/projects/{id}/analysis` | 读取已保存的工作台分析结果 |
@@ -168,15 +173,19 @@ uv run --project api --frozen python examples/capabilities.py
 1. 创建项目；初始范围可保存 `{"industry":"无人机","source_region":"中国","coverage":"部分检索结果"}` 作为说明。
 2. 上传 `database/patent-demo.xlsx`，轮询导入运行，检查质量结果为 520 条申请、526 个公开标识、520 份行级摘要。导入不会自动绑定项目。
 3. 绑定就绪 `dataset_version_id`。相同原始文件与清洗规则复用已存在版本，不重复计数。
-4. 确认范围后提交 `{"action":"analyze"}`；也可先启动未确认范围的任务，等待 `waiting_input` 后按返回问题继续。
+4. 提交 `{"action":"analyze","semantic_mode":"off"}`。任务返回 `scope_proposal` 时核对候选清单，通过 `/inputs` 提交 `input_request_id`（取 `input_request.id`）、`expected_scope_version_id` 和 `values.confirmed=true`。如采用全库，核对总数后另传 `values.confirm_all=true`。
 5. 读取分析、图表、证据，并使用图表快照下钻到对应专利。
 6. 提交 `{"action":"generate_report","report_mode":"statistical"}`，读取结果中的报告和版本标识。
 7. 对一个正文块提交 `replacement_text`，读取新版本；浏览旧版只读取，切回旧版使用 `current-version`。
 8. 指定 `report_version_id` 和 `format=docx` 创建导出运行，成功后下载 `file_id`。
 
-研究范围的 `industry`、`source_region`、`coverage` 保存来源说明，不会将“中国”转换为公开机构筛选，也不会将“无人机”再次强制筛选成标题关键词。需要缩小当前样本时，在范围中直接设置 `q`、`applicant`、`ipc`、`application_start`、`application_end` 等筛选条件。导入使用 `multipart/form-data`，来源说明放在 `source_metadata` JSON 字符串中，例如 `{"query":"无人机","region":"中国","partial_results":true}`。读取质量需要指定 `dataset_version_id` 查询参数。
+调整候选条件时通过 `/inputs` 传 `values.requery=true` 和 `values.scope`，可修改 `q`、`applicant`、`ipc`、`start`、`end`、`exclude`。重新检索后核对新清单再确认。零命中、取消或检索失败均保留原有范围。
 
-向量功能使用相同运行入口的 `action=index`，需先配置 embedding 服务并确认范围。完成索引后可使用 `mode=semantic` 或 `mode=hybrid`；没有模型或完整索引时明确报错，不退回随机结果。切换 embedding 模型后重新建立索引。`mode=field` 为默认模式，`mode=keywords` 提供关键词与常用中英文术语扩展。
+手动检索时向 `/explore` 传 `version`（检索库版本 ID）、`scope`（当前范围 ID）、`search_scope=dataset` 及筛选条件。首次采用向 `/explore/scope` 提交 `selection_id`（取检索结果的 `id`）、`operation=replace`、`expected_scope_version_id`、`expected_revision` 和 `confirmed=true`。可先传 `preview=true` 核对件数，采用全库还须传 `confirm_all=true`。确认后可追加同库申请，临时筛选不会修改正式范围。
+
+导入使用 `multipart/form-data`，来源说明放在 `source_metadata` JSON 字符串中，例如 `{"query":"无人机","region":"中国","partial_results":true}`。读取质量需要指定 `dataset_version_id` 查询参数。
+
+向量功能使用相同运行入口的 `action=index`，需先配置 embedding 服务并绑定数据版本。切换 embedding 模型后重新建立索引。专利检索默认 `mode=auto`，编号和 IPC 走字段检索，自然语言优先混合检索。显式指定 `mode=semantic` 或 `mode=hybrid` 需要对应模型和完整索引。
 
 运行状态包括 `queued`、`running`、`waiting_input`、`succeeded`、`failed`、`cancelling`、`cancelled`。SSE 断开不取消任务；数据库保存事件和步骤。API 运行时定期补偿派发，并在 worker 租约过期后恢复任务，因此处理新任务和故障恢复时需保持 API 与 worker 均运行。
 
@@ -190,7 +199,7 @@ uv run --project api --frozen python examples/capabilities.py
 
 `GET /api/reports/{id}/research-versions` 分页返回已发布研究；`POST` 同路径携带 `base_revision_id`，只在同一项目创建新主对话及未编号草稿。草稿第一次成功生成报告时，才分配下一个研究编号并采用。普通聊天、分析完成、失败、取消均不占号。
 
-普通新对话在意图识别前不绑定当前研究。一次规划同时识别动作及 `research_intent`（继续、指定目标、新研究或需要选择），参考近期消息、引用及已有研究目标；年份或关键词变化本身不升级研究版本。报告任务在现有 `execution_confirmation` 中返回 `research_assignment`，用 `values.research_choice=new|existing` 与可编辑 `scope` 一起确认。生成报告的范围条件和最终目标保留在同一任务，确认后自动继续分析和报告生成，修改段落不明确时也在同卡选择。
+普通新对话沿用项目当前范围，独立研究对话沿用该研究范围，明确引用历史报告时使用报告快照。采用或恢复报告不会改写项目默认范围。报告任务需要确认归属时，在 `execution_confirmation` 中返回 `research_assignment`，用 `values.research_choice=new|existing` 选择归属。执行授权卡的范围只读，变更样本须重新检索并确认。
 
 确认新研究时，未绑定会话直接成为草稿主对话；已有主对话则在同项目建立新对话并保留来源入口。规划阶段仅保存提议和冻结依据，确认后才保存归属决定；后续步骤和重试复用该决定，不随项目采用状态改投。按钮入口继续作为快捷方式，问答、仅检索或仅分析均不会因此创建研究绑定。
 

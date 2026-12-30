@@ -57,11 +57,26 @@ def api_dataset(client):
     return {"project": bound.json(), "import": imported}
 
 
-def confirm(client, project):
-    result = client.patch(f"/api/projects/{project['id']}/scope", json={"expected_scope_version_id": project["scope_version_id"],
-                          "changes": {}, "confirmed": True})
+def confirm(client, project, **filters):
+    """Adopt the actual test records or save a draft if no dataset has been bound."""
+    path = f"/api/projects/{project['id']}"
+    current = client.get(path).json()
+    if not current["dataset_version_id"]:
+        result = client.patch(path + "/scope", json={"expected_scope_version_id": project["scope_version_id"],
+                              "changes": filters, "confirmed": False})
+        assert result.status_code == 200, result.text
+        assert not result.json()["confirmed"]
+        return result.json()
+    selection = client.post(path + "/explore", json={"version": current["dataset_version_id"],
+                            "scope": project["scope_version_id"], "search_scope": "dataset", **filters})
+    assert selection.status_code == 200, selection.text
+    result = client.post(path + "/explore/scope", json={"selection_id": selection.json()["id"],
+                         "expected_scope_version_id": project["scope_version_id"], "operation": "replace",
+                         "expected_revision": current["revision"], "confirmed": True, "confirm_all": True})
     assert result.status_code == 200, result.text
-    return result.json()
+    scope = client.get(path).json()["scope"]
+    assert scope["confirmed"] and scope["content"]["fixed_selection"]["count"] == selection.json()["count"]
+    return scope
 
 
 def run(client, project_id, action, **payload):
@@ -96,6 +111,7 @@ def test_business_operations_have_openapi_contracts(client):
         ("/api/projects/{id}/explore/{patent_id}", "get"),
         ("/api/projects/{id}/explore/actions", "post"),
         ("/api/projects/{id}/explore/scope", "post"),
+        ("/api/runs/{id}/scope-candidates", "get"),
     }
     assert exploration_features <= business
     assert len(business - conversation_features - exploration_features) == 45
@@ -285,9 +301,14 @@ def test_waiting_scope_confirmation_retry_and_missing_models(client, api_dataset
     monkeypatch.setattr(get_settings(), "embedding_base_url", "")
     pending = run(client, project["id"], "analyze")
     assert pending["status"] == "waiting_input"
+    assert pending["input_request"]["kind"] == "scope_proposal"
+    assert pending["input_request"]["include_count"] == pending["input_request"]["dataset_count"] == 2
     inputs = {"input_request_id": pending["input_request"]["id"], "expected_scope_version_id": project["scope_version_id"], "values": {"confirmed": False}}
     assert client.post(f"/api/runs/{pending['id']}/inputs", json=inputs).status_code == 422
     inputs["values"]["confirmed"] = True
+    rejected = client.post(f"/api/runs/{pending['id']}/inputs", json=inputs)
+    assert rejected.status_code == 409 and rejected.json()["code"] == "FULL_DATASET_CONFIRMATION_REQUIRED"
+    inputs["values"]["confirm_all"] = True
     accepted = client.post(f"/api/runs/{pending['id']}/inputs", json=inputs)
     assert accepted.status_code == 202, accepted.text
     assert client.post(f"/api/runs/{pending['id']}/inputs", json=inputs).status_code == 409
@@ -362,6 +383,7 @@ def test_semantic_and_hybrid_preserve_relevance_across_api_pages(client, api_dat
 
 def test_explorer_freezes_exact_groups_across_scope_and_project_changes(client, api_dataset):
     project = api_dataset["project"]
+    confirm(client, project)
     path = f"/api/projects/{project['id']}/explore"
     root = client.get(path).json()
     args = {"version": root["version"], "scope": root["scope"]}
@@ -384,8 +406,10 @@ def test_explorer_freezes_exact_groups_across_scope_and_project_changes(client, 
     assert client.get(f"/api/projects/{other}/explore", params=query).status_code == 404
     message = {"initial_message": {"content": "核查", **query}}
     assert client.post(f"/api/projects/{other}/conversations", json=message).status_code == 404
-    assert client.patch(f"/api/projects/{project['id']}/scope", json={
-        "expected_scope_version_id": root["scope"], "changes": {"end": 2021}, "confirmed": True}).status_code == 200
+    rejected = client.patch(f"/api/projects/{project['id']}/scope", json={
+        "expected_scope_version_id": root["scope"], "changes": {"end": 2021}, "confirmed": True})
+    assert rejected.status_code == 409 and rejected.json()["code"] == "SCOPE_SELECTION_REQUIRED"
+    confirm(client, {**project, "scope_version_id": root["scope"]}, end=2021)
     current = client.get(path).json()
     assert len(current["items"]) == 1
     assert client.post(path, json={**args, "scope": current["scope"], "ids": [one, two]}).status_code == 409
@@ -398,8 +422,8 @@ def test_explorer_freezes_exact_groups_across_scope_and_project_changes(client, 
 
 def test_explorer_mode_failure_is_explicit_and_zero_results_are_not_expanded(client, api_dataset):
     path = f"/api/projects/{api_dataset['project']['id']}/explore"
-    root = client.get(path).json()
-    args = {"version": root["version"], "scope": root["scope"], "q": "nonexistent"}
+    root = client.get(path, params={"search_scope": "dataset"}).json()
+    args = {"version": root["version"], "scope": root["scope"], "q": "nonexistent", "search_scope": "dataset"}
     group = client.post(path, json=args).json()
     assert group["count"] == 0
     data = client.get(path, params={"selection_id": group["id"]}).json()
@@ -442,9 +466,7 @@ def test_exploration_scope_adoption_keeps_original_analysis_and_report(client, a
 
     project = api_dataset["project"]
     path = f"/api/projects/{project['id']}/explore"
-    original_scope = client.patch(f"/api/projects/{project['id']}/scope", json={
-        "expected_scope_version_id": project["scope_version_id"], "changes": {"end": 2021},
-        "confirmed": True}).json()["id"]
+    original_scope = confirm(client, project, end=2021)["id"]
     analyzed = run(client, project["id"], "analyze")
     assert analyzed["status"] == "succeeded", analyzed
     analysis_id = analyzed["result"]["analysis_id"]
@@ -461,7 +483,9 @@ def test_exploration_scope_adoption_keeps_original_analysis_and_report(client, a
     outside = next(row["id"] for row in all_data["items"] if not row["in_research"])
     frozen = client.post(path, json={**research_context, "version": all_data["version"],
         "scope": all_data["scope"], "search_scope": "dataset", "ids": [outside]}).json()
-    body = {**research_context, "selection_id": frozen["id"], "expected_scope_version_id": original_scope}
+    db_session.expire_all()
+    body = {**research_context, "selection_id": frozen["id"], "expected_scope_version_id": original_scope,
+            "expected_revision": db_session.get(ResearchVersion, research_id).revision, "confirmed": True}
     preview = client.post(path + "/scope", json={**body, "operation": "add", "preview": True}).json()
     assert (preview["previous_count"], preview["count"], preview["new_count"]) == (1, 1, 2)
     assert client.get(path, params=research_context).json()["scope"] == original_scope
@@ -476,7 +500,9 @@ def test_exploration_scope_adoption_keeps_original_analysis_and_report(client, a
     assert client.get(path, params=research_context).json()["scope"] == original_scope
 
     # Explicit addition produces an exact union even though the original year filter excludes the added patent.
-    added = client.post(path + "/scope", json={**body, "operation": "add"})
+    unconfirmed = client.post(path + "/scope", json={**body, "operation": "add"})
+    assert unconfirmed.status_code == 409 and unconfirmed.json()["code"] == "FULL_DATASET_CONFIRMATION_REQUIRED"
+    added = client.post(path + "/scope", json={**body, "operation": "add", "confirm_all": True})
     assert added.status_code == 200, added.text
     adopted_scope = added.json()["scope_version_id"]
     current = client.get(path, params=research_context).json()
@@ -484,7 +510,7 @@ def test_exploration_scope_adoption_keeps_original_analysis_and_report(client, a
     assert {row["id"] for row in current["items"]} == {inside, outside}
     assert client.post(path + "/scope", json={**body, "operation": "replace"}).status_code == 409
     db_session.expire_all()
-    assert db_session.get(ScopeVersion, original_scope).content["end"] == 2021
+    assert db_session.get(ScopeVersion, original_scope).content["fixed_selection"]["method"]["filters"]["end"] == 2021
     assert "end" not in db_session.get(ScopeVersion, adopted_scope).content
     assert db_session.get(AnalysisResult, analysis_id).patent_ids == [inside]
     assert db_session.get(ResearchVersion, research_id).analysis_id is None
@@ -501,15 +527,22 @@ def test_exploration_replace_confirms_the_selected_set_and_add_is_idempotent(cli
     selected_id = all_data["items"][0]["id"]
     selection = client.post(path, json={"version": all_data["version"], "scope": all_data["scope"],
         "search_scope": "dataset", "ids": [selected_id]}).json()["id"]
-    replaced = client.post(path + "/scope", json={"selection_id": selection,
-        "expected_scope_version_id": all_data["scope"], "operation": "replace"})
+    request = {"selection_id": selection, "expected_scope_version_id": all_data["scope"],
+               "expected_revision": project["revision"], "operation": "replace"}
+    assert all_data["research_count"] is None and not all_data["confirmed"]
+    first_add = client.post(path + "/scope", json={**request, "operation": "add", "confirmed": True})
+    assert first_add.status_code == 409 and first_add.json()["code"] == "SCOPE_REQUIRED"
+    assert client.post(path + "/scope", json=request).status_code == 409
+    assert client.post(path + "/scope", json={**request, "confirmed": True, "expected_revision": 0}).status_code == 409
+    replaced = client.post(path + "/scope", json={**request, "confirmed": True})
     assert replaced.status_code == 200, replaced.text
     current = client.get(path).json()
     assert current["confirmed"] and [row["id"] for row in current["items"]] == [selected_id]
     already_included = client.post(path, json={"version": current["version"], "scope": current["scope"],
         "ids": [selected_id]}).json()["id"]
     result = client.post(path + "/scope", json={"selection_id": already_included,
-        "expected_scope_version_id": current["scope"], "operation": "add"})
+        "expected_scope_version_id": current["scope"], "operation": "add", "confirmed": True,
+        "expected_revision": client.get(f"/api/projects/{project['id']}").json()["revision"]})
     assert result.status_code == 200 and result.json()["scope_version_id"] == current["scope"]
 
 

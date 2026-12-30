@@ -1,5 +1,6 @@
 """Research rounds keep adoption, history, context and conversations distinct."""
 from copy import deepcopy
+from datetime import date
 import json
 
 from fastapi.testclient import TestClient
@@ -12,7 +13,7 @@ from sqlalchemy import select
 from app import jobs, model_provider
 from app.config import get_settings
 from app.main import create_app
-from app.models import (Conversation, DatasetVersion, Message, Project, Report, ReportVersion,
+from app.models import (Conversation, DatasetVersion, Message, PatentApplication, Project, Report, ReportVersion,
                         ResearchRun, ResearchVersion)
 from app.report_service import generate_report, revise_report
 from app.research_service import create_draft, ensure_conversation
@@ -206,16 +207,28 @@ def test_research_scope_and_dataset_binding_do_not_change_adopted_project(
     old_scope, old_dataset, old_analysis = project.scope_version_id, project.dataset_version_id, project.current_analysis_id
     response = client.patch(f"/api/projects/{project.id}/scope", json={"research_id": draft["research_id"],
         "expected_scope_version_id": old_scope, "changes": {"industry": "Only next round"}, "confirmed": True})
-    assert response.status_code == 200, response.text
-    scope_id = response.json()["id"]
+    assert response.status_code == 409 and response.json()["code"] == "SCOPE_SELECTION_REQUIRED"
     base = db_session.get(DatasetVersion, old_dataset)
     replacement = DatasetVersion(dataset_id=base.dataset_id, source_file_id=base.source_file_id, status="ready")
     db_session.add(replacement)
     db_session.flush()
+    patent = PatentApplication(dataset_version_id=replacement.id, application_number="CN-NEW-1",
+        application_date=date(2024, 1, 1), title="无人机", abstract="自主降落", source_sheet="test", source_row=2)
+    db_session.add(patent)
+    db_session.flush()
     context = client.get(f"/api/research-versions/{draft['research_id']}").json()["context"]
     response = client.put(f"/api/projects/{project.id}/datasets", json={"research_id": draft["research_id"],
         "expected_revision": context["revision"], "dataset_version_ids": [replacement.id]})
+    assert response.status_code == 409 and response.json()["code"] == "CROSS_DATASET_ADOPTION_REQUIRED"
+    selection = client.post(f"/api/projects/{project.id}/explore", json={"research_id": draft["research_id"],
+        "scope": old_scope, "version": replacement.id, "search_scope": "dataset", "ids": [patent.id]})
+    assert selection.status_code == 200, selection.text
+    response = client.post(f"/api/projects/{project.id}/explore/scope", json={"research_id": draft["research_id"],
+        "expected_scope_version_id": old_scope, "expected_revision": context["revision"], "operation": "replace",
+        "selection_id": selection.json()["id"], "confirmed": True, "confirm_all": True})
     assert response.status_code == 200, response.text
+    scope_id = response.json()["scope_version_id"]
+    assert scope_id != old_scope
     detail = client.get(f"/api/research-versions/{draft['research_id']}").json()
     assert detail["context"]["scope_version_id"] == scope_id
     assert detail["context"]["dataset_version_ids"] == [replacement.id]

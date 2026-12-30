@@ -143,6 +143,11 @@ def test_database_hybrid_rank_is_exact_and_reads_only_requested_documents(db_ses
 
 def test_explore_history_and_frozen_set_preserve_intersections(db_session, project, search_sample):
     inside, outside = search_sample[0]["id"], search_sample[-1]["id"]
+    selection = exploration.create_selection(db_session, project, None, exploration.Selection(
+        version=project.dataset_version_id, scope=project.scope_version_id, search_scope="dataset", end=2023))
+    scope = db_session.get(ScopeVersion, project.scope_version_id)
+    scope.content = {**scope.content, "fixed_selection": {**selection, "version": project.dataset_version_id}}
+    db_session.flush()
     run = ResearchRun(owner_id=project.owner_id, project_id=project.id, kind="analyze", status="succeeded",
                       scope_version_id=project.scope_version_id, dataset_version_ids=[project.dataset_version_id])
     db_session.add(run)

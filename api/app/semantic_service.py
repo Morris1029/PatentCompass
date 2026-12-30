@@ -26,6 +26,7 @@ from app.db import session_scope
 from app.errors import AppError
 from app.models import (AnalysisResult, Chart, DatasetVersion, Evidence, PatentApplication, PatentPublication,
                         Project, ResearchRun, RunStep, SemanticCache, SemanticMembership, new_id)
+from app.scope_members import require_analysis_scope, scope_ids
 
 
 HYBRID_CHECKPOINT_PREFIX = "semantic_hybrid_v1_"
@@ -211,9 +212,15 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
     with session_scope() as session:
         retry_of_id = session.scalar(select(ResearchRun.retry_of_id).where(ResearchRun.id == ctx.run_id))
         run_ids = [ctx.run_id] + ([retry_of_id] if retry_of_id else [])
-        existing = session.execute(select(AnalysisResult.id, AnalysisResult.summary)
-                                   .where(AnalysisResult.run_id.in_(run_ids))).first()
+        selection_id = ctx.payload.get("explore_set_id")
+        if revision_of_id:
+            # A correction selects records to edit, not a new population to analyze.
+            selection_id = session.scalar(select(AnalysisResult.summary["subset_id"].astext)
+                                          .where(AnalysisResult.id == revision_of_id))
+        existing = session.scalar(select(AnalysisResult).where(AnalysisResult.run_id.in_(run_ids)))
         if existing:
+            require_analysis_scope(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids,
+                                   existing, selection_id=selection_id)
             return {**_analysis_result(session, existing), **existing.summary.get("semantic", {})}
         if ctx.payload.get("external_agent"):
             from app.agent_service import check_context
@@ -242,6 +249,12 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
         analysis = AnalysisResult(id=new_id(), project_id=ctx.project_id, run_id=ctx.run_id, scope_version_id=ctx.scope_version_id,
                                   dataset_version_ids=ctx.dataset_version_ids, patent_ids=draft["patent_ids"],
                                   summary=draft["summary"], revision_of_id=revision_of_id)
+        total = require_analysis_scope(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids,
+                                       analysis, selection_id=selection_id)
+        if set(assignments) != set(analysis.patent_ids):
+            raise AppError(409, "ANALYSIS_MEMBERSHIP_INCOMPLETE", "语义分类没有完整覆盖已选申请")
+        if selection_id:
+            analysis.summary.update(subset_id=selection_id, scope_application_count=total)
         session.add(analysis)
         session.flush()
         members = ({"analysis_id": analysis.id, "application_id": application_id,
@@ -253,6 +266,9 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
             session.execute(insert(SemanticMembership), batch)
         charts, identifiers = [], {}
         for content in draft["charts"]:
+            if selection_id:
+                content["data"]["title"] += f"（专题 {len(patents)} / {total} 件）"
+                content["option"]["title"]["text"] = content["data"]["title"]
             chart = Chart(id=new_id(), project_id=ctx.project_id, analysis_id=analysis.id, kind=content["kind"],
                           option=content["option"], data=content["data"], selections=content["selections"],
                           provenance={**content["provenance"], "scope_version_id": ctx.scope_version_id,
@@ -275,7 +291,7 @@ def _persist(ctx, patents, assignments, taxonomy, cached_count, revision_of_id=N
         for view in analysis.views.values():
             view["chart_ids"] = [identifiers[value] for value in view["chart_ids"]]
             view["evidence_ids"] = [identifiers[value] for value in view["evidence_ids"]]
-        if not ctx.payload.get("explore_set_id"):
+        if not selection_id:
             _update_analysis_context(session, ctx, analysis,
                                      ctx.payload["expected_current_analysis_id"] if revision_of_id else None)
         ctx.guard(session)
@@ -324,6 +340,10 @@ def revise_analysis(ctx):
             .where(AnalysisResult.id == ctx.payload["base_analysis_id"])).first()
         if not base or base.project_id != ctx.project_id:
             raise AppError(404, "ANALYSIS_NOT_FOUND", "分析不存在")
+        if base.scope_version_id != ctx.scope_version_id or base.dataset_version_ids != ctx.dataset_version_ids:
+            raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "原分类版本与本次研究范围不一致")
+        if not set(base.patent_ids) <= scope_ids(session, ctx.project_id, ctx.scope_version_id, ctx.dataset_version_ids):
+            raise AppError(409, "ANALYSIS_SNAPSHOT_MISMATCH", "原分类含研究范围外的申请")
         if base.classification != "semantic":
             raise AppError(409, "SEMANTIC_ANALYSIS_REQUIRED", "只有完成语义分类的分析才能纠正归属")
         themes = base.taxonomy
@@ -332,12 +352,13 @@ def revise_analysis(ctx):
         assignments = {row.application_id: {"status": row.status, "assignment": row.assignment} for row in session.execute(
             select(SemanticMembership.application_id, SemanticMembership.status, SemanticMembership.assignment)
             .where(SemanticMembership.analysis_id == base.id).execution_options(yield_per=250))}
+        if set(assignments) != set(base.patent_ids) or (base.membership_order is not None
+                and set(base.membership_order) != set(assignments)):
+            raise AppError(409, "ANALYSIS_MEMBERSHIP_INCOMPLETE", "原分类与申请清单不一致")
         if base.membership_order is not None:
             assignments = {identifier: assignments[identifier] for identifier in base.membership_order}
         patents = list(semantic_records(session, select(PatentApplication).where(PatentApplication.id.in_(base.patent_ids))
                                        .order_by(PatentApplication.application_date.desc(), PatentApplication.id)))
-    # A correction pins its original data and taxonomy. It cannot silently incorporate a new project scope.
-    ctx.scope_version_id, ctx.dataset_version_ids = base.scope_version_id, list(base.dataset_version_ids)
     for correction in ctx.payload["corrections"]:
         application_id, dimension = correction["application_id"], correction["dimension"]
         if application_id not in assignments or dimension not in DIMENSIONS:

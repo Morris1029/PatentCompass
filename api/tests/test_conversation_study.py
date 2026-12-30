@@ -305,26 +305,32 @@ def test_retrieval_locates_examples_and_only_cites_used_record(client, db_sessio
 
 
 def test_scope_changes_preview_then_keep_user_edited_year_and_do_not_repeat(client, db_session, source, monkeypatch):
+    from test_scope_proposals import execute, submit
+
     route(monkeypatch, "scope", query={"start": 2025, "end": 2025})
     original = source.scope_version_id
     run_id = send(client, source.id, "今后只看 2025 年")
-    jobs.execute_run(run_id)
-    result = client.get(f"/api/runs/{run_id}").json()
+    result = execute(client, run_id)
     assert result["status"] == "waiting_input", result.get("error")
     request = result["input_request"]
-    assert request["count_preview"] == {"before": 2, "after": 0}
+    assert request["kind"] == "scope_proposal" and request["within_scope"]
+    assert (request["before_count"], request["include_count"]) == (2, 0)
     assert source.scope_version_id == original
-    accepted = client.post(f"/api/runs/{run_id}/inputs", json={"input_request_id": request["id"],
-        "expected_scope_version_id": original, "values": {"confirmed": True, "scope": {"start": 2024}}})
+    assert submit(client, result, confirmed=True, scope={"start": 2024}).status_code == 409
+    assert submit(client, result, requery=True, scope={"start": 2024}).status_code == 202
+    edited = execute(client, run_id)
+    assert edited["input_request"]["include_count"] == 2 and edited["input_request"]["scope"]["start"] == 2024
+    assert submit(client, result, confirmed=True).status_code == 409
+    accepted = submit(client, edited, confirmed=True, confirm_all=True)
     assert accepted.status_code == 202, accepted.text
-    jobs.execute_run(run_id)
-    result = client.get(f"/api/runs/{run_id}").json()
+    result = execute(client, run_id)
     assert result["status"] == "succeeded", result.get("error")
-    assert db_session.get(ScopeVersion, result["scope_version_id"]).content["start"] == 2024
+    scope = db_session.get(ScopeVersion, result["scope_version_id"]).content
+    assert "2024" in scope["fixed_selection"]["method"]["strategy"] and "start" not in scope
     assert next(s for s in result["steps"] if s["key"] == "study_evidence")["result"]["total"] == 2
 
 
-def test_first_proposal_is_prefilled_and_does_not_save_local_year(client, db_session, source, monkeypatch):
+def test_local_year_exploration_does_not_create_a_project_sample(client, db_session, source, monkeypatch):
     scope = db_session.get(ScopeVersion, source.scope_version_id)
     scope.confirmed, scope.content = False, {}
     db_session.flush()
@@ -332,11 +338,14 @@ def test_first_proposal_is_prefilled_and_does_not_save_local_year(client, db_ses
     run_id = send(client, source.id, "仅本次查 2025 年以后的相机")
     jobs.execute_run(run_id)
     result = client.get(f"/api/runs/{run_id}").json()
-    assert result["input_request"]["scope"] == {"industry": "航空", "goal": "查证相机"}
-    assert not scope.confirmed
+    assert result["status"] == "succeeded", result.get("input_request")
+    facts = next(step["result"] for step in result["steps"] if step["key"] == "study_evidence")
+    assert facts["search_scope"] == "dataset" and facts["query"]["start"] == 2025
+    db_session.refresh(source)
+    assert not scope.confirmed and source.scope_version_id == scope.id
 
 
-def test_pin_selection_in_chat_scopes_analysis_and_followups(client, source, monkeypatch, db_session):
+def test_explicit_adoption_scopes_analysis_and_followups(client, source, monkeypatch, db_session):
     from app import exploration
     from app.models import AnalysisResult, PatentApplication, Project
 
@@ -348,9 +357,13 @@ def test_pin_selection_in_chat_scopes_analysis_and_followups(client, source, mon
     db_session.commit()
     response = client.post(f"/api/projects/{source.id}/conversations", json={"initial_message": {
         "content": "固定此集合为研究范围并生成态势分析", "selection_id": group["id"], "action": "auto"}})
-    assert response.status_code == 202, response.text
-    for attempt in range(2):
-        run_id = response.json()["run_id"] if not attempt else send(client, source.id, "生成态势分析")
+    assert response.status_code == 409 and response.json()["code"] == "SCOPE_SELECTION_REQUIRED"
+    adopted = client.post(f"/api/projects/{source.id}/explore/scope", json={"operation": "replace",
+        "expected_scope_version_id": source.scope_version_id, "expected_revision": source.revision,
+        "selection_id": group["id"], "confirmed": True})
+    assert adopted.status_code == 200, adopted.text
+    for _ in range(2):
+        run_id = send(client, source.id, "生成态势分析")
         jobs.execute_run(run_id)
         run = client.get(f"/api/runs/{run_id}").json()
         assert run["status"] == "succeeded", run.get("error")
@@ -408,7 +421,7 @@ def test_chat_classification_reused_by_statistics(client, source, monkeypatch, d
     assert "2024 年 2 件" in answer.content and "完整归类" in answer.content
 
 
-def test_pin_on_existing_research_keeps_project_scope_and_can_release(client, source, monkeypatch, db_session):
+def test_adoption_on_existing_research_keeps_project_scope_and_rejects_unpin(client, source, monkeypatch, db_session):
     from app import exploration, research_service
     from app.models import PatentApplication, Report, ResearchVersion
 
@@ -426,7 +439,14 @@ def test_pin_on_existing_research_keeps_project_scope_and_can_release(client, so
     conversation = client.post(f"/api/research-versions/{research.id}/conversation").json()["conversation_id"]
     url = f"/api/conversations/{conversation}/messages"
     body = {"content": "固定此集合为研究范围并生成态势分析", "action": "auto", "selection_id": group["id"]}
-    turn = client.post(url, json=body).json()
+    rejected = client.post(url, json=body)
+    assert rejected.status_code == 409 and rejected.json()["code"] == "SCOPE_SELECTION_REQUIRED"
+    db_session.refresh(research)
+    adoption = {"operation": "replace", "research_id": research.id, "expected_scope_version_id": old_scope,
+                "expected_revision": research.revision, "selection_id": group["id"], "confirmed": True}
+    adopted = client.post(f"/api/projects/{source.id}/explore/scope", json=adoption)
+    assert adopted.status_code == 200, adopted.text
+    turn = client.post(url, json={"content": "生成态势分析", "action": "auto", "research_id": research.id}).json()
     jobs.execute_run(turn["run_id"])
     run = client.get(f"/api/runs/{turn['run_id']}").json()
     assert run["status"] == "succeeded", run.get("error")
@@ -435,13 +455,14 @@ def test_pin_on_existing_research_keeps_project_scope_and_can_release(client, so
     assert source.scope_version_id == old_scope != current.scope_version_id
     assert current.analysis_id == run["result"]["analysis_id"]
     assert exploration.analysis_choices(db_session, source, current)["scope_application_count"] == 1
-    assert client.post(url, json=body).json()["code"] == "SELECTION_CHANGED"
+    stale = client.post(f"/api/projects/{source.id}/explore/scope", json=adoption)
+    assert stale.status_code == 409 and stale.json()["code"] == "SCOPE_VERSION_CONFLICT"
     result = client.patch(f"/api/projects/{source.id}/scope", json={"research_id": research.id,
         "expected_scope_version_id": current.scope_version_id, "changes": {"fixed_selection": None}, "confirmed": True})
-    assert result.status_code == 200, result.text
+    assert result.status_code == 409 and result.json()["code"] == "SCOPE_SELECTION_REQUIRED"
     db_session.expire_all()
-    assert exploration.analysis_choices(db_session, source, current)["scope_application_count"] == 2
-    assert current.analysis_id is None
+    assert exploration.analysis_choices(db_session, source, current)["scope_application_count"] == 1
+    assert current.analysis_id == run["result"]["analysis_id"]
 
 
 def test_application_check_digit_survives_chat_and_manuscript_validation(monkeypatch):

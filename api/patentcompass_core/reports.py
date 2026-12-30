@@ -32,6 +32,47 @@ def patent_reference(evidence):
     return f"{authors.rstrip().rstrip('.')}. {title}: {number}[P]. {date}."
 
 
+def scope_method(snapshot):
+    """Disclose the actual search and review recorded when this scope was adopted."""
+    fixed = (snapshot.get("scope") or {}).get("fixed_selection") or {}
+    method = fixed.get("method")
+    if not method:
+        return ""
+    parts = [f"检索库为{method['dataset_name']}（版本 {fixed['version']}，共 {method['dataset_count']} 件）。"]
+    if method.get("strategy"):
+        parts.append(f"检索策略为“{method['strategy']}”。")
+    filters = method.get("filters") or {}
+    fields = [f"{label} {filters[k]}" for k, label in (("q", "关键词"), ("ipc", "IPC"), ("applicant", "申请人"),
+              ("start", "申请起始年"), ("end", "申请结束年"), ("application_number", "申请号"), ("publication_number", "公开号"))
+              if filters.get(k)]
+    if fields:
+        parts.append("限定条件包括" + "、".join(fields) + "。")
+    counts = method.get("counts") or {}
+    hits = [f"{label} {counts[k]} 件" for k, label in (("keywords", "关键词命中"), ("ipc", "IPC 补检"),
+            ("related", "邻近词补检"), ("hybrid", "混合检索")) if counts.get(k)]
+    if hits:
+        parts.append("，".join(hits) + "，各路可能重叠。")
+    if method.get("truncated"):
+        parts.append("混合检索仅保留排名靠前的候选，未截断关键词命中。")
+    if method.get("fallback_reason"):
+        parts.append(f"检索限制为{method['fallback_reason'].rstrip('。')}。")
+    if "candidate_count" in method:
+        parts.append(f"按申请号去重后共 {method['candidate_count']} 件候选。")
+    if counts and not fixed.get("full_dataset"):
+        parts.append(f"初筛拟纳入 {counts.get('include', 0)} 件，"
+                     f"待复核 {counts.get('review', 0)} 件，拟排除 {counts.get('exclude', 0)} 件。"
+                     f"人工调整 {method.get('manual_changes', 0)} 件，只有确认选中的申请计入研究。")
+        if "screened" in method:
+            parts.append(f"模型根据标题及摘要节选判断 {method['screened']} 件边界候选，补充纳入 {method['screen_added']} 件。"
+                         f"模型未完成判断且规则证据不足的 {method['screen_fallback']} 件默认排除。")
+        elif hits:
+            parts.append("仅有相邻分类或混合排序依据的申请需人工复核，明确命中排除词的申请默认不纳入。")
+    if method.get("operation") == "add":
+        parts.append(f"与原范围 {method['previous_count']} 件合并去重。")
+    parts.append(f"研究范围 V{fixed['number']} 最终纳入 {fixed['count']} 件，结论仅适用于该样本。")
+    return "".join(parts)
+
+
 def build_report_content(snapshot, *, default_layout=None):
     """Build a detached report from explicit facts and frozen assets.
 
@@ -65,6 +106,18 @@ def build_report_content(snapshot, *, default_layout=None):
         selection = "已确认的固定申请集合" + (f"（{origin}）" if origin else "")
         scope_description = "；".join(filter(None, [selection, scope_description]))
     add("scope", "paragraph", text="确认范围：" + (scope_description or "按本次冻结的研究范围统计"))
+    if method := scope_method(snapshot):
+        add("scope-method", "paragraph", text=method)
+    if summary.get("subset_id"):
+        add("subset", "paragraph", text=f"本次专题分析选取研究范围 {summary['scope_application_count']} 件申请中的"
+            f" {summary['application_count']} 件，以下统计和图表仅覆盖该子集。")
+    if snapshot.get("coverage") and summary.get("yearly"):
+        years = [item["year"] for item in summary["yearly"]]
+        dated = sum(item["count"] for item in summary["yearly"])
+        located = snapshot["coverage"]["located"]
+        add("scope-coverage", "paragraph", text=f"申请年份覆盖 {min(years)} 至 {max(years)} 年，"
+            f"可统计 {dated} 件，缺失 {summary['application_count'] - dated} 件。"
+            f"申请人来源可核查 {located} 件，缺失 {summary['application_count'] - located} 件。")
     for index, source in enumerate(snapshot["sources"]):
         metadata, quality = source["source_metadata"], source["quality"]
         conditions = "；".join(f"{label}：{metadata[key]}" for key, label in (
@@ -215,6 +268,8 @@ def build_report_content(snapshot, *, default_layout=None):
             f"数据版本：{record['dataset_version_id']}。"), application_id=key)
         add(f"abstract-{key}", "paragraph", text=record["abstract"], application_id=key)
     title = "专利导航研究报告" if semantic_ready or strategy_ready else "专利样本统计简报"
+    if summary.get("subset_id"):
+        title = f"专题分析 · {title}"
     return {"title": f"{snapshot['project_name']} {title}", "blocks": blocks,
             "layout": deepcopy(NAVIGATION_REPORT_LAYOUT if (semantic_ready or strategy_ready) and default_layout in (None, DEFAULT_REPORT_LAYOUT)
                                else default_layout or DEFAULT_REPORT_LAYOUT),

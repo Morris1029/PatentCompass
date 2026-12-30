@@ -6,7 +6,7 @@ import pytest
 from app.jobs import execute_run
 from app.main import update_scope
 from app.models import Evidence, Project, ResearchRun
-from test_api import client
+from test_api import client, confirm
 
 
 @pytest.fixture
@@ -32,9 +32,8 @@ def api_dataset(client):
 
 
 def set_narrow_scope(client, project):
-    response = client.patch(f"/api/projects/{project['id']}/scope", json={
-        "expected_scope_version_id": project["scope_version_id"], "changes": {"end": 2021}, "confirmed": True})
-    assert response.status_code == 200, response.text
+    scope = confirm(client, project, end=2021)
+    assert scope["content"]["fixed_selection"]["count"] == 1
 
 
 def test_dataset_exploration_does_not_change_research_scope(client, api_dataset):
@@ -90,6 +89,7 @@ def test_dataset_exploration_does_not_change_research_scope(client, api_dataset)
 
 def test_dataset_exploration_respects_fixed_scope_and_legacy_sets(client, api_dataset, db_session):
     project = api_dataset["project"]
+    confirm(client, project)
     path = f"/api/projects/{project['id']}/explore"
     root = client.get(path).json()
     args = {"version": root["version"], "scope": root["scope"]}
@@ -158,12 +158,19 @@ def test_cross_dataset_search_and_adoption_are_separate(client, api_dataset, db_
     project = api_dataset["project"]
     project_path = f"/api/projects/{project['id']}"
     path = project_path + "/explore"
-    original = client.get(path).json()
+    pending = client.get(path).json()
+    assert pending["dataset_count"] == 2 and pending["research_count"] is None
+    assert pending["items"] == [] and not pending["confirmed"]
+    original = client.get(path, params={"search_scope": "dataset"}).json()
     original_member = original["items"][0]["id"]
+    unconfirmed = client.post(path, json={"version": original["version"], "scope": original["scope"],
+                                         "search_scope": "research", "ids": [original_member]})
+    assert unconfirmed.status_code == 409
     chosen = client.post(path, json={"version": original["version"], "scope": original["scope"],
-                                     "ids": [original_member]}).json()
+                                     "search_scope": "dataset", "ids": [original_member]}).json()
     fixed = client.post(path + "/scope", json={"selection_id": chosen["id"], "operation": "replace",
-                        "expected_scope_version_id": original["scope"]}).json()
+                        "expected_scope_version_id": original["scope"], "confirmed": True,
+                        "expected_revision": project["revision"]}).json()
     scope_id = fixed["scope_version_id"]
     before = client.get(project_path).json()
     other = import_second_library(client)

@@ -32,8 +32,9 @@ const examples = [
 ] as const;
 
 function projectStatus(project: Json) {
-  const count = project.scope?.content?.fixed_selection?.count;
-  if (typeof count === "number") return `${count.toLocaleString("zh-CN")} 件申请`;
+  const count = project.scope?.application_count;
+  if (count) return `研究范围 · ${count.toLocaleString("zh-CN")} 件`;
+  if (project.scope) return "研究范围 · 待确定";
   if (project.current_report_version_id) return "已有报告";
   if (project.current_analysis_id) return "已有分析";
   return project.dataset_version_id ? "已选数据" : "待选数据";
@@ -281,16 +282,14 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
     busy={blocked} reanswer={() => answerOperation()} select={messageId => answerOperation(undefined, messageId)} />;
   const composer = <form className="agent-composer" onSubmit={send} aria-busy={busy}>
       <div className="composer-context">
-      {project?.scope?.content?.fixed_selection && !conversation?.research?.current_revision_id && !conversation?.research?.current_version_id && !project?.current_report_version_id && !project.active_runs?.some((run:Json)=>run.id===latest?.run_id) && !draft?.content && !draft?.selection && !draft?.reference && !patents.length && !attachments.length && !blocked &&
+      {!!project?.scope?.application_count && !conversation?.research?.current_revision_id && !conversation?.research?.current_version_id && !project?.current_report_version_id && !project.active_runs?.some((run:Json)=>run.id===latest?.run_id) && !draft?.content && !draft?.selection && !draft?.reference && !patents.length && !attachments.length && !blocked &&
         <div className="composer-attachments">{["完成语义分类","生成态势分析","生成布局计划","生成完整导航报告"].map(command=>
           <button type="button" className="text-button" key={command} onClick={()=>{setDraft(key,{content:command,submissionKey:undefined});textarea.current?.focus();}}>{command}</button>)}</div>}
       {draft?.reference && <div className="composer-quote"><div><span className="label">引用到对话 · 固定报告版本</span><p>{draft.reference.text.slice(0, 240)}</p></div><button type="button" className="icon-button" aria-label="移除报告引用" onClick={() => setDraft(key, { reference: undefined, submissionKey: undefined })}>×</button></div>}
       {draft?.selection && <div className="composer-attachments"><div className="attachment-chip">
-        <button type="button" onClick={() => navigate({ view: "workbench", tab: "search", set: draft.selection!.id, classId: null, group: null, year: null, pg: null, within: null })}>固定集合 · {draft.selection.label} · {draft.selection.count} 件</button>
+        <button type="button" onClick={() => navigate({ view: "workbench", research: project?.research_id || null, tab: "search", set: draft.selection!.id, classId: null, group: null, year: null, pg: null, within: null })}>核对清单 · {draft.selection.label} · {draft.selection.count} 件 →</button>
         <button type="button" aria-label="移除固定集合" onClick={() => setDraft(key, { selection: undefined, submissionKey: undefined })}>×</button></div>
-        <button type="button" className="text-button" onClick={()=>setDraft(key,{content:"固定此集合为研究范围并生成态势分析",submissionKey:undefined})}>固定并统计</button>
-        <button type="button" className="text-button" onClick={()=>setDraft(key,{content:"固定此集合为研究范围并完成语义分类",submissionKey:undefined})}>固定并分类</button>
-        <small>选择固定操作并发送后，后续分析和报告将沿用此集合。普通提问只在本轮引用。</small>
+        <small>提问只在本轮引用。若要用于后续分析，请点击“核对清单”，选择“设为研究范围”并确认。</small>
         {draft.selection.count>30&&<small>智能体先预览前 30 件，按需在集合内检索，实际核查范围以回答中的引用为准。</small>}</div>}
       {patents.length > 0 && <div className="composer-attachments" aria-label="待发送的专利证据">
         {patents.map(item => <div key={item.application_id} className="attachment-chip">
@@ -386,10 +385,13 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
     <div ref={scroll} className="chat-scroll" role="region" aria-label="对话内容" tabIndex={0} onScroll={event => { const area = event.currentTarget; followBottom.current = area.scrollHeight - area.clientHeight - area.scrollTop < 80; setAtBottom(followBottom.current); }}><div ref={scrollContent} className="chat-scroll-content">
     {conversation?.research && <div className="research-conversation-banner"><div><strong>{conversation.research.number ? `V${conversation.research.number} · ${conversation.research.main_conversation_id === conversationId ? "研究主对话" : "关联研究"}` : "新研究 · 准备中"}</strong>{conversation.research.status === "draft" && <p>保存报告后分配版本号</p>}</div>{(conversation.research.current_revision_id || conversation.research.current_version_id) && <button className="text-button" onClick={() => navigate({ view: "report", research: conversation.research_id, version: null, diff: null, anchor: null, message: null })}>查看报告 →</button>}</div>}
     {!hasConversation && <section className="agent-welcome">
-      <CompassMark size={38} /><h1>继续这项研究</h1>
-      <p>围绕「{project?.name}」提问，或添加 Word 资料。</p>
+      <CompassMark size={38} /><h1>{project?.scope?.application_count ? "继续这项研究" : "确定研究范围"}</h1>
+      <p>{project?.scope?.application_count
+        ? `沿用${project.research_id ? "本研究" : "项目"}范围 V${project.scope.number} · ${project.scope.application_count.toLocaleString("zh-CN")} 件。需要扩大范围时，可直接提出补充检索。`
+        : "研究范围待确定。描述想研究的对象和问题，助手将检索专利，供你核对清单。"}</p>
       <div className="welcome-questions" aria-label="试试这样问">
-        {["有哪些值得关注的技术趋势？", "哪些申请人值得重点关注？", "先拟一份导航报告提纲。"].map(question =>
+        {(project?.scope?.application_count ? ["有哪些值得关注的技术趋势？", "哪些申请人值得重点关注？", "先拟一份导航报告提纲。"] :
+          ["分析洗碗机技术的发展趋势和主要申请人。", "研究无人机自主降落技术的发展趋势。", "生成视觉识别专利导航报告。"]).map(question =>
           <button type="button" key={question} onClick={() => suggest(question)}>{question}</button>)}
       </div>
     </section>}

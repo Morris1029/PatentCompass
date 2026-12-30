@@ -16,6 +16,8 @@ from uuid import uuid4
 from docx import Document
 import httpx
 
+from scope_setup import adopt_sample
+
 
 def run(options):
     root = Path(__file__).resolve().parents[1]
@@ -63,8 +65,9 @@ def run(options):
                 project = request("POST", "/projects", {"name": identity, "scope": {"industry": "Camera landing acceptance sample",
                     "coverage": "Explicit synthetic acceptance fixture; no industry-wide claims"}})
                 evidence["project_id"] = project["id"]
-                request("PUT", f"/projects/{project['id']}/datasets", {"expected_revision": project["revision"], "dataset_version_ids": [version["id"]]})
-                request("PATCH", f"/projects/{project['id']}/scope", {"expected_scope_version_id": project["scope_version_id"], "changes": {}, "confirmed": True})
+                path = f"/projects/{project['id']}"
+                project = request("PUT", path + "/datasets", {"expected_revision": project["revision"], "dataset_version_ids": [version["id"]]})
+                adopt_sample(request, path, project, version["id"])
             project = request("GET", "/projects/" + project["id"])
             fixed_scope = project["scope"]["content"]
             evidence["scope"] = project["scope"]

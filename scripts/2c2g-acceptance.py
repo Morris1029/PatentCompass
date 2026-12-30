@@ -15,6 +15,8 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from scope_setup import adopt_sample
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"succeeded", "failed", "cancelled"}
@@ -174,8 +176,8 @@ class Acceptance:
         path = f"/api/projects/{project['id']}"
         project = self.request(client, "setup", "ordinary", "PUT", path + "/datasets",
             json={"expected_revision": project["revision"], "dataset_version_ids": [self.args.dataset_version]})
-        scope = self.request(client, "setup", "ordinary", "PATCH", path + "/scope",
-            json={"expected_scope_version_id": project["scope_version_id"], "changes": {}, "confirmed": True})
+        scope = adopt_sample(lambda method, url, body: self.request(client, "setup", "ordinary", method, url, json=body),
+                             path, project, self.args.dataset_version)
         require(scope["confirmed"], "Acceptance scope was not confirmed")
         return {"id": project["id"], "scope_version_id": scope["id"]}
 
@@ -366,10 +368,11 @@ class Acceptance:
                 elif position == 10:
                     self.request(client, phase, "ordinary", "GET", path + "/conversations")
                 elif position == 11:
-                    scope = self.request(client, phase, "ordinary", "PATCH", path + "/scope",
-                        json={"expected_scope_version_id": project["scope_version_id"],
-                              "changes": {"goal": f"容量验收 {iteration}"}, "confirmed": True})
-                    project["scope_version_id"] = scope["id"]
+                    # Keep one write per cycle without replacing the confirmed sample.
+                    selection = self.request(client, phase, "ordinary", "POST", path + "/explore",
+                        json={"scope": project["scope_version_id"], "version": self.args.dataset_version,
+                              "search_scope": "dataset", "ids": [patent_id], "label": f"容量验收 {uuid4().hex}"})
+                    require(selection["count"] == 1, "Temporary selection lost its patent")
                 else:
                     detail = self.request(client, phase, "ordinary", "GET", path)
                     require(detail["dataset_version_id"] == self.args.dataset_version, "Project lost its bound dataset")

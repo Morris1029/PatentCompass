@@ -156,6 +156,8 @@ def imported_sample(db_session, project, context_factory, monkeypatch):
     db_session.expire_all()
     project.dataset_version_id = version.id
     db_session.flush()
+    from conftest import freeze_sample
+    freeze_sample(db_session, project)
     return version
 
 

@@ -21,6 +21,8 @@ from docx import Document
 import httpx
 import openpyxl
 
+from scope_setup import adopt_sample
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -47,7 +49,9 @@ def run(args):
         (output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
     with httpx.Client(base_url=args.base_url, timeout=45, trust_env=False) as client:
-        def request(method, path, expected=200, **kwargs):
+        def request(method, path, body=None, *, expected=200, **kwargs):
+            if body is not None:
+                kwargs["json"] = body
             headers = kwargs.pop("headers", {})
             if method in {"POST", "PUT", "PATCH"}:
                 headers.setdefault("Idempotency-Key", identity + "-" + uuid4().hex)
@@ -118,10 +122,10 @@ def run(args):
                 project = request("POST", "/api/projects", expected=201, json={"name": identity,
                     "scope": {"industry": "无人机", "coverage": "部分检索结果", "source_region": "中国"}})
                 result["project_id"] = project["id"]
-                request("PUT", f"/api/projects/{project['id']}/datasets", json={"expected_revision": project["revision"],
+                path = f"/api/projects/{project['id']}"
+                project = request("PUT", path + "/datasets", json={"expected_revision": project["revision"],
                     "dataset_version_ids": [selected["id"]]})
-                request("PATCH", f"/api/projects/{project['id']}/scope", json={"expected_scope_version_id": project["scope_version_id"],
-                    "changes": {}, "confirmed": True})
+                adopt_sample(request, path, project, selected["id"])
                 return {"project_id": project["id"], "dataset_version_id": selected["id"]}
             stage("prepare", prepare)
             project_id = result["project_id"]
@@ -259,7 +263,7 @@ def run(args):
                 check(repeated["dataset_version_id"] == task["dataset_version_id"] and repeated["run_id"] == task["run_id"] and repeated["reused"], "Repeated merge created new data")
                 before = request("GET", f"/api/projects/{project_id}/patents", params={"limit": 1})
                 check(before["total"] == 520, "Import implicitly adopted new dataset")
-                request("PUT", f"/api/projects/{project_id}/datasets", json={"expected_revision": project["revision"], "dataset_version_ids": [task["dataset_version_id"]]})
+                adopt_sample(request, f"/api/projects/{project_id}", project, task["dataset_version_id"])
                 check(request("GET", f"/api/projects/{project_id}/patents", params={"limit": 1})["total"] == 521, "Explicit dataset adoption failed")
                 old_quality = request("GET", f"/api/datasets/{task['dataset_id']}/quality", params={"dataset_version_id": result["base_version"]["id"]})
                 check(tuple(old_quality["quality"][key] for key in ("application_count", "publication_count", "abstract_count")) == (520, 526, 520), "Original dataset totals changed")
@@ -270,8 +274,8 @@ def run(args):
             if not args.skip_semantic:
                 def semantic_and_roadmap():
                     project = request("GET", f"/api/projects/{project_id}")
-                    request("PATCH", f"/api/projects/{project_id}/scope", json={"expected_scope_version_id": project["scope_version_id"],
-                        "changes": {"q": result["semantic_marker"]}, "confirmed": True})
+                    adopt_sample(request, f"/api/projects/{project_id}", project, result["merge_version_id"],
+                                 q=result["semantic_marker"])
                     check(request("GET", f"/api/projects/{project_id}/patents", params={"limit": 5})["total"] == 2, "Acceptance semantic scope should contain two records")
                     full = wait(request("POST", f"/api/projects/{project_id}/runs", expected=202,
                         json={"action": "analyze", "semantic_mode": "full"}), "two_record_semantic")

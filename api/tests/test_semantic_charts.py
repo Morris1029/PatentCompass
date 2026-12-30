@@ -40,6 +40,8 @@ def semantic_data(db_session, project):
                        publication_number=f"WO202400000{index}A1", publication_date=date(2024, 1, 1), kind_code="A1"))
         patents.append(patent)
     db_session.flush()
+    from conftest import freeze_sample
+    freeze_sample(db_session, project)
     return patents
 
 
@@ -82,6 +84,8 @@ def test_explorer_subset_correction_does_not_promote_or_mutate_original(db_sessi
     assert history["scope_application_count"] == 2
     assert history["choices"][0]["id"] == analysis
     assert history["choices"][0]["selection_id"] == first["id"]
+    chart = db_session.scalar(select(Chart).where(Chart.analysis_id == analysis))
+    assert "专题 2 / 2 件" in chart.data["title"] == chart.option["title"]["text"]
     views = db_session.get(AnalysisResult, analysis).views
     for key, view in [("plan_count", "roadmap"), ("direction_count", "opportunities")]:
         assert history["choices"][0][key] == len((views[view]["data"] or {}).get("items", []))

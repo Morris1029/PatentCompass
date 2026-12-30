@@ -5,6 +5,7 @@ from app import jobs, model_provider
 from app.chat_streaming import stream_for_run, stream_response
 from app.models import ResearchRun, RunEvent, ScopeVersion
 from test_agent_runtime import client, Director, _plan, _qa, source
+from test_scope_proposals import execute, rows, submit
 
 
 def test_tool_round_text_and_receipts_survive_the_final_answer(db_session, project, context_factory, monkeypatch):
@@ -35,30 +36,32 @@ def test_empty_project_requires_scope_and_dataset_before_search(client, db_sessi
     project = client.post("/api/projects", json={"name": "首次范围确认"}, headers={"Idempotency-Key": "empty"}).json()
     director = Director(_qa(type("Project", (), {"id": project["id"]})()))
     monkeypatch.setattr(model_provider, "stream_chat", director)
-    sent = client.post(f"/api/projects/{project['id']}/conversations", json={"initial_message": {"content": "检索视觉降落专利", "action": "auto"}}).json()
+    sent = client.post(f"/api/projects/{project['id']}/conversations", json={"initial_message": {"content": "检索 camera 专利", "action": "auto"}}).json()
     jobs.execute_run(sent["run_id"])
     state = client.get(f"/api/runs/{sent['run_id']}").json()
     assert state["status"] == "waiting_input", (state.get("error"), director.calls[-1][-1])
     request = state["input_request"]
-    assert request["kind"] == "scope_confirmation" and request["prompt"] == "研究范围与目标"
-    assert request["require_dataset"] is True
+    assert request["kind"] == "dataset_selection"
     assert any(version["id"] == source.dataset_version_id for version in request["versions"])
     assert not db_session.get(ScopeVersion, project["scope_version_id"]).confirmed
-    invalid = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": request["id"],
-        "expected_scope_version_id": state["scope_version_id"], "values": {"confirmed": True, "scope": {}, "dataset_version_id": source.dataset_version_id}})
-    assert invalid.status_code == 422
-    approved = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": request["id"],
-        "expected_scope_version_id": state["scope_version_id"], "values": {"confirmed": True,
-        "scope": {"industry": "无人机视觉降落", "goal": "核对原文技术证据"}, "dataset_version_id": source.dataset_version_id}})
+    assert submit(client, state, dataset_version_id=source.dataset_version_id).status_code == 202
+    preview = execute(client, sent["run_id"])
+    assert preview["input_request"]["kind"] == "scope_proposal"
+    assert not db_session.get(ScopeVersion, preview["scope_version_id"]).confirmed
+    page = rows(client, preview)["items"]
+    assert len(page) == 2
+    assert submit(client, preview, confirmed=True).status_code == 409
+    approved = submit(client, preview, confirmed=True, overrides={page[1]["id"]: "exclude"})
     assert approved.status_code == 202, approved.text
     state = client.get(f"/api/runs/{sent['run_id']}").json()
     assert state["dataset_version_ids"] == [source.dataset_version_id]
-    assert db_session.get(ScopeVersion, state["scope_version_id"]).confirmed
+    scope = db_session.get(ScopeVersion, state["scope_version_id"])
+    assert scope.confirmed and scope.content["fixed_selection"]["count"] == 1
     jobs.execute_run(sent["run_id"])
     completed = client.get(f"/api/runs/{sent['run_id']}").json()
     assert completed["status"] == "succeeded", completed.get("error")
     requests = db_session.scalars(select(RunEvent).where(RunEvent.run_id == sent["run_id"], RunEvent.event_type == "input.required")).all()
-    assert len(requests) == 1
+    assert len(requests) == 2
 
 
 def test_empty_project_greeting_does_not_require_scope(client, db_session, monkeypatch):
@@ -112,6 +115,6 @@ def test_initial_analysis_cannot_auto_confirm_proposed_scope(client, db_session,
     jobs.execute_run(sent["run_id"])
     state = client.get(f"/api/runs/{sent['run_id']}").json()
     assert state["status"] == "waiting_input", (state.get("error"), director.calls[-1][-1])
-    assert state["input_request"]["kind"] == "scope_confirmation"
+    assert state["input_request"]["kind"] == "scope_proposal"
     assert state["input_request"]["scope"]["industry"] == "视觉降落"
     assert not db_session.get(ScopeVersion, source.scope_version_id).confirmed

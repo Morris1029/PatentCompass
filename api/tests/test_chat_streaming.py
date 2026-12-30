@@ -187,6 +187,9 @@ def test_public_deltas_are_queryable_before_final_message_is_saved_with_unicode_
 
 def test_tool_round_keeps_public_phase_before_confirmation_and_final_answer(
         db_session, project, monkeypatch, client, configured_chat):
+    from test_conversation_execution import _ready_dataset
+
+    _ready_dataset(db_session, project)
     calls, searches = [], []
 
     def stream(messages, tools=None, on_delta=None):

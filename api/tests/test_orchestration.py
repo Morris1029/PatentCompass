@@ -9,6 +9,7 @@ pytestmark = pytest.mark.usefixtures("legacy_conversation_runs")
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from conftest import freeze_sample
 from app import model_provider
 from app.jobs import execute_run
 from app.main import create_app
@@ -76,20 +77,23 @@ def test_auto_plan_survives_dataset_and_scope_clarification(client, db_session, 
     scope.confirmed = False
     db_session.flush()
     calls = _plan(monkeypatch)
-    sent = _message(client, project)
+    sent = _message(client, project, "生成无人机态势分析")
     execute_run(sent["run_id"])
     waiting = client.get(f"/api/runs/{sent['run_id']}").json()
     assert waiting["status"] == "waiting_input"
-    assert waiting["input_request"]["kind"] == "scope_confirmation"
-    assert waiting["input_request"]["require_dataset"] is True
+    assert waiting["input_request"]["kind"] == "dataset_selection"
     db_session.expire_all()
     assert db_session.get(ResearchRun, sent["run_id"]).payload["plan"]["action"] == "analyze"
     response = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": waiting["input_request"]["id"],
-                          "expected_scope_version_id": waiting["input_request"]["scope_version_id"],
-                          "values": {"confirmed": True, "scope": {"goal": "核对无人机技术证据"}, "dataset_version_id": version.id}})
+                          "values": {"dataset_version_id": version.id}})
     assert response.status_code == 202, response.text
     execute_run(sent["run_id"])
-    _confirm_execution(client, sent)
+    pending = client.get(f"/api/runs/{sent['run_id']}").json()["input_request"]
+    assert pending["kind"] == "scope_proposal" and pending["include_count"] == 1
+    response = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": pending["id"],
+                          "values": {"confirmed": True, "confirm_all": True}})
+    assert response.status_code == 202, response.text
+    execute_run(sent["run_id"])
     done = client.get(f"/api/runs/{sent['run_id']}").json()
     assert done["status"] == "succeeded", done
     assert done["result"]["application_count"] == 1
@@ -103,25 +107,25 @@ def test_plan_range_change_requires_explicit_confirmation(client, db_session, pr
     version = _ready_data(db_session, project)
     project.dataset_version_id = version.id
     db_session.flush()
-    calls = _plan(monkeypatch, scope_changes={"start": 2024, "source_region": "中国"})
+    calls = _plan(monkeypatch, scope_changes={"start": 2024, "q": "unmanned aerial vehicle"})
     sent = _message(client, project, "只分析2024年起的样本")
     execute_run(sent["run_id"])
     waiting = client.get(f"/api/runs/{sent['run_id']}").json()
-    assert waiting["input_request"]["kind"] == "plan_confirmation"
-    assert waiting["input_request"]["changes"] == {"start": 2024, "source_region": "中国"}
+    assert waiting["input_request"]["kind"] == "scope_proposal"
+    assert waiting["input_request"]["scope"]["start"] == 2024
+    assert waiting["input_request"]["include_count"] == 1
     rejected = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": waiting["input_request"]["id"],
                            "expected_scope_version_id": project.scope_version_id, "values": {"confirmed": False}})
     assert rejected.status_code == 422
     accepted = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": waiting["input_request"]["id"],
-                           "expected_scope_version_id": project.scope_version_id, "values": {"confirmed": True}})
+                           "expected_scope_version_id": project.scope_version_id, "values": {"confirmed": True, "confirm_all": True}})
     assert accepted.status_code == 202, accepted.text
     execute_run(sent["run_id"])
-    _confirm_execution(client, sent)
     done = client.get(f"/api/runs/{sent['run_id']}").json()
     assert done["status"] == "succeeded", done
     assert len(calls) == 1
     latest = client.get(f"/api/projects/{project.id}").json()
-    assert latest["scope"]["content"]["start"] == 2024
+    assert "2024" in latest["scope"]["content"]["fixed_selection"]["method"]["strategy"]
 
 
 def test_retry_keeps_persisted_plan_instead_of_rerouting(client, db_session, project, monkeypatch):
@@ -129,6 +133,7 @@ def test_retry_keeps_persisted_plan_instead_of_rerouting(client, db_session, pro
     version = _ready_data(db_session, project)
     project.dataset_version_id = version.id
     db_session.flush()
+    freeze_sample(db_session, project)
     calls = _plan(monkeypatch)
     original = jobs.run_analysis
 
@@ -182,6 +187,7 @@ def test_report_request_reuses_existing_analysis_for_same_frozen_scope(client, d
     version = _ready_data(db_session, project)
     project.dataset_version_id = version.id
     db_session.flush()
+    freeze_sample(db_session, project)
     existing = jobs.run_analysis(context_factory(project, "analyze", {}))
     _plan(monkeypatch, action="generate_report")
 

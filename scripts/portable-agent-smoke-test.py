@@ -86,8 +86,15 @@ async def run(base_url):
             project = await call("create_agent_project", {"name": identity, "scope": {"industry": "Synthetic camera landing"}}, "project")
             result["project_id"] = project["id"]
             await call("bind_agent_dataset", {"project_id": project["id"], "dataset_version_id": imported["dataset_version_id"], "expected_revision": 0}, "bind")
-            await call("update_agent_scope", {"project_id": project["id"], "expected_scope_version_id": project["scope_version_id"],
-                "confirmed": True, "changes": {}}, "scope")
+            path = f"/api/projects/{project['id']}"
+            bound = (await http.get(path)).raise_for_status().json()
+            selected = (await http.post(path + "/explore", json={"version": imported["dataset_version_id"],
+                "scope": bound["scope_version_id"], "search_scope": "dataset", "mode": "field"})).raise_for_status().json()
+            check(selected["count"] == 3, "Expected exactly the three synthetic records")
+            adopted = await http.post(path + "/explore/scope", json={"selection_id": selected["id"],
+                "expected_revision": bound["revision"], "expected_scope_version_id": bound["scope_version_id"],
+                "operation": "replace", "confirmed": True, "confirm_all": True})
+            check(adopted.raise_for_status().json()["new_count"] == 3, "Unexpected scope size")
             research = await call("create_agent_research", {"project_id": project["id"], "expected_adopted_version_id": None}, "research")
             ref = {"project_id": project["id"], "research_id": research["research_id"]}
 

@@ -6,6 +6,7 @@ import re
 from app import model_provider
 from app.errors import AppError
 from app.study_evidence import APPLICATION_NUMBER, SCENE_TERMS
+from patentcompass_core.reports import scope_method
 from patentcompass_core.retrieval import KEYWORD_EXPANSIONS
 
 
@@ -469,6 +470,9 @@ def decision_topic(source):
         return "applicants"
     # A limitation on inferring trends is not a request for trend analysis.
     objectives = re.sub(r"(?:不能|不得|不可|禁止|不要|不宜|无法|不足以|不用于|不用)[^，。；、！？\n]{0,12}?(?:趋势|增长|申请量|年度变化)", "", request)
+    # The annual section already covers counts in a broader technology study.
+    if re.search(r"技术(?:发展|演进)?趋势", objectives) and re.search(r"全流程|竞争|技术路线|布局", objectives):
+        return "choice"
     if re.search(r"趋势|回顾|增长|一直在涨|申请量|年度变化", objectives):
         return "annual"
     if re.search(r"路线|交叉|重合|混淆", request):
@@ -768,7 +772,7 @@ def method_nodes(facts, basis):
     scope = facts["scope"]
     start = scope.get("application_start") or scope.get("start")
     end = scope.get("application_end") or scope.get("end")
-    bounds = f"按申请日从 {start or '样本起点'} 至 {end or '样本终点'}（含两端）" if start or end else "按申请日统计，未另设年份限制"
+    bounds = f"按申请日从 {start or '样本起点'} 至 {end or '样本终点'}（含两端）" if start or end else "按申请日统计"
     selected = "、".join(str(scope[key]) for key in ("q", "applicant", "ipc") if scope.get(key))
     method = (f"数据来自《{source['file_name']}》等 {len(basis['sources'])} 个文件" if len(basis["sources"]) > 1
               else f"数据来自《{source['file_name']}》")
@@ -777,6 +781,8 @@ def method_nodes(facts, basis):
                        "同一申请内的相同署名只计一次，多人共同申请给各署名分别全计，未合并关联公司。"),
              paragraph("技术比较以题名和摘要为依据，保护范围与法律状态需另查权利要求和登记信息。")]
     origin = basis.get("selection_origin") or {}
+    if description := scope_method(basis):
+        nodes.append(paragraph(description))
     if origin:
         filters = origin["filters"]
         ipc = filters.get("ipc")
@@ -787,7 +793,7 @@ def method_nodes(facts, basis):
     if coverage.get("numbered"):
         nodes.append(paragraph(f"有同族编号的 {coverage['numbered']} 件申请对应 {coverage['families']} 个不同编号。"
                                "同族可能覆盖多地，统计图仍按申请计数，无编号记录不参与同族去重。"))
-    if coverage.get("countries"):
+    if "located" in coverage:
         nodes.append(paragraph(f"申请人来源可核查 {coverage['located']} 件，缺失 {facts['total'] - coverage['located']} 件。"))
     offices = basis.get("office_years", {})
     if len(offices) > 1:

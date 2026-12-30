@@ -109,7 +109,7 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
   };
   const bring = async (text: string) => { try { const conversationId = project.main_conversation_id || (project.research_id ? (await post(`/api/research-versions/${project.research_id}/conversation`)).conversation_id : null); const key = `${project.id}:${conversationId || "draft"}`; setDraft(key, { content: [useStore.getState().drafts[key]?.content, text].filter(Boolean).join("\n\n") }); if (ask) ask(conversationId); else navigate({ view: "chat", research: project.research_id || null, conversation: conversationId, version: null, diff: null, anchor: null, message: null }); } catch (e) { setRunError(e); } };
   const continueConversation = () => navigate({ view: "chat", conversation: project.main_conversation_id || params.get("conversation"), research: project.research_id || null, version: null, diff: null, anchor: null, message: null });
-  const scopeConfirmed = project.scope?.confirmed;
+  const scopeConfirmed = !!project.scope?.application_count;
   const strategyView = tab === "layout";
   const alternate = choices.find(c => c.id !== analysisId && c.result_version !== null && c.plan_count > 0);
   const strategyEmpty = <Empty title="当前结果还没有布局计划">
@@ -138,9 +138,9 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
   }
   return <section className={tab==="overview"?"pc pc-work workbench-view":"pc pc-work"} aria-label="分析工作台">
     <div id={`panel-${tab}`} className="workbench-panel" aria-label={tab === "scope" ? "范围与目标" : tab === "data" ? "数据与范围" : tab === "layout" ? "布局计划" : tab === "analysis" ? "态势分析" : "研究概览"}>
-      {tab === "scope" ? <Scope project={project} navigate={navigate} /> : tab === "data" ? <Data key={project.id+project.research_id} project={project} navigate={navigate} count={history?.scope_application_count} /> : tab === "overview" ? <ResearchOverview project={project} analysis={analysis} navigate={navigate} art={overviewArt} choice={canInspect && analysis?.snapshot_status !== "stale" ? current : undefined} ask={bring} openPatent={openDirectionPatent} actions={<><button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>生成布局计划</button><button className="btn secondary" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>统计分析</button><button className="btn secondary" disabled={working || !project.dataset_version_id} onClick={() => start(true)}>{working ? "提交中" : "完整语义分析（可选）"}</button></>}>
+      {tab === "scope" ? <><Scope project={project} navigate={navigate} start={() => start(false)} bring={bring} /><ErrorNotice error={runError} /></> : tab === "data" ? <Data key={project.id+project.research_id} project={project} navigate={navigate} /> : tab === "overview" ? <ResearchOverview project={project} analysis={analysis} navigate={navigate} art={overviewArt} choice={canInspect && analysis?.snapshot_status !== "stale" ? current : undefined} ask={bring} openPatent={openDirectionPatent} actions={<><button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>生成布局计划</button><button className="btn secondary" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>统计分析</button><button className="btn secondary" disabled={working || !project.dataset_version_id} onClick={() => start(true)}>{working ? "提交中" : "完整语义分析（可选）"}</button></>}>
         <ErrorNotice error={error || runError || correctionTaskError} />
-        {!scopeConfirmed && <p className="notice">研究范围尚未确认。任务会在执行前请你确认口径。<button className="text-button" onClick={() => navigate({ tab: "scope" })}>完善范围 →</button></p>}
+        {!scopeConfirmed && <p className="notice">研究范围待确定。发起研究后，助手将先检索专利，供你确认清单。<button className="text-button" onClick={() => navigate({ tab: "scope" })}>完善范围 →</button></p>}
         {analysisId && analysisId !== project.current_analysis_id && <p className="pc-note">正在查看其他版本。切换查看不会更改研究采用的结果或报告。新任务按当前研究范围执行{history?.scope_application_count != null ? "（" + history.scope_application_count + " 件）" : ""}。</p>}
         {analysis?.snapshot_status === "stale" && <p className="notice">当前分析基于历史范围或数据版本；修改后的项目条件需要重新计算。历史成果仍可查看。</p>}
         {!analysis ? error ? <button className="text-button" onClick={() => refresh()}>重新读取研究成果</button> : <p className="notice" role="status">正在读取研究成果…</p> : !analysis.analysis_id ? <Empty title="研究结果尚未生成"><p>在对话中明确研究目标，完成数据准备后开展分析。</p><div className="actions"><button className="btn primary" onClick={continueConversation}>继续研究对话</button><button className="btn secondary" onClick={() => navigate({ tab: "data" })}>准备专题数据</button></div></Empty> : wrapper?.status === "unavailable" ? <Empty title="研究概览暂不可用"><p>{wrapper.reason}</p></Empty> : <>
@@ -165,10 +165,10 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
             {strategyView ?
               <button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>{analysisId&&analysisId!==project.current_analysis_id?"按研究范围生成布局计划":"生成布局计划"}</button> :
               <button className="btn primary" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>{working ? "提交中…" : analysisId ? "重算统计" : "生成态势分析"}</button>}
-            {!strategyView && !project.research_id && !project.current_research_id && project.dataset_version_id &&
+            {!strategyView && scopeConfirmed && !project.research_id && !project.current_research_id && project.dataset_version_id &&
               <button className="btn secondary" disabled={working} onClick={() => start("statistics")}>仅统计（无需模型）</button>}
             <details className="wb-run"><summary>更多分析</summary><div className="pc-box">
-              <p>当前研究范围 {history?.scope_application_count??"—"} 件。布局计划与语义分析通过研究对话发起。</p>
+              <p>当前研究范围 {scopeConfirmed ? project.scope.application_count + " 件" : "待确定"}。布局计划与语义分析通过研究对话发起。</p>
               {strategyView ? <button className="pc-link" disabled={working || !project.dataset_version_id} onClick={() => start(false)}>统计分析</button> :
                 <button className="pc-link" disabled={working || !project.dataset_version_id} onClick={() => start("strategy")}>按研究范围生成布局计划</button>}
               <button className="pc-link" disabled={working || !project.dataset_version_id} onClick={() => start(true)}>{working ? "提交中" : "完整语义分析（可选）"}</button>
@@ -198,7 +198,7 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
             </button>)}
           </details>}
         </div>
-        {!scopeConfirmed && <p className="notice">研究范围尚未确认。任务会在执行前请你确认口径。<button className="text-button" onClick={() => navigate({ tab: "scope" })}>完善范围 →</button></p>}
+        {!scopeConfirmed && <p className="notice">研究范围待确定。发起研究后，助手将先检索专利，供你确认清单。<button className="text-button" onClick={() => navigate({ tab: "scope" })}>完善范围 →</button></p>}
         {analysis?.snapshot_status === "stale" && <p className="notice">当前分析基于历史范围或数据版本；修改后的项目条件需要重新计算。历史成果仍可查看。</p>}
         <ErrorNotice error={error || runError || correctionTaskError} />
         {tab === "analysis" && <nav className="workbench-analysis-tabs workspace-nav" aria-label="分析视角">{perspectives.map(([value, label]) => <button key={value} className={perspective === value ? "active" : ""} onClick={() => navigate({ analysis: value })}>{label}</button>)}</nav>}
@@ -289,13 +289,75 @@ function Evidence({ ids }: { ids: string[] }) {
   const [detail, setDetail] = useState<Json>(); const [error, setError] = useState<unknown>();
   return <section className="section"><details className="compact-details"><summary>统计口径与原文证据（{ids.length}）</summary><div className="actions">{ids.map((id, i) => <button className="text-button" key={id} onClick={async () => { try { setDetail(await api(`/api/evidence/${id}`)); } catch (e) { setError(e); } }}>证据 {i + 1}</button>)}</div></details><ErrorNotice error={error} />{detail && <Modal title="统计与原文依据" close={() => setDetail(undefined)} wide><Readable value={detail.content} /></Modal>}</section>;
 }
-function Scope({ project, navigate }: { project: Json; navigate: Navigate }) {
-  const [values, setValues] = useState<Json>(project.scope?.content || {}); const [error, setError] = useState<unknown>(); const [busy, setBusy] = useState(false);
+function Scope({ project, navigate, start, bring }: {
+  project: Json; navigate: Navigate; start: () => Promise<void>; bring: (text: string) => void;
+}) {
+  const [values, setValues] = useState<Json>(project.scope?.content || {});
+  const [error, setError] = useState<unknown>();
+  const [busy, setBusy] = useState(false);
   const [baseVersion, setBaseVersion] = useState(project.scope_version_id);
-  const save = async (confirmed: boolean) => { setBusy(true); try { const result = await patch(`/api/projects/${project.id}/scope`, { expected_scope_version_id: baseVersion, changes: values, confirmed, ...(project.research_id ? { research_id: project.research_id } : {}) }); setBaseVersion(result.id); await refresh(); setError(undefined); } catch (e) { setError(e); } finally { setBusy(false); } };
-  return <section className="analysis-surface scope-review"><div className="section-head"><div><span className="label">{project.research_id ? "本研究的范围与目标" : "项目研究范围"}</span><h2>研究范围与目标</h2></div><span className="status-chip">范围 V{project.scope?.number} · {project.scope?.confirmed ? "已确认" : "待确认"}</span></div><p className="scope-review-note">范围变更后，已有分析标记为历史口径；报告仍读取生成时的版本。</p>{project.scope?.content?.fixed_selection && <p className="notice">{values.fixed_selection ? <>已固定 {values.fixed_selection.count} 件申请，筛选条件在集合内生效。<button className="text-button" onClick={()=>setValues({...values,fixed_selection:null})}>解除固定</button></> : "保存后解除固定，恢复按筛选条件检索。"}</p>}{baseVersion !== project.scope_version_id && <p className="notice">服务器范围已有新版本。当前输入已保留。<button className="text-button" onClick={() => { setValues(project.scope?.content || {}); setBaseVersion(project.scope_version_id); setError(undefined); }}>载入最新范围并重新编辑</button></p>}<div className="form-grid">{[["industry", "目标行业"], ["goal", "决策目标"], ["need", "应用需求"], ["focus", "关注对象 / 排除条件"], ["source_region", "原始检索地区说明"], ["coverage", "覆盖说明"], ["q", "统计筛选：关键词"], ["applicant", "统计筛选：申请人"], ["ipc", "统计筛选：IPC"]].map(([key, label]) => <label key={key} className="form-field">{label}<input value={values[key] || ""} onChange={e => setValues({ ...values, [key]: e.target.value })} /></label>)}{[["start", "开始年份"], ["end", "结束年份"]].map(([key, label]) => <label key={key} className="form-field">{label}<input type="number" min="1900" max="2100" value={values[key] || ""} onChange={e => setValues({ ...values, [key]: e.target.value ? Number(e.target.value) : null })} /></label>)}<div className="form-field">专利类型<small>当前样本缺少文献类型字段，无法按类型筛选。</small></div></div><p className="small muted">目标行业、决策目标、应用需求与关注对象用于研究说明；关键词、申请人、IPC 和申请年份会实际筛选统计范围。留空表示不添加该项过滤。“中国地区”作为原始检索来源说明保存，不自动转换为公开机构或申请人国家过滤条件。</p><ErrorNotice error={error} /><div className="actions"><button className="btn secondary" disabled={busy} onClick={() => save(false)}>保存草稿</button><button className="btn primary" disabled={busy} onClick={() => save(true)}>确认研究范围</button><button className="text-button" onClick={() => navigate({ tab: "data" })}>数据与证据 →</button></div></section>;
+  const [saved, setSaved] = useState(false);
+  const active = project.scope?.application_count;
+  const stale = baseVersion !== project.scope_version_id;
+  const scope = project.scope?.content || {};
+  const method = scope.fixed_selection?.method;
+  const save = async (preview: boolean) => {
+    setBusy(true); setError(undefined);
+    try {
+      const result = await patch(`/api/projects/${project.id}/scope`, {
+        expected_scope_version_id: baseVersion, changes: values, confirmed: false, research_id: project.research_id,
+      });
+      setBaseVersion(result.id);
+      await refresh();
+      setSaved(true);
+      if (preview) await start();
+    } catch (e) { setError(e); } finally { setBusy(false); }
+  };
+  const browse = (research: boolean) => navigate({
+    tab: "search", set: null, classId: null, within: null, pg: null, group: null, year: null,
+    searchScope: research ? "research" : "dataset", searchDataset: research ? null : project.dataset_version_id,
+  });
+  return <section className="analysis-surface scope-review">
+    <div className="section-head">
+      <h2>{project.research_id ? "本研究的范围与目标" : "项目研究范围"}</h2>
+      <span className="status-chip">{active ? `范围 V${project.scope.number} · ${project.scope.status === "all" ? "已确认全库" : "已确认选集"}` : "待确定"}</span>
+    </div>
+    {active ? <>
+      <p className="scope-review-note">已固定 {active.toLocaleString("zh-CN")} 件申请。后续分析沿用这份清单，历史报告保留生成时的范围。</p>
+      <dl className="proposal-details">
+        {scope.industry && <><dt>研究主题</dt><dd>{scope.industry}</dd></>}
+        {scope.goal && <><dt>研究目标</dt><dd>{scope.goal}</dd></>}
+        <dt>检索数据库</dt><dd>{method?.dataset_name || project.dataset_version_id}{method?.dataset_count && " · " + method.dataset_count.toLocaleString("zh-CN") + " 件"}</dd>
+        {method?.strategy && <><dt>检索策略</dt><dd>{method.strategy}</dd></>}
+        {method?.candidate_count != null && <><dt>本次候选</dt><dd>{method.candidate_count.toLocaleString("zh-CN")} 件</dd></>}
+      </dl>
+      <div className="actions">
+        <button className="btn primary" onClick={() => browse(true)}>查看已确认清单</button>
+        <button className="btn secondary" onClick={() => bring("请补充检索")}>补充检索</button>
+        <button className="btn secondary" onClick={() => bring("请改做")}>更换研究主题</button>
+      </div>
+      <p className="small muted">在对话中补充要求，核对清单后再追加或替换。更换主题也可以新建独立研究。</p>
+    </> : <>
+      <p className="scope-review-note">填写研究需求后先预览候选申请，确认采用后才会开始统计。仅保存草稿不会改变研究范围。</p>
+      {stale && <p className="notice">服务器范围已有新版本。当前输入已保留。<button className="text-button" onClick={() => { setValues(project.scope?.content || {}); setBaseVersion(project.scope_version_id); setError(undefined); setSaved(false); }}>载入最新范围并重新编辑</button></p>}
+      <div className="form-grid">{[["industry", "研究主题"], ["goal", "研究目标"], ["need", "应用需求"], ["focus", "关注对象 / 排除条件"], ["source_region", "原始检索地区说明"], ["coverage", "覆盖说明"], ["q", "关键词"], ["applicant", "申请人"], ["ipc", "IPC 分类号"], ["start", "起始申请年"], ["end", "截止申请年"]].map(([key, label]) =>
+        <label key={key} className="form-field">{label}<input type={key === "start" || key === "end" ? "number" : "text"} value={values[key] ?? ""} disabled={busy}
+          onChange={e => { setSaved(false); setValues({ ...values, [key]: e.target.value }); }} /></label>)}</div>
+      <p className="small muted">原始检索地区只记录数据来源，不自动限定公开机构或申请人国家。</p>
+      {saved && <p role="status">检索草稿已保存，研究范围待确定。</p>}
+      <div className="actions">
+        <button className="btn primary" disabled={busy || stale || !project.dataset_version_id} onClick={() => save(true)}>检索并预览候选</button>
+        <button className="btn secondary" disabled={busy || stale} onClick={() => save(false)}>保存草稿</button>
+      </div>
+    </>}
+    <ErrorNotice error={error} />
+    <div className="actions">
+      <button className="text-button" onClick={() => browse(false)}>手动检索专利 →</button>
+      <button className="text-button" onClick={() => navigate({ tab: "data" })}>数据与证据 →</button>
+    </div>
+  </section>;
 }
-function Data({ project, navigate, count }: { project: Json; navigate: Navigate; count?: number }) {
+function Data({ project, navigate }: { project: Json; navigate: Navigate }) {
   const {data:indexes,error:indexError} = useApi<Page>("/api/exploration/versions");
   const [confirm,setConfirm] = useState(false);
   const [view,setView] = useState(project.dataset_version_id ? "filter" : "versions");
@@ -310,24 +372,25 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
   const pct = (n:number) => total&&n!=null?Math.round(1000*n/total)/10:null;
   const meters = [["摘要原文",info?.abstract_count],["有效向量",source?.indexed]];
   const scope = project.scope?.content || {};
-  const requiresNewScope = !!scope.fixed_selection&&scope.fixed_selection.version!==selection;
+  const activeCount = project.scope?.application_count;
+  const requiresNewScope = !!activeCount && project.dataset_version_id !== selection;
   const scopeLabels: Record<string, string> = {
     goal: "研究目标", industry: "研究领域", need: "研究需求", focus: "关注重点", source_region: "来源地区", coverage: "覆盖说明",
     fixed_selection: "固定集合", q: "关键词", applicant: "申请人", ipc: "IPC 分类", start: "起始申请年", end: "截止申请年",
     application_start: "申请开始日期", application_end: "申请结束日期",
   };
-  const filters = Object.entries(scopeLabels).filter(([key]) => scope[key] != null && scope[key] !== "").map(([key, label]) => [
-    label, key === "fixed_selection" ? `${scope.fixed_selection.count.toLocaleString("zh-CN")} 件申请，其他筛选条件在此集合内生效。` : scope[key],
+  const filters = Object.entries(scopeLabels).filter(([key]) => (key !== "fixed_selection" || activeCount) && scope[key] != null && scope[key] !== "").map(([key, label]) => [
+    label, key === "fixed_selection" ? `${activeCount.toLocaleString("zh-CN")} 件申请，按已确认的清单分析。` : scope[key],
   ]);
   const upload = async (file?: File) => { if (!file) return; try { setError(undefined); const body = new FormData(); body.append("file", file); body.append("name", file.name.replace(/\.xlsx$/i, "").trim().slice(0, 300) || "专利数据"); body.append("project_id", project.id); if (project.research_id) body.append("research_id", project.research_id); if (merge && project.dataset_version_id) body.append("base_dataset_version_id", project.dataset_version_id); const result = await post("/api/datasets/imports", body); if (result.run_id) { setRun(result.run_id); track(project.id, result.run_id); } if (result.dataset_version_id) setSelection(result.dataset_version_id); await refresh(); } catch (e) { setError(e); } finally { if (fileInput.current) fileInput.current.value = ""; } };
   const bind = async () => { try { await put(`/api/projects/${project.id}/datasets`, { expected_revision: project.revision, dataset_version_ids: [selection], ...(project.research_id ? { research_id: project.research_id } : {}) }); await refresh(); setConfirm(false); setError(undefined); } catch (e) { setError(e); } };
   const [material, setMaterial] = useState<Json>();
   return <>
     <div className="pc-head"><div><h1>数据与范围</h1><p>核对研究所用的数据版本、字段覆盖与筛选条件。</p></div>
-      <button className="btn primary" disabled={!active} onClick={()=>navigate({tab:"search",set:null,classId:null,searchScope:"research",searchDataset:null})}>检索研究范围 →</button>
+      <button className="btn primary" disabled={!active} onClick={()=>navigate({tab:"search",set:null,classId:null,searchScope:activeCount?"research":"dataset",searchDataset:activeCount?null:project.dataset_version_id})}>{activeCount?"检索研究范围":"检索专利库"} →</button>
     </div>
-    <div className="pc-context"><strong>当前研究　{active?.dataset_name||"尚未选择数据"}</strong>
-      {active&&<span>{count?.toLocaleString()??"—"} 件 · {project.scope?.confirmed?"范围已确认":"待确认范围"}</span>}
+    <div className="pc-context"><strong>检索数据库　{active?.dataset_name||"尚未选择数据"}{active?.quality?.application_count && " · "+active.quality.application_count.toLocaleString("zh-CN")+" 件"}</strong>
+      {active&&<span>研究范围 · {activeCount?activeCount.toLocaleString("zh-CN")+" 件":"待确定"}</span>}
       <button className="pc-link" onClick={()=>navigate({tab:"scope"})}>编辑研究范围 →</button></div>
     <div className="pc-tabs wb-kinds">{[["filter","研究范围"],["versions","专利数据"],["material","项目资料"]].map(([key,title])=>
       <button key={key} aria-pressed={view===key} onClick={()=>setView(key)}>{title}</button>)}</div>
@@ -358,14 +421,14 @@ function Data({ project, navigate, count }: { project: Json; navigate: Navigate;
       </div>
       <section className="pc-box wb-import"><h2>导入专利</h2><div className="import-panel"><label className="radio-choice"><input type="checkbox" checked={merge} disabled={!project.dataset_version_id} onChange={e => setMerge(e.target.checked)} />在当前数据版本上补充合并</label><button className="btn secondary" onClick={() => fileInput.current?.click()}>{merge ? "导入补充 Excel" : "导入 Excel"}</button><input ref={fileInput} type="file" accept=".xlsx" hidden onChange={e => upload(e.target.files?.[0])} /></div><p className="small muted">保留原文件和行级来源；存在字段冲突时先确认差异，检查完成后再采用新版本。</p>{run && <TaskCard id={run} project={project} onResult={result => { if (result.dataset_version_id) setSelection(result.dataset_version_id); }} />}{(project.active_runs || []).filter((item: Json) => item.kind === "import" && item.id !== run).map((item: Json) => <TaskCard key={item.id} id={item.id} project={project} />)}<ErrorNotice error={error}/></section>
     </>}
-    {view==="filter"&&<section className="pc-box"><div className="pc-between"><h2>当前研究范围</h2><span>{project.scope?.confirmed?"已确认":"待确认"}</span></div>
-      {filters.length?<Readable value={Object.fromEntries(filters)}/>:<p>{active ? "未附加筛选条件，使用当前数据版本内的全部申请。" : "请先选择专利数据。"}</p>}
+    {view==="filter"&&<section className="pc-box"><div className="pc-between"><h2>当前研究范围</h2><span>{activeCount?"已确认":"待确定"}</span></div>
+      {filters.length?<Readable value={Object.fromEntries(filters)}/>:<p>{active ? "当前数据库仅用于检索，确认实际申请清单后再开展研究。" : "请先选择专利数据。"}</p>}
       <button className="btn secondary" onClick={()=>navigate({tab:"scope"})}>修改范围与目标</button></section>}
     {view==="material"&&<section className="pc-box"><div className="section-head"><div><h2>项目资料</h2><p className="small muted">Word 正文与表格用于需求理解和证据检索，单独保存，不计入专利申请数。</p></div><button className="btn secondary" onClick={() => navigate({ view: "chat" })}>在对话中添加</button></div>{materials?.items.length ? <ul className="plain-list">{materials.items.map(item => <li key={item.id}><button className="text-button" onClick={async () => setMaterial(await api(`/api/materials/${item.id}`))}>▤ {item.file_name || item.name || "Word 资料"}</button><span className="small muted">{item.status === "ready" ? "可引用正文" : item.status} · V{item.version}</span></li>)}</ul> : <Empty title="尚未上传项目资料" />}</section>}
     {confirm&&<Modal title="确认采用数据版本" close={()=>setConfirm(false)}><div className="pc-confirm">
       <b>{selected?.dataset_name} · {total} 件</b>
       {requiresNewScope?<><p>当前研究已有固定专利集合。请先进入所选数据库检索，确认所选专利作为新的研究范围。</p><button className="btn primary" onClick={()=>{setConfirm(false);navigate({tab:"search",set:null,classId:null,searchScope:"dataset",searchDataset:selection});}}>前往所选数据库检索</button></>
-        :<><p>研究将采用此版本，当前分析需要重新执行。原会话、报告与证据保留原版本。</p><ErrorNotice error={error}/><button className="btn primary" onClick={bind}>确认采用</button></>}</div></Modal>}
+        :<><p>该版本将用于检索，确认申请清单后才会开始研究。原会话、报告与证据保留原版本。</p><ErrorNotice error={error}/><button className="btn primary" onClick={bind}>确认采用</button></>}</div></Modal>}
     {material && <Modal title={material.file_name || "项目资料"} close={() => setMaterial(undefined)} wide><a className="text-button" href={material.download_url || `/api/files/${material.file_id}`}>下载原文件</a>{(material.blocks || []).map((block: Json) => <section key={block.id} className="material-block"><span className="label">{describe(block.location)}</span><p className="whitespace">{block.text}</p></section>)}</Modal>}
   </>;
 }

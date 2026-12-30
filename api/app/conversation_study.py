@@ -8,7 +8,7 @@ from app.conversation_execution import require_execution
 from app.db import session_scope
 from app.errors import AppError
 from app.models import AnalysisResult, ResearchRun
-from app.orchestration import confirm_study_scope, _require_data_scope
+from app.scope_proposals import ensure_scope
 from app.study_evidence import APPLICATION_NUMBER, StudyQuery, is_exploration, name_candidates, previous_query, read_study, review_window, study_preview
 
 
@@ -17,7 +17,10 @@ def tool(ctx, state, tool_name, *, key=None, **arguments):
     ctx.check_cancelled()
     call_id = key or name
     if key:
-        arguments["idempotency_key"] = f"{ctx.payload.get('operation_id', ctx.run_id)}:study:{key}"
+        operation = ctx.payload.get("operation_id", ctx.run_id)
+        if name == "start_semantic_analysis":
+            operation = ctx.payload.get("classification_attempt_id", operation)
+        arguments["idempotency_key"] = f"{operation}:study:{key}"
     receipt = {"name": name, "call_id": call_id, "turn": state["turn"]}
     ctx.emit("agent.tool.called", receipt)
     try:
@@ -101,7 +104,7 @@ def study_facts(ctx, state):
         prior = previous_query(session, ctx)
         from app.models import Message
         request = session.get(Message, ctx.payload["message_id"]).content
-    if route.get("persist_years"):
+    if route.get("persist_years") or ctx.payload.get("scope_adopted") or route["intent"] == "report":
         # The user may have edited the proposal. Only apply the value they confirmed.
         query.pop("start", None)
         query.pop("end", None)
@@ -135,9 +138,10 @@ def study_facts(ctx, state):
     state["preview_window"] = review_window(facts, route["intent"], request)
     preview = study_preview(facts, state["citations"], state["preview_window"])
     runtime._save(ctx, state)
+    counts = {"scope_application_count": facts.get("scope_application_count"), "matched_count": facts["total"]}
     ctx.emit("activity.updated", {"id": "study", "kind": "search_patents", "status": "succeeded",
-             "scope_application_count": facts["total"], "returned_count": len(state["citations"])})
-    ctx.emit("evidence.ready", {"records": preview["records"], "scope_application_count": preview["total"]})
+             **counts, "returned_count": len(state["citations"])})
+    ctx.emit("evidence.ready", {"records": preview["records"], **counts})
 
 
 def analysis_receipt(ctx, state):
@@ -186,8 +190,7 @@ def run(ctx, state):
     intent = route["intent"]
     if not ctx.payload.get("plan"):
         if not is_exploration(ctx):
-            confirm_study_scope(ctx, route)
-            _require_data_scope(ctx)
+            ensure_scope(ctx, route)
         load_skill(ctx, state, "patent-evidence-qa")
         tool(ctx, state, "prepare_agent_action", action=route["action"], answer_context="working",
              reason=route.get("goal") or ("核对本轮临时检索集合的申请与证据" if is_exploration(ctx) else "核对已确认范围内的申请与证据"), semantic_mode="off")
@@ -299,6 +302,8 @@ def count_lead(facts, intent, records=(), request=""):
     if not lines and query.get("concepts"):
         lines.append(f"本次从 {total} 件申请的标题和摘要中筛选技术线索，尚未逐件判定相关性。" if records else
                      f"在 {total} 件申请的标题和摘要中按当前检索词未找到可核对的案例，仍需换用其他表述核查。")
+    if not facts.get("search_scope") and facts.get("scope_application_count") and total != facts["scope_application_count"]:
+        lines.insert(0, f"本次专题分析覆盖 {total} 件申请，已确认研究范围共 {facts['scope_application_count']} 件。")
     if lines and facts.get("search_scope"):
         lines.insert(0, "本轮采用" + ("带入的专利集合" if facts["search_scope"] == "selection" else "当前数据版本的全部专利")
                      + "进行探索，项目研究范围保持原有口径。")

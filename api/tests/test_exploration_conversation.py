@@ -8,18 +8,21 @@ from app.errors import AppError
 from app.models import AnalysisResult, Message, PatentApplication, Project, ScopeVersion
 from app.study_evidence import StudyQuery, read_study
 from test_agent_runtime import client
+from test_api import confirm
 from test_conversation_study import route
 from test_portable_agent import source
 
 
 @pytest.fixture
-def sample(db_session, source):
-    scope = db_session.get(ScopeVersion, source.scope_version_id)
-    scope.content = {"industry": "相机", "q": "camera"}
+def sample(client, db_session, source):
     inside, outside = db_session.scalars(select(PatentApplication).where(
         PatentApplication.dataset_version_id == source.dataset_version_id).order_by(PatentApplication.application_number)).all()
     outside.title, outside.abstract = "Battery chemistry", "A battery cell chemistry supports rechargeable energy storage."
     db_session.flush()
+    adopted = confirm(client, {"id": source.id, "scope_version_id": source.scope_version_id}, q="camera")
+    db_session.refresh(source)
+    scope = db_session.get(ScopeVersion, adopted["id"])
+    assert scope.content["fixed_selection"]["count"] == 1
     return scope, inside, outside
 
 

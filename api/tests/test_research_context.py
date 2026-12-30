@@ -7,9 +7,10 @@ import pytest
 pytestmark = pytest.mark.usefixtures("legacy_conversation_runs")
 from sqlalchemy import select
 
-from app import chart_service, data_service, model_provider, orchestration, report_service, semantic_service
+from app import chart_service, data_service, exploration, model_provider, orchestration, report_service, schemas, semantic_service
 from app.errors import AppError
 from app.jobs import WaitingForInput
+from app.main import adopt_explore_scope
 from app.models import (Chart, Conversation, Message, Report, ReportVersion, ResearchRun,
                         ResearchVersion, ScopeVersion, new_id)
 from test_reports import report_analysis
@@ -254,16 +255,23 @@ def test_current_research_head_can_be_revised_while_another_research_is_adopted(
     assert db_session.get(Report, report.id).current_version_id == adopted.id
 
 
+def _working_scope(db_session, project, research, goal):
+    group = exploration.create_selection(db_session, project, research, exploration.Selection(
+        research_id=research.id, version=project.dataset_version_id, scope=research.scope_version_id,
+        search_scope="dataset", application_number="PCT/TEST/1"))
+    adopt_explore_scope(db_session, project, research, schemas.ExploreScopeUpdate(
+        research_id=research.id, selection_id=group["id"], operation="replace", confirmed=True, confirm_all=True,
+        expected_scope_version_id=research.scope_version_id, expected_revision=research.revision),
+        changes={"industry": "无人机", "goal": goal})
+    db_session.flush()
+    return db_session.get(ScopeVersion, research.scope_version_id)
+
+
 def test_report_edit_pins_run_to_head_basis_without_resetting_working_context(
         db_session, project, context_factory, report_analysis, monkeypatch):
     research = _research(db_session, project, report_analysis.id)
     head = _revision(db_session, project, context_factory, research, report_analysis.id, "已保存报告")
-    working_scope = ScopeVersion(project_id=project.id, number=2, confirmed=True, content={"industry": "无人机", "goal": "新的工作目标"})
-    db_session.add(working_scope)
-    db_session.flush()
-    research.scope_version_id = working_scope.id
-    research.analysis_id = None
-    db_session.flush()
+    working_scope = _working_scope(db_session, project, research, "新的工作目标")
     working = data_service.analyze(_context(db_session, project, context_factory, research, kind="analyze"))
     context = _context(db_session, project, context_factory, research, payload={
         "analysis_id": working["analysis_id"],
@@ -290,25 +298,24 @@ def test_report_edit_pins_run_to_head_basis_without_resetting_working_context(
     assert saved.scope_version_id == working_scope.id and saved.analysis_id == working["analysis_id"]
 
 
-@pytest.mark.parametrize("answer_context,explicit_reference,report_basis", [
-    ("report", False, True), ("working", False, False), ("working", True, True),
+@pytest.mark.parametrize("answer_context,explicit_reference,history,report_basis", [
+    ("report", False, True, True), ("report", False, False, False),
+    ("working", False, False, False), ("working", True, False, True),
 ])
 def test_report_answers_and_working_analysis_answers_use_distinct_frozen_basis(
         db_session, project, context_factory, report_analysis, monkeypatch,
-        answer_context, explicit_reference, report_basis):
+        answer_context, explicit_reference, history, report_basis):
     research = _research(db_session, project, report_analysis.id)
     head = _revision(db_session, project, context_factory, research, report_analysis.id, "已保存报告")
-    working_scope = ScopeVersion(project_id=project.id, number=2, confirmed=True, content={"industry": "无人机", "goal": "新的工作分析"})
-    db_session.add(working_scope)
-    db_session.flush()
-    research.scope_version_id, research.analysis_id = working_scope.id, None
-    db_session.flush()
+    working_scope = _working_scope(db_session, project, research, "新的工作分析")
     working = data_service.analyze(_context(db_session, project, context_factory, research, kind="analyze"))
     context = _context(db_session, project, context_factory, research, payload={
         "analysis_id": working["analysis_id"], "reference_version_id": head.id})
+    message = db_session.get(Message, context.payload["message_id"])
+    message.content = "解释这份报告的结论" if history else "当前样本有什么特点"
     if explicit_reference:
-        db_session.get(Message, context.payload["message_id"]).reference = {"report_version_id": head.id}
-        db_session.flush()
+        message.reference = {"report_version_id": head.id}
+    db_session.flush()
     monkeypatch.setattr(model_provider, "chat", lambda *args, **kwargs: {"content": json.dumps({
         "action": "chat", "reason": "选择回答依据", "answer_context": answer_context})})
     orchestration._prepare_plan(context)

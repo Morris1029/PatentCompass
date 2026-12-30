@@ -36,6 +36,7 @@ class ExploreScopeUpdate(RequestModel):
     preview: bool = False
     expected_revision: int | None = Field(None, ge=0)
     confirmed: bool = False
+    confirm_all: bool = False
 
 
 class DatasetBinding(RequestModel):

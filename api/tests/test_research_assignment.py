@@ -123,30 +123,33 @@ def test_ordinary_chat_is_not_bound_before_intent_or_after_answer(
     assert len(calls) == 2  # One planner call and one answer call.
 
 
-def test_new_report_confirmation_reuses_ordinary_chat_and_completes_edited_scope_once(
+def test_new_report_confirmation_reuses_ordinary_chat_and_freezes_confirmed_scope_once(
         client, db_session, project, first, monkeypatch):
     before = deepcopy(db_session.get(ReportVersion, first["report_version_id"]).content)
     old_scope = db_session.get(ResearchVersion, first["research_id"]).scope_version_id
     old_scope_content = deepcopy(db_session.get(ScopeVersion, old_scope).content)
-    calls = _plan(monkeypatch, scope_changes={"need": "起飞", "start": 2020, "end": 2024})
-    sent = _send(client, project)
+    calls = _plan(monkeypatch)
+    sent = _send(client, project, "用当前选集另写研究报告")
     assert not db_session.get(ResearchRun, sent["run_id"]).payload.get("research_id")
     jobs.execute_run(sent["run_id"])
     waiting = _status(client, sent["run_id"])
     request = waiting["input_request"]
     assert waiting["status"] == "waiting_input" and request["kind"] == "execution_confirmation", waiting
-    assert request["scope"]["start"] == 2020 and request["scope"]["end"] == 2024
+    assert not request["scope_editable"] and request["scope"]["fixed_selection"]["count"] == 1
     assignment = request["research_assignment"]
     assert assignment["recommended"] == "new" and assignment["allow_new"] and assignment["allow_existing"]
     assert assignment["existing_research_id"] == first["research_id"]
     assert assignment["new_uses_current_conversation"] is True
-    assert {action["kind"] for action in request["actions"]} >= {"analyze", "generate_report"}
+    assert "generate_report" in {action["kind"] for action in request["actions"]}
     target_details = [detail for action in request["actions"] for detail in action["details"]
                       if detail.startswith("报告目标：")]
     assert target_details and set(target_details) == {"报告目标：新研究：无人机起飞研究（尚未编号）"}
     assert len(_researches(db_session, first["report_id"])) == 1
-    accepted = _confirm(client, sent, waiting, scope={"end": 2023}, key="new-research-once")
-    repeated = _confirm(client, sent, waiting, scope={"end": 2023}, key="new-research-once")
+    blocked = client.post(f"/api/runs/{sent['run_id']}/inputs", json={"input_request_id": request["id"],
+                          "values": {"confirmed": True, "scope": {"end": 2023}, "research_choice": "new"}})
+    assert blocked.status_code == 409
+    accepted = _confirm(client, sent, waiting, key="new-research-once")
+    repeated = _confirm(client, sent, waiting, key="new-research-once")
     assert repeated == accepted
     db_session.expire_all()
     run = db_session.get(ResearchRun, sent["run_id"])
@@ -156,7 +159,7 @@ def test_new_report_confirmation_reuses_ordinary_chat_and_completes_edited_scope
     assert draft.status == "draft" and draft.number is None
     assert draft.main_conversation_id == sent["conversation_id"]
     assert db_session.get(Conversation, draft.main_conversation_id).project_id == project.id
-    assert db_session.get(ScopeVersion, draft.scope_version_id).content["end"] == 2023
+    assert draft.scope_version_id == old_scope
     assert db_session.get(Report, first["report_id"]).research_counter == 1
     jobs.execute_run(sent["run_id"])
     done = _status(client, sent["run_id"])
@@ -169,13 +172,13 @@ def test_new_report_confirmation_reuses_ordinary_chat_and_completes_edited_scope
     assert db_session.get(ScopeVersion, old_scope).content == old_scope_content
     assert db_session.get(ReportVersion, first["report_version_id"]).content == before
     v2 = db_session.get(ReportVersion, done["result"]["report_version_id"])
-    assert db_session.get(ScopeVersion, v2.scope_version_id).content["end"] == 2023
+    assert v2.scope_version_id == old_scope
     assert db_session.get(Report, first["report_id"]).current_research_id == draft.id
 
 
 def test_user_can_keep_suggested_new_report_in_existing_research(
         client, db_session, project, first, monkeypatch):
-    calls = _plan(monkeypatch, scope_changes={"need": "起飞", "start": 2020, "end": 2024})
+    calls = _plan(monkeypatch)
     main = ensure_conversation(db_session, db_session.get(ResearchVersion, first["research_id"]))
     db_session.flush()
     sent = _send(client, project)
@@ -493,21 +496,23 @@ def test_followup_report_preserves_ordinary_conversation_working_analysis_basis(
     v1_content = deepcopy(snapshot.content)
     original_data = db_session.get(DatasetVersion, project.dataset_version_id)
     working_data = DatasetVersion(dataset_id=original_data.dataset_id, source_file_id=original_data.source_file_id,
-        status="ready", quality={"application_count": 0}, source_metadata={"partial_results": True})
+        status="ready", quality={"application_count": 1}, source_metadata={"partial_results": True})
     db_session.add(working_data)
     db_session.flush()
+    from datetime import date
+    from app.models import PatentApplication
+    db_session.add(PatentApplication(dataset_version_id=working_data.id, application_number="TEST-1",
+        title="无人机起飞", abstract="起飞控制方法", application_date=date(2022, 1, 1), source_sheet="test", source_row=2))
     project.dataset_version_id, project.current_analysis_id = working_data.id, None
     db_session.flush()
-    analysis_calls = _plan(monkeypatch, action="analyze", scope_changes={"need": "起飞", "start": 2020, "end": 2024})
+    analysis_calls = _plan(monkeypatch, action="analyze", scope_changes={"q": "无人机起飞", "start": 2020, "end": 2024})
     analysis_task = _send(client, project, "按2020—2024年范围只分析无人机起飞")
     jobs.execute_run(analysis_task["run_id"])
     scope_waiting = _status(client, analysis_task["run_id"])
-    assert scope_waiting["input_request"]["kind"] == "plan_confirmation", scope_waiting
-    _confirm(client, analysis_task, scope_waiting)
-    jobs.execute_run(analysis_task["run_id"])
-    execution_waiting = _status(client, analysis_task["run_id"])
-    assert execution_waiting["input_request"]["kind"] == "execution_confirmation", execution_waiting
-    _confirm(client, analysis_task, execution_waiting)
+    assert scope_waiting["input_request"]["kind"] == "scope_proposal", scope_waiting
+    confirmed = client.post(f"/api/runs/{analysis_task['run_id']}/inputs", json={
+        "input_request_id": scope_waiting["input_request"]["id"], "values": {"confirmed": True, "confirm_all": True}})
+    assert confirmed.status_code == 202, confirmed.text
     jobs.execute_run(analysis_task["run_id"])
     analysis_done = _status(client, analysis_task["run_id"])
     assert analysis_done["status"] == "succeeded", analysis_done
@@ -522,14 +527,18 @@ def test_followup_report_preserves_ordinary_conversation_working_analysis_basis(
     jobs.execute_run(report_task["run_id"])
     waiting = _status(client, report_task["run_id"])
     assert waiting["input_request"]["kind"] == "execution_confirmation", waiting
-    assert waiting["input_request"]["scope"]["start"] == 2020
-    assert waiting["input_request"]["scope"]["end"] == 2024
-    assert waiting["input_request"]["scope"]["need"] == "起飞"
+    strategy = waiting["input_request"]["scope"]["fixed_selection"]["method"]["strategy"]
+    assert all(part in strategy for part in ("2020", "2024", "无人机起飞"))
+    assert not waiting["input_request"]["research_assignment"]["allow_existing"]
     db_session.expire_all()
     report_run = db_session.get(ResearchRun, report_task["run_id"])
     assert report_run.scope_version_id == working_scope_id
     assert report_run.dataset_version_ids == [working_data.id] and report_run.payload["analysis_id"] == analysis_id
-    _confirm(client, report_task, waiting, choice=choice)
+    if choice == "existing":
+        rejected = client.post(f"/api/runs/{report_task['run_id']}/inputs", json={
+            "input_request_id": waiting["input_request"]["id"], "values": {"confirmed": True, "research_choice": choice}})
+        assert rejected.status_code == 422
+    _confirm(client, report_task, waiting, choice="new")
     jobs.execute_run(report_task["run_id"])
     done = _status(client, report_task["run_id"])
     assert done["status"] == "succeeded", done
@@ -538,12 +547,8 @@ def test_followup_report_preserves_ordinary_conversation_working_analysis_basis(
     assert saved.scope_version_id == working_scope_id and saved.dataset_version_ids == [working_data.id]
     assert saved.analysis_id == analysis_id and len(report_calls) == 1
     v1 = db_session.get(ResearchVersion, first["research_id"])
-    if choice == "new":
-        assert done["result"]["research_number"] == 2 and saved.research_id != v1.id
-        assert v1.current_revision_id == snapshot.id and v1.scope_version_id == v1_scope_id
-    else:
-        assert done["result"]["research_number"] == 1 and saved.research_id == v1.id
-        assert v1.current_revision_id == saved.id and v1.scope_version_id == working_scope_id
+    assert done["result"]["research_number"] == 2 and saved.research_id != v1.id
+    assert v1.current_revision_id == snapshot.id and v1.scope_version_id == v1_scope_id
     assert db_session.get(ReportVersion, first["report_version_id"]).content == v1_content
     assert len(_input_events(db_session, report_task["run_id"])) == 1
 

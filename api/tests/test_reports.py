@@ -15,6 +15,7 @@ from app.models import (
     PatentPublication, Report, ReportVersion, StoredFile,
 )
 from app.report_service import build_docx, export_report, generate_report, replace_block, revise_report
+from conftest import freeze_sample
 
 
 @pytest.fixture
@@ -42,6 +43,7 @@ def report_analysis(db_session, project, context_factory):
         publication_number="WO2024000001A1", publication_date=patent.application_date, kind_code="A1")
     db_session.add(publication)
     db_session.flush()
+    freeze_sample(db_session, project)
     context = context_factory(project, "analyze", {})
     analysis = AnalysisResult(project_id=project.id, run_id=context.run_id,
         scope_version_id=project.scope_version_id, dataset_version_ids=[version.id], patent_ids=[patent.id],
@@ -233,6 +235,7 @@ def test_docx_contains_frozen_text_tables_and_three_chart_images(db_session, pro
                         "yAxis": {"type": "value"}, "series": [{"type": "bar", "data": [row["count"] for row in rows]}]}
         chart.provenance = {**chart.provenance, "application_ids": report_analysis.patent_ids}
     db_session.flush()
+    freeze_sample(db_session, project)
     first = generate_report(context_factory(project, "generate_report", {"analysis_id": report_analysis.id}))
     version = db_session.get(ReportVersion, first["report_version_id"])
     seen_options = []

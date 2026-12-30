@@ -10,6 +10,8 @@ import time
 from docx import Document
 import httpx
 
+from scope_setup import adopt_sample
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -64,8 +66,9 @@ def main():
                     "scope": {"industry": "无人机视觉自主降落", "goal": "技术证据、产业背景与验证布局路线", "coverage": "已导入验收样本，不能代表产业全集"}})
                 result.update(project_id=project["id"], dataset_version_id=version["id"], application_count=version["quality"]["application_count"])
                 save()
-                request("PUT", f"/projects/{project['id']}/datasets", {"expected_revision": project["revision"], "dataset_version_ids": [version["id"]]})
-                request("PATCH", f"/projects/{project['id']}/scope", {"expected_scope_version_id": project["scope_version_id"], "changes": {}, "confirmed": True})
+                project_path = f"/projects/{project['id']}"
+                project = request("PUT", project_path + "/datasets", {"expected_revision": project["revision"], "dataset_version_ids": [version["id"]]})
+                adopt_sample(request, project_path, project, version["id"])
             project = request("GET", "/projects/" + result["project_id"])
             if "image" not in result:
                 image = request("POST", "/capabilities/generate_report_image/invoke", {"project_id": project["id"],

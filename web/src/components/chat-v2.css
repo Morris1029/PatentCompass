@@ -83,6 +83,30 @@
 .pc-v2 .chat-room.chat-companion { height: 100%; min-height: 0; width: 100%; min-width: 0; align-items: stretch; justify-content: flex-start; margin: 0; padding: 0; overflow: hidden; }
 .pc-v2 .chat-companion .agent-composer { max-height: min(390px, 52dvh); }
 
+.scope-proposal { display: grid; gap: 12px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.scope-proposal > *, .scope-proposal .form-field { min-width: 0; }
+.scope-proposal form { display: grid; gap: 12px; }
+.scope-proposal select { max-width: 100%; background: #fff; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; }
+.scope-proposal .proposal-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.scope-proposal .proposal-actions .btn { margin: 0; white-space: normal; }
+.proposal-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 15px; }
+.proposal-details dt, .proposal-counts { color: var(--muted); }
+.proposal-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 6px; font-size: 12px; }
+.proposal-counts > div { padding: 8px 12px; background: #fff; border: 1px solid var(--pc-line); border-radius: 8px; }
+.proposal-counts strong { display: block; font-size: 16px; font-variant-numeric: tabular-nums; color: var(--ink); }
+.proposal-counts [data-status=include] strong { color: #087768; }
+.proposal-counts [data-status=review] strong { color: #95621b; }
+.proposal-counts [data-status=exclude] strong { color: var(--muted); }
+.proposal-list { padding: 12px; background: white; border: 1px solid var(--pc-line); border-radius: 8px; }
+.proposal-scroll { margin-block: 8px; max-height: min(44dvh, 440px); overflow-y: auto; }
+.proposal-scroll article { display: flex; align-items: flex-start; gap: 10px; padding: 10px 0; border-top: 1px solid var(--pc-line); }
+.proposal-scroll article > div { flex: 1; min-width: 0; }
+.proposal-scroll article p { margin: 3px 0 0; font-size: 12px; }
+@container chat (max-width: 510px) {
+  .proposal-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .proposal-scroll article { display: grid; justify-items: start; }
+}
+
 @media (max-height: 805px) {
   .pc-v2 .chat-landing { padding-bottom: 32px; }
   .pc-v2 .chat-recent-head { margin-top: 35px; }
