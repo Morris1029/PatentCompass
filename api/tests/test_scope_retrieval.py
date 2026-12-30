@@ -133,7 +133,7 @@ def test_plan_separates_intent_and_hard_constraints():
     assert search.plan_search("再到全库找找", {"industry": "无人机"})["industry"] == "无人机"
     assert search.plan_search("研究无人机自主降落", {"query": {"literal": ["无人机"]}})["groups"] == plan["groups"]
     assert search.plan_search("帮我分析2021年至2023年申请人是大疆的无人机专利，排除电池")["filters"] == {
-        "q": "无人机 OR unmanned aerial vehicle OR uav OR drone OR unmanned aircraft OR 無人航空機 OR ドローン OR 무인항공기 OR 드론", "start": 2021, "end": 2023,
+        "q": "无人机 OR unmanned aerial vehicle OR uav OR drone OR unmanned aircraft OR unmanned air craft OR 無人航空機 OR ドローン OR 무인항공기 OR 드론", "start": 2021, "end": 2023,
         "applicant": "大疆", "exclude": "电池", "ipc": "",
     }
 
@@ -206,6 +206,16 @@ def test_related_terms_exclude_analysis_tasks_and_duplicate_aliases():
                 "competitor analysis", "技术发展趋势", "Flight Control"]
     plan = search.plan_search("研究无人机技术发展趋势", {"query": {"concepts": concepts}})
     assert plan["related"] == ["flight control"]
+
+
+def test_uav_ipc_and_explicit_subject_identify_parts_without_widening_specific_topics():
+    row = SimpleNamespace(id="x", application_number="N", application_date=None, ipc_codes=["B64C39/02"],
+                          title="Rotor structure", abstract="The present invention relates to an unmanned air craft rotor structure.")
+    plan = search.plan_search("研究无人机")
+    assert search._review(row, plan, set())["status"] == "include"
+    assert search._review(row, search.plan_search("研究无人机自主降落"), set())["status"] != "include"
+    row.abstract = "The invention relates to a sensor for devices such as an unmanned air craft."
+    assert search._review(row, plan, set())["status"] == "review"
 
 
 def test_direct_uav_flight_support_does_not_require_a_title_hit():

@@ -17,7 +17,7 @@ from patentcompass_core.retrieval import KEYWORD_EXPANSIONS
 
 TERMS = {
     **KEYWORD_EXPANSIONS,
-    "无人机": [*KEYWORD_EXPANSIONS["无人机"], "unmanned aircraft", "無人航空機", "ドローン", "무인항공기", "드론"],
+    "无人机": [*KEYWORD_EXPANSIONS["无人机"], "unmanned aircraft", "unmanned air craft", "無人航空機", "ドローン", "무인항공기", "드론"],
     "洗碗机": ["dishwasher", "dish washer", "dishwashing machine"],
     "视觉识别": ["visual recognition", "image recognition"],
     "自主降落": ["自主着陆", "自动着陆", "自动降落", "精准降落", "精确降落", "视觉引导着陆",
@@ -262,6 +262,10 @@ def _review(row, plan, hybrid):
         matches = "、".join(hits)
         if all(term.casefold() in title for term in hits):
             status, reason = "include", f"标题命中「{matches}」。"
+        elif (ipc and len(hits) == 1 and "无人机" in plan["groups"][0]
+              and re.search(r"(?:relates to (?:an? |the )?|本(?:发明|实用新型)(?:涉及|公开)(?:一种)?)"
+                            + re.escape(matches.casefold()), text)):
+            status, reason = "include", f"摘要明确以「{matches}」为研究对象，分类号 {ipc} 佐证。"
         elif len(hits) == 1 and "无人机" in plan["groups"][0] and (flight := re.search(
                 r"(?:flight|navigation|control) of (?:(?:one or more|an?|the|multiple) )?"
                 r"(?:uavs?|drones?|unmanned aerial vehicles?|unmanned aircraft)\b|无人机的?(?:自主)?(?:飞行|导航|飞控)", text)):
