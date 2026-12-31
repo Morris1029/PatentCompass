@@ -21,13 +21,23 @@ const apiUrl = moduleUrl(`
   export function configureFailure(value) { failure = value; deleteCalls.length = 0; }
   export function useApi(path) {
     const data = path?.includes("research-versions/") ? { id: "research", number: 1, context: {} }
+      : path === "/api/projects/project/conversations?limit=200" ? { items: [
+          { id: "current", project_id: "project", title: "喷淋技术", created_at: new Date().toISOString() },
+          { id: "older", project_id: "project", title: "干燥路径", created_at: "2020-01-01T00:00:00Z" },
+        ] }
+      : path === "/api/conversation-notifications" ? { items: [], running_conversation_ids: ["older"] }
       : path?.includes("conversations/") ? { research_id: "research" }
       : path === "/api/projects/project" ? { id: "project", current_research_id: "research" }
       : { items: [{ id: "project", name: "待删除项目" }] };
     return { data };
   }
   export function useReportVersion() { return {}; }
-  export async function api(path, options) { deleteCalls.push({ path, options }); if (failure) throw new Error("项目仍有进行中任务"); return { deleted: true }; }
+  export async function api(path, options) {
+    if (path === "/api/projects/project/conversations?limit=200&cursor=next%3D") {
+      return { items: [{ id: "first", project_id: "project", title: "最初的检索", created_at: "2019-01-01T00:00:00Z" }] };
+    }
+    deleteCalls.push({ path, options }); if (failure) throw new Error("项目仍有进行中任务"); return { deleted: true };
+  }
   export function post() { throw new Error("Navigation must not start a task"); }
   export function refresh() {}
   export function revalidate() {}
@@ -35,7 +45,9 @@ const apiUrl = moduleUrl(`
 `);
 const storeUrl = moduleUrl(`
   export const forgotten = [];
-  export function useStore(select) { return select({ collapsed: false, collapse() {}, readNotices: [] }); }
+  const store = { collapsed: false, collapse() {}, readNotices: [], historyCollapsed: false,
+    toggleHistory() { store.historyCollapsed = !store.historyCollapsed; } };
+  export function useStore(select) { return select(store); }
   useStore.getState = () => ({ forgetProject(id) { forgotten.push(id); } });
 `);
 const navigationUrl = moduleUrl(`
@@ -87,6 +99,61 @@ function clickSection(query, label) {
   assert.equal(destinations.length, 1);
   return new URL(destinations[0], "http://localhost").searchParams;
 }
+
+test("only project chats show the history rail and collapsing it leaves new chat available", () => {
+  const rail = () => nodes(renderWorkspace()).find(node => node.props.className === "pc-chat-history");
+  for (const query of ["", "view=projects", "project=project&view=report", "project=project&view=workbench", "project=project&management=runs"]) {
+    configure(query); resetHooks();
+    assert.equal(rail(), undefined);
+  }
+  configure("project=project&view=chat&conversation=current&research=research&message=target");
+  resetHooks();
+  const header = nodes(renderWorkspace()).find(node => node.type === "header");
+  assert.doesNotMatch(text(header), /历史对话|新对话/);
+  const toggle = () => nodes(rail()).find(node => node.props["aria-expanded"] !== undefined);
+  assert.equal(toggle().props["aria-expanded"], true);
+  toggle().props.onClick();
+  assert.equal(toggle().props["aria-expanded"], false);
+  assert.equal(destinations.length, 0);
+  nodes(rail()).find(node => node.props["aria-label"] === "新对话").props.onClick();
+  assert.equal(destinations[0], "/?project=project&view=chat");
+  toggle().props.onClick();
+  assert.equal(toggle().props["aria-expanded"], true);
+});
+
+test("project history groups and filters conversations and opens a selection without stale research", () => {
+  configure("project=project&conversation=current&view=chat&research=research&message=old");
+  resetHooks();
+  const list = nodes(renderWorkspace()).find(node => node.props.renderThread);
+  const renderList = () => { beginRender(); return nodes(list.type(list.props)); };
+  resetHooks();
+  const history = renderList();
+  assert.deepEqual(history.filter(node => node.type === "h2").map(text), ["今天", "更早"]);
+  assert.equal(history.find(node => node.props.title === "喷淋技术").props["aria-current"], "page");
+  assert.ok(history.some(node => node.props["aria-label"] === "正在运行"));
+  const search = history.find(node => node.type === "input");
+  search.props.onChange({ target: { value: "无匹配" } });
+  assert.ok(renderList().some(node => text(node) === "没有匹配的对话"));
+  search.props.onChange({ target: { value: "干燥" } });
+  const results = renderList().filter(node => node.props.className === "pc-thread");
+  assert.deepEqual(results.map(text), ["干燥路径"]);
+  results[0].props.onClick();
+  assert.equal(destinations[0], "/?project=project&conversation=older&view=chat");
+});
+
+test("collapsing history keeps earlier pages and the title filter", async () => {
+  configure("project=project&view=chat&conversation=current");
+  resetHooks();
+  const list = nodes(renderWorkspace()).find(node => node.props.renderThread);
+  const page = { ...list.props.page, next_cursor: "next=" };
+  const renderList = (collapsed = false) => { beginRender(); return nodes(list.type({ ...list.props, page, collapsed })); };
+  resetHooks();
+  await renderList().find(node => text(node) === "加载更早的对话").props.onClick();
+  assert.equal(renderList().filter(node => node.props.className === "pc-thread").length, 3);
+  renderList().find(node => node.type === "input").props.onChange({ target: { value: "检索" } });
+  assert.deepEqual(renderList(true), []);
+  assert.deepEqual(renderList().filter(node => node.type === "button").map(text), ["最初的检索"]);
+});
 
 test("the notification trigger follows the account menu and opens without leaving the workspace", () => {
   configure("project=project&view=workbench&tab=topic");

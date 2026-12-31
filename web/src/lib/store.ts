@@ -7,6 +7,7 @@ const patentReferenceLimit = 10;
 type Draft = { selection?: { id: string; label: string; count: number }; content: string; projectName?: string; reference?: { report_version_id: string; block_id?: string; block_ids?: string[]; text: string }; attachments?: DraftAttachment[]; patents?: DraftPatent[]; submissionKey?: string; submissionRevision?: number };
 type State = {
   collapsed: boolean; drafts: Record<string, Draft>; runs: Record<string, string[]>; cursors: Record<string, number>;
+  historyCollapsed: boolean; toggleHistory: () => void;
   noticeBaseline?: string; readNotices: string[];
   initializeNotices: (observedAt: string) => void; markNoticesRead: (ids: string[]) => void;
   addPatent: (key: string, item: DraftPatent) => void;
@@ -14,7 +15,7 @@ type State = {
   forgetProject: (project: string) => void;
 };
 export const useStore = create<State>()(persist((set, get) => ({
-  collapsed: false, drafts: {}, runs: {}, cursors: {}, readNotices: [],
+  collapsed: false, historyCollapsed: false, drafts: {}, runs: {}, cursors: {}, readNotices: [],
   initializeNotices: observedAt => set(s => s.noticeBaseline ? s : { noticeBaseline: observedAt }),
   markNoticesRead: ids => set(s => ids.every(id => s.readNotices.includes(id)) ? s :
     { readNotices: [...new Set([...s.readNotices, ...ids])].slice(-400) }),
@@ -25,6 +26,7 @@ export const useStore = create<State>()(persist((set, get) => ({
     get().draft(key, { patents: [...items, item], submissionKey: undefined });
   },
   collapse: () => set(s => ({ collapsed: !s.collapsed })),
+  toggleHistory: () => set(s => ({ historyCollapsed: !s.historyCollapsed })),
   draft: (key, patch) => set(s => {
     const previous = s.drafts[key];
     const changed = (patch.content !== undefined && patch.content !== previous?.content) || ("reference" in patch && JSON.stringify(patch.reference) !== JSON.stringify(previous?.reference));

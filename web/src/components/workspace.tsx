@@ -13,7 +13,7 @@ import Workbench from "./workbench";
 import Report from "./report";
 import WorkspaceIcon from "./workspace-icon";
 import { ArrowLeft, BookOpen, ChartNoAxesColumn, ChartSpline, ChevronDown, Database, Files, FileText, Folder, FolderOpen, Folders,
-  Globe, History, Layers, LayoutDashboard, Maximize2, Menu, MessagesSquare, Network, PanelLeft, Plus, Search, X } from "lucide-react";
+  Globe, History, Layers, LayoutDashboard, Maximize2, Menu, MessagesSquare, Network, PanelLeft, PanelRight, Plus, Search, X } from "lucide-react";
 import { CompassMark, ProjectArt, ProjectCovers } from "./project-art";
 import type { CoverProject } from "@/lib/project-covers";
 import ProjectLibrary from "./project-library";
@@ -109,13 +109,67 @@ function ResearchAssistant({ target, project, navigate, close, openHistory, noti
 }
 
 
+function revealCurrentThread(container: HTMLElement | null) {
+  container?.querySelector(".pc-thread[aria-current]")?.scrollIntoView({ block: "nearest" });
+}
+
+function HistoryList({ projectId, page, error, currentId, collapsed, renderThread }: {
+  projectId: string; page?: Page; error?: unknown; currentId: string | null; collapsed: boolean; renderThread: (item: Json) => React.ReactNode;
+}) {
+  const [search, setSearch] = useState("");
+  const [older, setOlder] = useState<Page>();
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const list = useRef<HTMLElement>(null);
+  const cursor = (older || page)?.next_cursor;
+  const loadOlder = async () => {
+    if (!cursor || loading) return;
+    setLoading(true); setFailed(false);
+    try {
+      const next = await api<Page>(`/api/projects/${projectId}/conversations?limit=200&cursor=${encodeURIComponent(cursor)}`);
+      setOlder({ ...next, items: [...(older?.items || []), ...next.items] });
+    } catch { setFailed(true); } finally { setLoading(false); }
+  };
+  const term = search.trim().toLowerCase();
+  useEffect(() => { if (!currentId) setSearch(""); }, [currentId]);
+  useEffect(() => {
+    if (!collapsed && !term) revealCurrentThread(list.current);
+  }, [currentId, collapsed, term, page?.items.length]);
+  if (collapsed) return null;
+
+  const groups = new Map<string, Json[]>();
+  const now = new Date();
+  const midnight = (daysAgo: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo).getTime();
+  const today = midnight(0), yesterday = midnight(1), week = midnight(6);
+  for (const item of [...(page?.items || []), ...(older?.items || [])]) {
+    if (!(item.title || "未命名对话").toLowerCase().includes(term)) continue;
+    const created = Date.parse(item.created_at);
+    const label = created >= today ? "今天" : created >= yesterday ? "昨天" : created >= week ? "近 7 天" : "更早";
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label)!.push(item);
+  }
+  return <>
+    <label className="pc-library-search"><Search size={17} />
+      <input type="search" aria-label="搜索本项目对话" placeholder="搜索对话" value={search} onChange={e => setSearch(e.target.value)} />
+    </label>
+    <nav ref={list} className="pc-rail-nav" aria-label="本项目对话">
+      {Array.from(groups, ([label, threads]) => <section key={label}><h2>{label}</h2>{threads.map(renderThread)}</section>)}
+      {!page && <p className="small muted">{error ? "读取对话失败" : "正在读取对话…"}</p>}
+      {page && !groups.size && <p className="small muted">{term ? "没有匹配的对话" : "暂无历史对话"}</p>}
+      {cursor && <button className="text-button" disabled={loading} onClick={loadOlder}>
+        {loading ? "正在读取…" : failed ? "读取失败，点击重试" : "加载更早的对话"}
+      </button>}
+    </nav>
+  </>;
+}
+
 export default function Workspace() {
   const query = useSearchParams(); const router = useRouter(); const pathname = usePathname();
   const projectId = query.get("project"); const conversationId = query.get("conversation"); const view = query.get("view") || "chat";
   const management = query.has("management");
   const { data: projects, error: projectsError } = useApi<Page<Json & CoverProject>>("/api/projects?limit=200");
   const { data: project, error: projectError } = useApi<Json>(projectId ? `/api/projects/${projectId}` : null, projectInterval);
-  const { data: conversations } = useApi<Page>(projectId ? `/api/projects/${projectId}/conversations?limit=200` : null);
+  const { data: conversations, error: historyError } = useApi<Page>(projectId ? `/api/projects/${projectId}/conversations?limit=200` : null);
   const { data: conversation, error: conversationError } = useApi(conversationId ? `/api/conversations/${conversationId}` : null);
   const { data: noticeFeed, error: noticeError } = useApi<ConversationNoticeFeed>("/api/conversation-notifications", noticeInterval);
   const { data: selectedRevision } = useReportVersion(project?.report_id, view === "report" ? query.get("version") : null);
@@ -127,6 +181,16 @@ export default function Workspace() {
   const scopedProject = project && withResearchContext(project, research || (conversation?.research_id === researchId ? conversation?.research : undefined), context);
   const contextLoading = (!!conversationId && !conversation) || (!!researchId && !context);
   const collapsed = useStore(s => s.collapsed); const collapse = useStore(s => s.collapse);
+  const historyCollapsed = useStore(s => s.historyCollapsed);
+  const toggleHistory = useStore(s => s.toggleHistory);
+  const [narrow, setNarrow] = useState(false);
+  const historyDrawer = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const screen = window.matchMedia("(max-width: 980px)");
+    const update = () => setNarrow(screen.matches);
+    update(); screen.addEventListener("change", update);
+    return () => screen.removeEventListener("change", update);
+  }, []);
   const noticeBaseline = useStore(s => s.noticeBaseline);
   const readNoticeIds = useStore(s => s.readNotices);
   const markNoticesRead = useStore(s => s.markNoticesRead);
@@ -210,6 +274,7 @@ export default function Workspace() {
     }
     Object.entries(changes).forEach(([key, val]) => val === null ? next.delete(key) : next.set(key, val));
     if (switcher.current) switcher.current.open = false;
+    historyDrawer.current?.close();
     setPanel(undefined);
     if (changes.view !== undefined || changes.project !== undefined) setAssistant(undefined);
     router.push(`${pathname}?${next}`); setMobile(false);
@@ -358,6 +423,18 @@ export default function Workspace() {
   const scope = scopedProject?.scope;
   const { data: databases } = useApi<Page>(datasetId ? "/api/exploration/versions" : null);
   const database = databases?.items.find(item => item.id === datasetId);
+  const compact = !narrow && historyCollapsed;
+  const historyToggle = compact ? "展开对话历史" : "收起对话历史";
+  const historyRail = projectId && view === "chat" && !management && <aside className="pc-chat-history" aria-label="历史对话" data-collapsed={compact}>
+    <div className="pc-brand">
+      {!compact && <strong>历史对话</strong>}
+      {narrow ? <button aria-label="关闭对话历史" onClick={() => historyDrawer.current?.close()}><X size={20} /></button>
+        : <button aria-label={historyToggle} title={historyToggle} aria-expanded={!compact} onClick={toggleHistory}><PanelRight size={18} /></button>}
+    </div>
+    <button className="pc-nav pc-new" aria-label="新对话" title="新对话" onClick={draft}><Plus size={20} />{!compact && <span>新对话</span>}</button>
+    <HistoryList key={`${projectId}:${conversations?.next_cursor || ""}`} projectId={projectId} page={conversations} error={historyError}
+      currentId={conversationId} collapsed={compact} renderThread={threadButton} />
+  </aside>;
   return <div className={`pc-v2 ${collapsed ? "sidebar-is-collapsed" : ""} ${mobile ? "mobile-sidebar-open" : ""} ${side ? "assistant-open" : ""} workspace-view-${management ? "management" : view}`}>
     <button className="pc-mobile-nav" onClick={() => setMobile(true)} aria-label="打开项目导航" aria-expanded={mobile}>
       <Menu size={21} />{!inProject && !management && <strong>专利导航</strong>}
@@ -442,10 +519,9 @@ export default function Workspace() {
               <Database size={16} />{researchId ? "本研究范围" : "项目范围"} · {contextLoading || !project ? "读取中" :
                 scope?.application_count ? `V${scope.number} · ${scope.status === "all" ? "全库 " : ""}${scope.application_count.toLocaleString("zh-CN")} 件` : "待确定"}
             </button>
-            {view === "chat" ? <>
-              <button className="btn secondary pc-history" aria-label="历史对话" onClick={() => show("history")}><History size={17} /><span>历史对话</span></button>
-              <button className="btn primary" onClick={draft}><Plus size={16} />新对话</button>
-            </> : <button className="btn pc-ask" disabled={!project || contextLoading || openingThread} aria-expanded={!!side}
+            {view === "chat" ? narrow && <button className="pc-history-trigger" aria-label="展开对话历史" title="展开对话历史" aria-haspopup="dialog"
+              onClick={() => { historyDrawer.current?.showModal(); revealCurrentThread(historyDrawer.current); }}><PanelRight size={19} /></button>
+              : <button className="btn pc-ask" disabled={!project || contextLoading || openingThread} aria-expanded={!!side}
               onClick={() => resume(true)}><MessagesSquare size={17} />问助手</button>}
           </>}
         </header>
@@ -463,6 +539,10 @@ export default function Workspace() {
             : <Chat key={`${project.id}:${conversationId || "draft"}`} project={scopedProject} conversationId={conversationId} conversation={conversation}
               notices={management ? [] : notices.filter(item => unread.has(item.id) && item.conversation_id === conversationId)} markNoticesRead={markNoticesRead} navigate={navigate} />}
         </ProjectCovers>
+        {narrow && historyRail ? <dialog className="pc-history-drawer" aria-label="历史对话" ref={historyDrawer}
+          onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+          {historyRail}
+        </dialog> : historyRail}
       </div>
       {side && project && <ResearchAssistant target={side} project={project} close={() => setAssistant(undefined)} ask={ask}
         navigate={navigate} openHistory={() => show("history")} notices={notices.filter(n => unread.has(n.id))} markRead={markNoticesRead} />}
