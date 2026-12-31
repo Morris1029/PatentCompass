@@ -64,6 +64,18 @@ const project = { id: "project", dataset_version_id: "dataset", scope: { confirm
 const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node, ...nodes(node.props.children)] : [];
 const text = node => Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : typeof node === "string" ? node : "";
 
+test("inherited results keep project-level analysis actions while explicit research uses its main conversation", async () => {
+  const research = { ...project, research_id: "r", main_conversation_id: "main", current_analysis_id: "a" };
+  for (const scopeTarget of [project, research]) {
+    query("tab=layout"); response(null);
+    const tree = nodes(Workbench({ project: research, scopeTarget, navigate() {} }));
+    assert.ok(reads.some(path => path?.includes("analysis_id=a&research_id=r")));
+    await tree.find(node => node.type === "button" && text(node) === "生成布局计划").props.onClick();
+    assert.equal(requests[0].path, scopeTarget === project ? "/api/projects/project/conversations" : "/api/conversations/main/messages");
+    assert.equal((requests[0].body.initial_message || requests[0].body).research_id, scopeTarget.research_id);
+  }
+});
+
 for (const tab of ["tab=layout", "tab=analysis&analysis=opportunity"]) {
   for (const analysis of [null, { analysis_id: "statistics", data: { status: "unavailable", reason: "尚未执行语义路线分析" } },
     { analysis_id: "empty", data: { status: "ready", data: { items: [] } } }]) {

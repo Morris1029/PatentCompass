@@ -25,7 +25,9 @@ function directionLabel(title: string) {
   return label || title;
 }
 
-export default function Workbench({ project, navigate, overviewArt, ask }: { project: Json; navigate: Navigate; overviewArt?: ReactNode; ask?: (conversationId: string | null) => void }) {
+export default function Workbench({ project, scopeTarget = project, navigate, overviewArt, ask }: {
+  project: Json; scopeTarget?: Json; navigate: Navigate; overviewArt?: ReactNode; ask?: (conversationId: string | null) => void;
+}) {
   const params = useSearchParams(); const perspective = params.get("analysis") || "technology";
   const tab = params.get("tab") === "analysis" && perspective === "opportunity" ? "layout" : params.get("tab") || "overview";
   const analysisId = params.get("analysis_id") || project.current_analysis_id; const suffix = `${analysisId ? `&analysis_id=${analysisId}` : ""}${project.research_id ? `&research_id=${project.research_id}` : ""}`;
@@ -100,9 +102,9 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
         submission.current = undefined;
         return;
       }
-      const task = await startAnalysisConversation({ ...project, id: project.id, conversation_id: params.get("conversation") }, semantic, submission.current.key, post);
+      const task = await startAnalysisConversation({ ...scopeTarget, id: project.id, conversation_id: params.get("conversation") }, semantic, submission.current.key, post);
       track(project.id, task.run_id); await refresh();
-      navigate({ view: "chat", conversation: task.conversation_id, research: project.research_id || null, message: task.message_id || null, version: null, diff: null, anchor: null, analysis_id: null, patent: null, chart_id: null });
+      navigate({ view: "chat", conversation: task.conversation_id, research: scopeTarget.research_id || null, message: task.message_id || null, version: null, diff: null, anchor: null, analysis_id: null, patent: null, chart_id: null });
       submission.current = undefined;
     }
     catch (e) { setRunError(e); } finally { if (submission.current) submission.current.busy = false; setWorking(false); }
@@ -112,7 +114,9 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
   const scopeConfirmed = !!project.scope?.application_count;
   const strategyView = tab === "layout";
   const alternate = choices.find(c => c.id !== analysisId && c.result_version !== null && c.plan_count > 0);
-  const strategyEmpty = <Empty title="当前结果还没有布局计划">
+  const projectOnly = !analysisId && !project.research_id && project.current_research_id;
+  const emptyAnalysisTitle = projectOnly ? "项目范围尚未关联分析成果" : "研究结果尚未生成";
+  const strategyEmpty = <Empty title={projectOnly ? "项目范围尚未关联布局计划" : "当前结果还没有布局计划"}>
     {!project.dataset_version_id ? <button className="btn secondary" onClick={() => navigate({ tab: "data" })}>选择专利数据</button> : <>
       <p>根据研究目标和当前专利生成阶段任务。</p>
       {alternate && <button className="btn secondary" onClick={() => navigate({ analysis_id: alternate.id })}>
@@ -134,7 +138,7 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
     catch (e) { setRunError(e); } finally { setCorrecting(false); }
   };
   if (["search", "topic", "evolution", "subjects"].includes(tab)) {
-    return <Explorer project={project} ask={ask} tab={tab} navigate={navigate} />;
+    return <Explorer project={project} scopeTarget={scopeTarget} ask={ask} tab={tab} navigate={navigate} />;
   }
   return <section className={tab==="overview"?"pc pc-work workbench-view":"pc pc-work"} aria-label="分析工作台">
     <div id={`panel-${tab}`} className="workbench-panel" aria-label={tab === "scope" ? "范围与目标" : tab === "data" ? "数据与范围" : tab === "layout" ? "布局计划" : tab === "analysis" ? "态势分析" : "研究概览"}>
@@ -143,7 +147,7 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
         {!scopeConfirmed && <p className="notice">研究范围待确定。发起研究后，助手将先检索专利，供你确认清单。<button className="text-button" onClick={() => navigate({ tab: "scope" })}>完善范围 →</button></p>}
         {analysisId && analysisId !== project.current_analysis_id && <p className="pc-note">正在查看其他版本。切换查看不会更改研究采用的结果或报告。新任务按当前研究范围执行{history?.scope_application_count != null ? "（" + history.scope_application_count + " 件）" : ""}。</p>}
         {analysis?.snapshot_status === "stale" && <p className="notice">当前分析基于历史范围或数据版本；修改后的项目条件需要重新计算。历史成果仍可查看。</p>}
-        {!analysis ? error ? <button className="text-button" onClick={() => refresh()}>重新读取研究成果</button> : <p className="notice" role="status">正在读取研究成果…</p> : !analysis.analysis_id ? <Empty title="研究结果尚未生成"><p>在对话中明确研究目标，完成数据准备后开展分析。</p><div className="actions"><button className="btn primary" onClick={continueConversation}>继续研究对话</button><button className="btn secondary" onClick={() => navigate({ tab: "data" })}>准备专题数据</button></div></Empty> : wrapper?.status === "unavailable" ? <Empty title="研究概览暂不可用"><p>{wrapper.reason}</p></Empty> : <>
+        {!analysis ? error ? <button className="text-button" onClick={() => refresh()}>重新读取研究成果</button> : <p className="notice" role="status">正在读取研究成果…</p> : !analysis.analysis_id ? <Empty title={emptyAnalysisTitle}><p>在对话中明确研究目标，完成数据准备后开展分析。</p><div className="actions"><button className="btn primary" onClick={continueConversation}>继续研究对话</button><button className="btn secondary" onClick={() => navigate({ tab: "data" })}>准备专题数据</button></div></Empty> : wrapper?.status === "unavailable" ? <Empty title="研究概览暂不可用"><p>{wrapper.reason}</p></Empty> : <>
           {(data?.findings?.length || data?.risks?.length || data?.actions?.length) > 0 && <details className="pc-box study-notes">
             <summary>主要发现、风险与建议行动</summary>
             <Coverage value={data?.coverage || data?.semantic_coverage || data?.semantic} />
@@ -202,7 +206,7 @@ export default function Workbench({ project, navigate, overviewArt, ask }: { pro
         {analysis?.snapshot_status === "stale" && <p className="notice">当前分析基于历史范围或数据版本；修改后的项目条件需要重新计算。历史成果仍可查看。</p>}
         <ErrorNotice error={error || runError || correctionTaskError} />
         {tab === "analysis" && <nav className="workbench-analysis-tabs workspace-nav" aria-label="分析视角">{perspectives.map(([value, label]) => <button key={value} className={perspective === value ? "active" : ""} onClick={() => navigate({ analysis: value })}>{label}</button>)}</nav>}
-        {isLoading ? <p role="status">正在核对分析版本与样本范围…</p> : error&&!analysis ? null : !analysis?.analysis_id ? strategyView ? strategyEmpty : <Empty title="研究结果尚未生成">{project.dataset_version_id ? <p>点击“生成态势分析”或在对话中发起分析。</p> : <button className="btn secondary" onClick={() => navigate({ tab: "data" })}>选择专利数据</button>}</Empty> : <>
+        {isLoading ? <p role="status">正在核对分析版本与样本范围…</p> : error&&!analysis ? null : !analysis?.analysis_id ? strategyView ? strategyEmpty : <Empty title={emptyAnalysisTitle}>{project.dataset_version_id ? <p>点击“生成态势分析”或在对话中发起分析。</p> : <button className="btn secondary" onClick={() => navigate({ tab: "data" })}>选择专利数据</button>}</Empty> : <>
           {wrapper?.status === "unavailable" ? strategyView ? strategyEmpty : <Empty title="此分析视角暂不可用"><p>{wrapper.reason}</p></Empty> : <>
             {strategyView ? !selectedPlan ? strategyEmpty : <div className="wb-plan">
               <nav className="wb-directions" aria-label="候选方向"><span>候选方向</span>

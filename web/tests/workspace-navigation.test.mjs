@@ -20,7 +20,15 @@ const apiUrl = moduleUrl(`
   export const deleteCalls = [];
   export function configureFailure(value) { failure = value; deleteCalls.length = 0; }
   export function useApi(path) {
-    const data = path?.includes("research-versions/") ? { id: "research", number: 1, context: {} }
+    const published = { report_id: "report", current_research_id: "adopted", current_report_version_id: "report-v1",
+      dataset_version_id: "data", scope_version_id: "scope" };
+    const data = path === "/api/projects/example" ? { ...published, id: "example", current_analysis_id: null }
+      : path === "/api/projects/independent" ? { ...published, id: "independent", current_analysis_id: "own-result" }
+      : path === "/api/projects/changed" ? { ...published, id: "changed", scope_version_id: "new-scope" }
+      : path === "/api/projects/rebound" ? { ...published, id: "rebound", dataset_version_id: "new-data" }
+      : path === "/api/research-versions/adopted" ? { id: "adopted", number: 1, current_revision_id: "report-v1",
+          context: { dataset_version_id: "data", scope_version_id: "scope", current_analysis_id: "published-result" } }
+      : path?.includes("research-versions/") ? { id: path.split("/").at(-1), number: 2, context: { current_analysis_id: "old-result" } }
       : path === "/api/projects/project/conversations?limit=200" ? { items: [
           { id: "current", project_id: "project", title: "喷淋技术", created_at: new Date().toISOString() },
           { id: "older", project_id: "project", title: "干燥路径", created_at: "2020-01-01T00:00:00Z" },
@@ -181,14 +189,78 @@ test("top navigation preserves an explicitly linked historical analysis within t
   assert.equal(query.get("research"), null);
 });
 
-test("ordinary workbench and new chat keep project scope even after a report was published", () => {
-  for (const query of ["project=project&view=workbench&tab=overview", "project=project&view=chat"]) {
+const workbench = query => {
+  configure("view=workbench&" + query);
+  resetHooks();
+  return nodes(renderWorkspace()).find(node => node.props.overviewArt);
+};
+
+test("result views inherit the adopted research only if the project lacks its own analysis", () => {
+  for (const tab of ["overview", "analysis", "layout", "topic", "evolution", "subjects"]) {
+    const { project, scopeTarget } = workbench("project=example&tab=" + tab).props;
+    assert.equal(project.research_id, "adopted");
+    assert.equal(scopeTarget.research_id, undefined);
+    assert.equal(project.current_analysis_id, "published-result");
+    assert.equal(project.current_report_version_id, "report-v1");
+    assert.equal(destinations.length, 0);
+  }
+  const own = workbench("project=independent&tab=overview").props.project;
+  assert.equal(own.current_analysis_id, "own-result");
+  assert.equal(own.research_id, undefined);
+  const explicit = workbench("project=independent&tab=analysis&research=older").props.project;
+  assert.equal(explicit.research_id, "older");
+  assert.equal(explicit.current_analysis_id, "old-result");
+  assert.equal(workbench("project=example&tab=topic&research=adopted").props.scopeTarget.research_id, "adopted");
+});
+
+test("project edits, project mode, linked snapshots and new conversations keep project scope", () => {
+  for (const target of ["tab=scope", "tab=data", "tab=search", "tab=layout&scope=project", "tab=overview&analysis_id=old",
+      "tab=topic&set=tmp", "tab=subjects&classId=custom", "tab=evolution&job=task", "tab=topic&exploratory=1"]) {
+    assert.equal(workbench("project=example&" + target).props.project.research_id, undefined, target);
+  }
+  for (const query of ["project=example&view=chat", "project=example&view=chat&research=adopted"]) {
     configure(query);
     resetHooks();
     const tree = nodes(renderWorkspace());
     assert.ok(tree.some(node => node.props.className === "pc-scope" && text(node).includes("项目范围 · 待确定")));
-    assert.ok(tree.some(node => node.props.project?.id === "project" && node.props.project.current_research_id === "research"
-      && !node.props.project.research_id && (node.props.overviewArt || node.props.conversationId === null)));
+    assert.ok(tree.some(node => node.props.project?.id === "example" && node.props.project.current_research_id === "adopted"
+      && !node.props.project.research_id && node.props.conversationId === null));
+  }
+});
+
+test("different scope or dataset requires an explicit choice and identifies the research", () => {
+  for (const id of ["changed", "rebound"]) {
+    assert.equal(workbench("project=" + id).props.project.research_id, undefined);
+    const notice = nodes(renderWorkspace()).find(node => node.props.className === "pc-scope-difference");
+    nodes(notice).find(node => node.type === "button").props.onClick();
+    const query = new URL(destinations[0], "http://localhost").searchParams;
+    assert.equal(query.get("research"), "adopted");
+    assert.equal(workbench("project=" + id + "&research=adopted").props.project.current_analysis_id, "published-result");
+    assert.ok(nodes(renderWorkspace()).some(node => text(node) === "返回项目范围"));
+  }
+});
+
+test("switching research resets stale links and returning to project stays explicit", () => {
+  workbench("project=example&tab=topic&research=older&conversation=c&analysis_id=a&classId=c&set=s&group=g&version=v&job=j&searchDataset=d");
+  const select = () => nodes(renderWorkspace()).find(node => node.props.onSelect && node.props.project).props.onSelect;
+  select()("adopted");
+  const query = new URL(destinations[0], "http://localhost").searchParams;
+  assert.deepEqual(Object.fromEntries(query), { view: "workbench", project: "example", tab: "topic", research: "adopted" });
+  workbench("project=example&tab=analysis");
+  select()(null);
+  const back = new URL(destinations[0], "http://localhost").searchParams;
+  assert.equal(back.get("scope"), "project");
+  assert.equal(back.get("research"), null);
+  assert.equal(clickSection(back.toString(), "布局计划").get("scope"), "project");
+  assert.equal(clickSection(back.toString(), "导航报告").get("scope"), null);
+});
+
+test("following an analysis or classification link preserves its inherited research", () => {
+  for (const link of [{tab: "topic", classId: "source"}, {tab: "layout", analysis_id: "published-result"}]) {
+    workbench("project=example").props.navigate(link);
+    const query = new URL(destinations[0], "http://localhost").searchParams;
+    assert.equal(query.get("research"), "adopted");
+    assert.equal(query.get("tab"), link.tab);
   }
 });
 
@@ -219,10 +291,12 @@ test("the header opens the active research report without stale comparison or co
   for (const key of ["conversation", "version", "diff"]) assert.equal(query.get(key), null);
 });
 
-test("the promoted report entry retains the original adopted-report navigation", () => {
+test("the report navigation follows the viewed research and still opens the adopted report from project mode", () => {
   const query = clickSection("project=project&view=workbench&research=older-research&version=revision&diff=previous", "导航报告");
   assert.equal(query.get("view"), "report");
-  for (const key of ["research", "version", "diff"]) assert.equal(query.get(key), null);
+  assert.equal(query.get("research"), "older-research");
+  for (const key of ["version", "diff"]) assert.equal(query.get(key), null);
+  assert.equal(clickSection("project=example&view=workbench&scope=project", "导航报告").get("research"), null);
 });
 
 test("asking about a report keeps the reader mounted and opens the referenced research thread", () => {

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUpRight, Check, ChevronLeft, ChevronRight, FileText, Plus, Search } from "lucide-react";
+import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Database, FileText, Plus, Search } from "lucide-react";
 import { Json } from "@/lib/api";
 import { Empty } from "./shared";
 import { ProjectArt } from "./project-art";
@@ -45,7 +45,11 @@ export default function ProjectLibrary({ items, reports, navigate, create, actio
           <ProjectArt id={item.id} name={item.name} /><strong>{item.name}</strong>
         </button>
         <div className="library-project-footer">
-          <span>{item.current_analysis_id ? <><Check size={14} /> 已有分析</> : item.dataset_version_id ? "已选数据" : "待选数据"}</span>
+          <span className={item.current_report_version_id || item.current_analysis_id ? "library-has-result" : undefined}>
+            {item.current_report_version_id ? <><FileText size={14} />已生成报告</>
+              : item.current_analysis_id ? <><Check size={15} />已有分析</>
+              : item.dataset_version_id ? <><Database size={14} />已选数据</> : "待选数据"}
+          </span>
           <button className="library-compose" title="在项目内开始新对话" onClick={() => navigate({ project: item.id, view: "chat", conversation: null })}>新对话</button>
           {actions(item)}
         </div>

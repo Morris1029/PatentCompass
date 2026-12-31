@@ -91,14 +91,14 @@ const { requests, writes, reset: resetApi, setResearchVersion, setPending } = aw
 const destinations = [];
 const nodes = node => Array.isArray(node) ? node.flatMap(nodes) : node?.props ? [node,...nodes(node.props.children)] : [];
 const text = node => Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : typeof node==="string"||typeof node==="number" ? String(node) : "";
-function render(query,tab="search",fresh=true,researchVersion="version",effects=false,pending=false){
+function render(query,tab="search",fresh=true,researchVersion="version",effects=false,pending=false,scopeTarget){
   if(fresh){resetHooks();resetApi();destinations.length=0;}
   if(effects)enableEffects();
   setResearchVersion(researchVersion);
   setPending(pending);
   configure(query);
   beginRender();
-  const tree=nodes(Explorer({project:{id:"project",research_id:"research",scope:{status:pending?"pending":"selection"},scope_version_id:"scope",dataset_version_id:researchVersion,revision:7},tab,navigate:change=>destinations.push(change)}));
+  const tree=nodes(Explorer({project:{id:"project",research_id:"research",scope:{status:pending?"pending":"selection"},scope_version_id:"scope",dataset_version_id:researchVersion,revision:7},scopeTarget,tab,navigate:change=>destinations.push(change)}));
   if(effects)flushEffects();
   return tree;
 }
@@ -196,6 +196,22 @@ test("a temporary chart reads the complete frozen collection but keeps formal ac
   assert.ok(tree.some(n=>n.type==="p"&&text(n).includes("探索性统计 · 60 件")));
   assert.ok(button(tree,/语义分类/).props.disabled);
   assert.ok(button(tree,/加入报告/).props.disabled);
+});
+
+test("scope selection, preview and confirmation share the project or explicit research target",async()=>{
+  for(const target of [{id:"project",revision:4},{id:"project",research_id:"research",revision:7}]){
+    const view=(fresh=false)=>render("searchScope=dataset","search",fresh,"version",false,false,target);
+    select(view(true),1);
+    button(view(),/^设为研究范围$/).props.onClick();
+    await setImmediate();
+    const confirmation=view();
+    assert.ok(confirmation.some(node=>text(node).includes(target.research_id?"更新本研究范围":"更新项目研究范围")));
+    button(confirmation,/^确认更新$/).props.onClick();
+    await setImmediate();
+    assert.equal(writes.length,3);
+    for(const call of writes) assert.equal(call.body.research_id,target.research_id);
+    for(const call of writes.slice(1)) assert.equal(call.body.expected_revision,target.revision);
+  }
 });
 
 test("adopting a selection previews and confirms using the same snapshot",async()=>{

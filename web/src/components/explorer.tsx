@@ -20,8 +20,8 @@ const empty: Applicant[] = [];
 const format = (n: number) => n.toLocaleString("zh-CN");
 type Correction = {application_id:string; dimension:Dimension; theme_ids:string[]};
 type Action = { kind: "classify" | "correct" | "report"; rows: Applicant[]; label: string; corrections?: Correction[]; version?:string; whole?:boolean };
-type ScopeAction = { operation: "add" | "replace" | "new"; selection_id: string; expected_scope_version_id:string; expected_revision?:number; preview:Json; confirm_all?:boolean };
-type Props = {project: Json; tab: string; navigate: Navigate; ask?: (conversationId: string | null) => void};
+type ScopeAction = { operation: "add" | "replace" | "new"; selection_id: string; research_id?: string; expected_scope_version_id:string; expected_revision?:number; preview:Json; confirm_all?:boolean };
+type Props = {project: Json; scopeTarget?: Json; tab: string; navigate: Navigate; ask?: (conversationId: string | null) => void};
 type Library = {id: string; name: string; total: number; indexed: number; start: string; end: string; source?:string; license?:string; default?:boolean};
 const pageSize = 25;
 const fieldLabels = {applicant:"申请人", ipc:"IPC 分类号", application_number:"申请号", publication_number:"公开号", start:"起始申请年", end:"截止申请年"};
@@ -36,7 +36,7 @@ function Libraries({items, choose}: {items: Library[]; choose: (item:Library)=>v
     </div>)}</section>;
 }
 
-export default function Explorer({project, tab, navigate, ask: openChat}: Props) {
+export default function Explorer({project, scopeTarget = project, tab, navigate, ask: openChat}: Props) {
   const params = useSearchParams();
   const [pending, setPending] = useState<URLSearchParams>();
   const query = pending || params, selection = query.get("set"), analysis = query.get("classId"), job = query.get("job");
@@ -183,9 +183,9 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   }
   const source = {version:data?.version,scope:data?.scope,research_id:project.research_id,analysis_id:data?.analysis_id};
   const fromOverview = query.get("sourceTab") === "overview";
-  const freeze = (members:Applicant[],name:string,whole=false) => whole&&selection
+  const freeze = (members:Applicant[],name:string,whole=false,target=project) => whole&&selection
     ? Promise.resolve({id:selection,count:resultCount}) : post(base+"/explore",{
-    ...source,parent:selection,search_scope:selection?"selection":browseScope,
+    ...source,research_id:target.research_id,parent:selection,search_scope:selection?"selection":browseScope,
     ...(whole?{}:{ids:members.map(d=>d.id)}),label:name.slice(0,300),
     chart: !whole && selection && name===label && (within||tab!=="search") ? {
       tab:fromOverview ? (year ? "evolution" : "topic") : within ? query.get("sourceTab") || "evolution" : tab,dimension:dim,group:selected?.key||"*",year,
@@ -247,9 +247,9 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   }
   function adopt(members:Applicant[],name:string,operation:ScopeAction["operation"],whole=false) {
     void run(async valid=>{
-      const fixed=await freeze(members,name,whole);
+      const fixed=await freeze(members,name,whole,scopeTarget);
       if(!valid())return;
-      const request={selection_id:fixed.id,research_id:project.research_id,expected_scope_version_id:data?.scope,expected_revision:project.revision,operation};
+      const request={selection_id:fixed.id,research_id:scopeTarget.research_id,expected_scope_version_id:data?.scope,expected_revision:scopeTarget.revision,operation};
       const preview=await post(base+"/explore/scope",{...request,preview:true});
       if(valid())setScopeAction({...request,preview});
     });
@@ -257,7 +257,7 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
   function confirmScope(change:ScopeAction){
     void run(async valid=>{
       const result=await post(base+"/explore/scope",{
-        selection_id:change.selection_id,research_id:project.research_id,expected_scope_version_id:change.expected_scope_version_id,
+        selection_id:change.selection_id,research_id:change.research_id,expected_scope_version_id:change.expected_scope_version_id,
         expected_revision:change.expected_revision,operation:change.operation,confirmed:true,confirm_all:!!change.confirm_all,
       });
       if(!valid())return;
@@ -519,7 +519,7 @@ export default function Explorer({project, tab, navigate, ask: openChat}: Props)
     </>}
     {scopeAction&&<Modal title={scopeAction.operation==="new"?"创建新研究":scopeAction.operation==="add"?"加入研究范围":"设为研究范围"} close={()=>setScopeAction(undefined)}>
       <div className="pc-confirm">
-        <p>本次选定 {format(scopeAction.preview.count)} 件申请，{scopeAction.operation==="new"?"用于独立研究":project.research_id?"更新本研究范围":"更新项目研究范围"}。</p>
+        <p>本次选定 {format(scopeAction.preview.count)} 件申请，{scopeAction.operation==="new"?"用于独立研究":scopeAction.research_id?"更新本研究范围":"更新项目研究范围"}。</p>
         {scopeAction.preview.cross_dataset&&<p>当前研究数据 {researchVersion?.name||scopeAction.preview.previous_version||"未绑定"} → 新研究数据 {libraries?.items.find(v=>v.id===scopeAction.preview.new_version)?.name||scopeAction.preview.new_version}</p>}
         <div className="pc-scope-change"><div><small>当前研究范围</small><strong>{scopeAction.preview.previous_count ? format(scopeAction.preview.previous_count)+" 件":"待确定"}</strong></div>
           <span>→</span><div><small>{scopeAction.operation==="new"?"新研究范围":"更新后的研究范围"}</small><strong>{format(scopeAction.preview.new_count)} 件</strong></div></div>

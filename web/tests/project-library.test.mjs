@@ -40,6 +40,18 @@ const cards = tree => tree.filter(node => node.props.className === "library-proj
 const reportCards = tree => tree.filter(node => node.type.name === "ReportCard");
 const search = (tree, value) => tree.find(node => node.type === "input").props.onChange({ target: { value } });
 
+test("project cards show the furthest completed stage, including a report with research-only analysis", () => {
+  resetHooks();
+  const items = [
+    {}, { dataset_version_id: "db" }, { dataset_version_id: "db", current_analysis_id: "a" },
+    { dataset_version_id: "db", current_analysis_id: null, current_report_version_id: "report" },
+    { dataset_version_id: "db", current_analysis_id: "a", current_report_version_id: "report" },
+  ].map((item, index) => ({ ...projects[index], current_report_version_id: null, ...item }));
+  const tree = render({ items });
+  assert.deepEqual(tree.filter(node => node.props.className === "library-project-footer").map(node => text(node.props.children[0])),
+    ["待选数据", "已选数据", "已有分析", "已生成报告", "已生成报告"]);
+});
+
 test("project pages stay at twelve items, support navigation, and reset for search", () => {
   resetHooks();
   let tree = render();

@@ -12,7 +12,7 @@ import Chat from "./chat";
 import Workbench from "./workbench";
 import Report from "./report";
 import WorkspaceIcon from "./workspace-icon";
-import { ArrowLeft, BookOpen, ChartNoAxesColumn, ChartSpline, ChevronDown, Database, Files, FileText, Folder, FolderOpen, Folders,
+import { ArrowLeft, BookOpen, ChartNoAxesColumn, ChartSpline, Check, ChevronDown, Database, Files, FileText, Folder, FolderOpen, Folders,
   Globe, History, Layers, LayoutDashboard, Maximize2, Menu, MessagesSquare, Network, PanelLeft, PanelRight, Plus, Search, X } from "lucide-react";
 import { CompassMark, ProjectArt, ProjectCovers } from "./project-art";
 import type { CoverProject } from "@/lib/project-covers";
@@ -54,6 +54,62 @@ function ProjectMenu({ project, onDelete }: { project: Json; onDelete: (project:
     if (event.key === "Tab") { event.preventDefault(); setPosition(null); trigger.current?.focus(); }
     if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) { event.preventDefault(); menu.current?.querySelector<HTMLButtonElement>("button")?.focus(); }
   }}><p title={project.name}>{project.name}</p><button role="menuitem" onClick={() => { setPosition(null); onDelete(project); }}><WorkspaceIcon name="trash" size={17} />删除项目</button></div>, document.body)}</>;
+}
+
+function scopeLabel(scope?: Json) {
+  return scope?.application_count ? `范围 V${scope.number} · ${scope.application_count.toLocaleString("zh-CN")} 件` : "范围待确定";
+}
+
+function ResearchSwitcher({ project, research, selected, onSelect }: {
+  project: Json; research?: Json; selected?: string; onSelect: (id: string | null) => void;
+}) {
+  const menu = useRef<HTMLDetailsElement>(null);
+  const [open, setOpen] = useState(false);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const cursor = cursors.at(-1);
+  const { data, error, mutate: retry } = useApi<Page>(open
+    ? `/api/reports/${project.report_id}/research-versions${cursor ? "?cursor=" + encodeURIComponent(cursor) : ""}` : null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (menu.current && !menu.current.contains(event.target as Node)) menu.current.open = false;
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open]);
+  const close = () => {
+    if (menu.current) { menu.current.open = false; menu.current.querySelector("summary")?.focus(); }
+  };
+  const choose = (id: string | null) => { close(); onSelect(id); };
+  const label = research?.number ? `研究 V${research.number}` : research?.status === "draft" ? "草稿研究" : selected ? "研究版本" : "项目范围";
+  return <details ref={menu} className="pc-research-switch" onToggle={event => {
+    setOpen(event.currentTarget.open);
+    if (!event.currentTarget.open) setCursors([]);
+  }} onKeyDown={event => { if (event.key === "Escape") close(); }}
+    onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}>
+    <summary aria-label={`切换研究版本，正在查看${label}`} title="切换研究版本">{label}<ChevronDown size={14} /></summary>
+    {open && <div className="pc-research-menu">
+      <strong>研究版本</strong><small>切换版本不会替换项目已采用的报告。</small>
+      <div className="pc-research-options">
+        {data?.items.map(item => <button key={item.id} title={item.title} aria-current={item.id === selected ? "true" : undefined}
+          onClick={() => choose(item.id)}>
+          <span>研究 V{item.number}<small>{item.id === project.current_research_id ? "当前采用" : "历史研究"}</small></span>
+          <small>{scopeLabel(item.context?.scope)}{item.title && ` · ${item.title}`}</small>
+          {item.id === selected && <Check size={17} />}
+        </button>)}
+        {!data && (error ? <button className="text-button" onClick={() => retry()}>读取失败，点击重试</button> : <p>正在读取研究版本…</p>)}
+        {data && !data.items.length && <p>暂无已发布的研究版本</p>}
+      </div>
+      {(cursor || data?.next_cursor) && <div className="pc-research-pages">
+        {cursor && <button onClick={() => setCursors(cursors.slice(0, -1))}>上一页</button>}
+        {data?.next_cursor && <button onClick={() => setCursors([...cursors, data.next_cursor!])}>下一页</button>}
+      </div>}
+      <button aria-current={!selected ? "true" : undefined} onClick={() => choose(null)}>
+        <span>{selected ? "返回项目范围" : "项目范围"}</span><small>{scopeLabel(project.scope)}</small>
+        {!selected && <Check size={17} />}
+      </button>
+    </div>}
+  </details>;
 }
 
 function RecentHome({ projects, navigate, library, markRead }: {
@@ -173,13 +229,25 @@ export default function Workspace() {
   const { data: conversation, error: conversationError } = useApi(conversationId ? `/api/conversations/${conversationId}` : null);
   const { data: noticeFeed, error: noticeError } = useApi<ConversationNoticeFeed>("/api/conversation-notifications", noticeInterval);
   const { data: selectedRevision } = useReportVersion(project?.report_id, view === "report" ? query.get("version") : null);
-  const researchId = view === "chat" ? (conversationId ? conversation?.research_id : undefined)
+  const currentTab = query.get("tab") || "overview";
+  const requestedResearch = view === "chat" ? (conversationId ? conversation?.research_id : undefined)
     : view === "report" ? selectedRevision?.research_id || query.get("research") || project?.current_research_id
     : query.get("research") || undefined;
-  const { data: research, error: researchError } = useApi(researchId ? `/api/research-versions/${researchId}` : null);
+  // Only result pages may inherit the adopted research. Project edits and linked snapshots keep their own scope.
+  const autoResearch = view === "workbench" && !requestedResearch && !project?.current_analysis_id && query.get("scope") !== "project"
+    && ["overview", "analysis", "layout", "topic", "evolution", "subjects"].includes(currentTab)
+    && !["analysis_id", "classId", "set", "job", "exploratory"].some(key => query.get(key))
+    ? project?.current_research_id : undefined;
+  const lookupId = requestedResearch || autoResearch;
+  const { data: loadedResearch, error: researchError } = useApi(lookupId ? `/api/research-versions/${lookupId}` : null);
+  const researchContext = loadedResearch?.context;
+  const differentDataset = project && researchContext && researchContext.dataset_version_id !== project.dataset_version_id;
+  const differentScope = project && researchContext && (differentDataset || researchContext.scope_version_id !== project.scope_version_id);
+  const researchId = requestedResearch || (researchContext?.current_analysis_id && !differentScope ? autoResearch : undefined);
+  const research = researchId ? loadedResearch : undefined;
   const context = research?.context || (conversation?.research_id === researchId ? conversation?.context : undefined);
   const scopedProject = project && withResearchContext(project, research || (conversation?.research_id === researchId ? conversation?.research : undefined), context);
-  const contextLoading = (!!conversationId && !conversation) || (!!researchId && !context);
+  const contextLoading = (!!conversationId && !conversation) || (!!researchId && !context) || (!!autoResearch && !loadedResearch && !researchError);
   const collapsed = useStore(s => s.collapsed); const collapse = useStore(s => s.collapse);
   const historyCollapsed = useStore(s => s.historyCollapsed);
   const toggleHistory = useStore(s => s.toggleHistory);
@@ -262,13 +330,17 @@ export default function Workspace() {
   }, [mobile]);
   const navigate: Navigate = changes => {
     const next = new URLSearchParams(managementQuery(query.toString(), { management: null }));
+    if (changes.project !== undefined || changes.research || (changes.view && changes.view !== "workbench")) next.delete("scope");
+    const changingResearch = changes.scope !== undefined || (changes.research !== undefined && changes.research !== query.get("research"));
+    if (autoResearch && researchId && !changingResearch && changes.project === undefined && !changes.view &&
+        (changes.analysis_id || changes.classId || changes.set || changes.job)) next.set("research", researchId);
     if (changes.project !== undefined && changes.project !== projectId) {
       for (const key of ["conversation", "research", "message", "version", "diff", "anchor", "analysis_id", "patent", "chart_id", "tab", "analysis"]) next.delete(key);
     }
     if (changes.conversation !== undefined && changes.conversation !== conversationId) { next.delete("message"); if (changes.research === undefined) next.delete("research"); }
-    if (changes.research !== undefined && changes.research !== query.get("research")) for (const key of ["version", "diff", "anchor", "message", "analysis_id", "patent", "chart_id", "analysis"]) next.delete(key);
+    if (changingResearch) for (const key of ["version", "diff", "anchor", "message", "analysis_id", "patent", "chart_id", "analysis"]) next.delete(key);
     if (changes.view !== undefined && changes.view !== view) { next.delete("message"); next.delete("anchor"); }
-    if ((changes.project !== undefined && changes.project !== projectId) || (changes.research !== undefined && changes.research !== query.get("research")) ||
+    if ((changes.project !== undefined && changes.project !== projectId) || changingResearch ||
         (changes.tab && !["search", "topic", "evolution", "subjects"].includes(changes.tab))) {
       for (const key of ["set", "classId", "dim", "group", "year", "within", "pg", "job", "focusId", "sourceTab", "searchScope", "searchDataset", "exploratory"]) next.delete(key);
     }
@@ -298,6 +370,7 @@ export default function Workspace() {
     try { const result = await post("/api/projects", { name: name.trim(), scope: {} }); await refresh("/api/projects?limit=200"); setCreating(false); setName(""); navigate({ project: result.id, conversation: null, view: "chat", version: null, anchor: null }); }
     catch (e) { setError(e); } finally { setBusy(false); }
   };
+  const switchResearch = (id: string | null) => navigate({ research: id, scope: id ? null : "project", conversation: null });
   const draft = () => navigate({ conversation: null, research: null, message: null, view: "chat", version: null, diff: null, anchor: null });
   const requestDelete = (item: Json) => { deleteKey.current = crypto.randomUUID(); setDeleteTarget(item); setDeleteError(undefined); };
   const deleteProject = async () => {
@@ -314,7 +387,7 @@ export default function Workspace() {
   };
   const openSection = (tab: string) => {
     if(tab==="search"){
-      navigate({view:"workbench",research:researchId||null,tab,analysis:null,analysis_id:null,version:null,diff:null,
+      navigate({view:"workbench",research:requestedResearch||null,tab,analysis:null,analysis_id:null,version:null,diff:null,
         set:null,classId:null,dim:null,group:null,year:null,within:null,pg:null,job:null,focusId:null,sourceTab:null,searchScope:"dataset",searchDataset:null,exploratory:null});
       return;
     }
@@ -331,7 +404,6 @@ export default function Workspace() {
     else if (["topic", "evolution", "subjects"].includes(tab)) navigate({ tab, within: null, pg: null, focusId: null, ...resetGroup });
     else navigate({ tab });
   };
-  const currentTab = query.get("tab") || "overview";
   const items = projects?.items || [];
   const [panel, setPanel] = useState<"search" | "history">();
   const [filter, setFilter] = useState("");
@@ -478,7 +550,7 @@ export default function Workspace() {
           </div>)}
           <button className="pc-nav" title="导航报告" aria-label="导航报告" disabled={!project}
             aria-current={!management && view === "report" ? "page" : undefined}
-            onClick={() => navigate({ view: "report", research: null, version: null, diff: null, anchor: null, message: null })}>
+            onClick={() => navigate({ view: "report", research: view === "workbench" ? researchId || null : null, conversation: null, version: null, diff: null, anchor: null, message: null })}>
             <FileText size={19} /><span>导航报告</span>
           </button>
         </>}
@@ -505,7 +577,9 @@ export default function Workspace() {
                 <button onClick={() => library()}><Folders size={17} />全部项目</button>
               </div>
             </details>
-            {research?.number && <span className="pc-version">研究 V{research.number}</span>}
+            {view === "workbench" && project?.report_id && (project.current_research_id || researchId)
+              ? <ResearchSwitcher key={project.report_id} project={project} research={research} selected={researchId} onSelect={switchResearch} />
+              : research?.number && <span className="pc-version">研究 V{research.number}</span>}
             <span className="pc-spacer" />
             {!contextLoading && project && <span className="pc-version" title={datasetId ? [database?.name, datasetId].filter(Boolean).join(" · ") : undefined}>
               {database ? `检索库 ${database.total.toLocaleString("zh-CN")} 件` : datasetId ? "检索库 " + String(datasetId).slice(0, 8) : "待选检索库"}
@@ -516,7 +590,7 @@ export default function Workspace() {
                 <FileText size={16} /><span>查看报告</span>
               </button>}
               <button className="pc-scope" title="范围与目标" disabled={!project || contextLoading} onClick={() => openSection("scope")}>
-              <Database size={16} />{researchId ? "本研究范围" : "项目范围"} · {contextLoading || !project ? "读取中" :
+              <Database size={16} />{requestedResearch ? "本研究范围" : "项目范围"} · {contextLoading || !project ? "读取中" :
                 scope?.application_count ? `V${scope.number} · ${scope.status === "all" ? "全库 " : ""}${scope.application_count.toLocaleString("zh-CN")} 件` : "待确定"}
             </button>
             {view === "chat" ? narrow && <button className="pc-history-trigger" aria-label="展开对话历史" title="展开对话历史" aria-haspopup="dialog"
@@ -526,6 +600,11 @@ export default function Workspace() {
           </>}
         </header>
         <ErrorNotice error={projectsError || projectError || conversationError || (view !== "report" && researchError) || threadError} />
+        {view === "workbench" && differentScope && loadedResearch?.number && <div className="pc-scope-difference">
+          <span>{researchId ? "正在查看" : "已采用的"}研究 V{loadedResearch.number}（{scopeLabel(researchContext.scope)}）与当前项目（{scopeLabel(project.scope)}）的{differentDataset ? "数据版本" : "研究范围"}不同。</span>
+          {researchId ? <button onClick={() => switchResearch(null)}>返回项目范围</button>
+            : <button onClick={() => switchResearch(loadedResearch.id)}>查看研究 V{loadedResearch.number} 成果</button>}
+        </div>}
         <ProjectCovers projects={items}>
           {view === "projects" || view === "reports" ? <ProjectLibrary key={view} items={items} reports={view === "reports"} navigate={navigate}
             create={() => setCreating(true)} actions={item => <ProjectMenu project={item} onDelete={requestDelete} />} />
@@ -534,6 +613,7 @@ export default function Workspace() {
             : view === "report" ? project ? <Report key={project.id} project={project} navigate={navigate} ask={ask} /> : <Empty title="先创建或选择一个项目" />
             : contextLoading ? <Empty title={conversationError || researchError ? "无法读取研究上下文" : "正在读取研究上下文"}>{(conversationError || researchError) && <button className="text-button" onClick={() => refresh()}>重试</button>}</Empty>
             : view === "workbench" ? scopedProject ? <Workbench key={`${project.id}:${researchId || "project"}`} project={scopedProject}
+              scopeTarget={requestedResearch ? scopedProject : project}
               overviewArt={<ProjectArt id={project.id} name={project.name} />} ask={ask} navigate={navigate} /> : <Empty title="先创建或选择一个项目" />
             : !project ? <RecentHome projects={items} navigate={navigate} library={library} markRead={markNoticesRead} />
             : <Chat key={`${project.id}:${conversationId || "draft"}`} project={scopedProject} conversationId={conversationId} conversation={conversation}
