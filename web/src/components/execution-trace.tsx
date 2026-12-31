@@ -1,35 +1,78 @@
 "use client";
+import { Check, ChevronDown } from "lucide-react";
+import type { ReactNode } from "react";
+import type { Json } from "@/lib/api";
 import type { MessageStream } from "@/lib/message-stream";
+import { activityLabels, searchDetail, toolLabels, type TurnProgress } from "@/lib/turn-progress";
 import MessageMarkdown from "./message-markdown";
 import "./execution-trace.css";
 
-const labels: Record<string, string> = {
-  load_agent_skill: "加载研究技能", read_agent_reference: "读取研究方法", prepare_agent_action: "确认本轮任务与范围",
-  get_agent_context: "读取项目上下文", list_datasets: "查看可用数据", search_patents: "检索本地专利",
-  search_materials: "检索项目资料", search_web_sources: "检索联网资料", read_web_source: "读取来源原文",
-  get_patent: "核对专利原文", get_evidence: "读取原文证据", read_analysis: "读取分析结果", compute_statistics: "计算样本统计",
-  start_agent_task: "执行研究任务", get_run: "核对任务结果", get_run_events: "读取执行记录",
-  start_semantic_analysis: "开始语义分析", get_semantic_batch: "读取分析批次", submit_semantic_batch: "保存批次分析",
-  get_semantic_taxonomy: "读取技术标签", submit_semantic_taxonomy: "保存技术分类", finish_semantic_analysis: "完成语义分析",
-  start_report_draft: "建立报告草稿", submit_report_outline: "保存报告大纲", get_report_section: "读取章节依据",
-  submit_report_section: "保存报告章节", finish_report_draft: "发布完整报告", get_report_version: "核对报告版本",
-  generate_report_image: "生成报告插画", save_research_strategy: "保存研究路线", retry_run: "恢复执行任务",
-  finish_execution: "完成执行核对",
-};
+function Progress({ current, failed }: { current: TurnProgress; failed: boolean }) {
+  const { title, detail, count, total, unit } = current;
+  if (!title) return null;
+  const dotted = <>{title}{!failed && <span className="turn-dots" aria-hidden="true"><i /><i /><i /></span>}</>;
+  if (current.compact) return <p className="turn-hint" role="status">{dotted}</p>;
+  return <div className={`turn-progress${failed ? " failed" : ""}`} role="status">
+    <div><strong>{dotted}</strong>{count != null && <small>{current.prefix} <b>{count}</b>{!!total && ` / ${total}`} {unit}</small>}</div>
+    {detail && <p>{detail}</p>}
+    {count != null && !!total && <progress max={total} value={count} aria-label={title} />}
+  </div>;
+}
 
-export default function ExecutionTrace({ stream, waiting, phase, status }: { stream: MessageStream; waiting: boolean; phase?: string; status?: string }) {
+export default function ExecutionTrace({ stream, status, current, adopted, activities, analysisLink, expanded }: {
+  stream: MessageStream; status: string; current: TurnProgress; adopted?: Json; activities: Json[];
+  analysisLink: (item: Json) => ReactNode; expanded: boolean;
+}) {
   const entries = [
     ...(stream.segments || []).filter(segment => segment.content && (segment.channel === "execution" ||
       (!segment.channel && ["phase_completed", "revised", "interrupted"].includes(segment.status))))
       .map(segment => ({ key: segment.stream_id, seq: segment.start_seq || segment.seq, segment, tool: undefined })),
     ...(stream.tools || []).map(tool => ({ key: tool.call_id, seq: tool.start_seq, tool, segment: undefined })),
   ].sort((a, b) => a.seq - b.seq);
-  if (!entries.length && phase !== "executing") return null;
-  const tools = stream.tools || [], active = tools.findLast(tool => tool.status === "running");
-  const completed = tools.filter(tool => tool.status === "succeeded").length;
-  const current = waiting ? "等待确认" : status === "failed" ? "执行未完成" : status === "cancelled" ? "已停止" :
-    ["answering", "completed"].includes(phase || "") || status === "succeeded" ? "执行结束" : active ? labels[active.name] || "正在执行" : "正在准备本轮任务";
-  return <details className="execution-trace" data-output-channel="execution"><summary>执行链路 · {current}{tools.length > 0 && ` · 已完成 ${completed}/${tools.length} 步`}</summary><ol>{entries.map(entry => <li key={entry.key}>
-    {entry.segment ? <div className="execution-phase"><span className="small muted">{entry.segment.status === "revised" ? "阶段说明 · 结果待继续校验" : entry.segment.status === "interrupted" ? "阶段说明 · 中断前已接收" : "阶段说明"}</span><MessageMarkdown content={entry.segment.content} /></div> : entry.tool && <div className={`execution-tool ${entry.tool.status}`}><span aria-hidden="true">{entry.tool.status === "succeeded" ? "✓" : entry.tool.status === "failed" ? "!" : "·"}</span><span>{labels[entry.tool.name] || "执行研究工具"}</span><span className="small muted">{entry.tool.status === "succeeded" ? "已完成" : entry.tool.status === "failed" ? "未完成" : waiting ? "等待确认" : "执行中"}</span></div>}
-  </li>)}</ol></details>;
+  const done = status === "succeeded", waiting = status === "waiting_input";
+  const closed = done || waiting || status === "cancelled";
+  const rows = activities.filter(item => !current.activityId || item.id !== current.activityId);
+  const scope = adopted && `${adopted.research_id ? "独立研究" : "项目"}范围 V${adopted.number} · ${adopted.full_dataset ? "全库 " : ""}${adopted.new_count.toLocaleString("zh-CN")} 件`;
+  const phase = entries.at(-1)?.segment;
+  const live = !closed && status === "running" && phase?.status === "streaming" && phase;
+  const lastTool = entries.at(-1)?.tool;
+  const recent = !closed && !rows.length && lastTool?.status === "succeeded" && lastTool;
+  const history = adopted || rows.length || entries.length;
+  return <>
+    <Progress current={current} failed={status === "failed"} />
+    {live && <div className="execution-phase" data-output-channel="execution"><MessageMarkdown content={live.content} /></div>}
+    {!!history && <details className="turn-history" key={closed ? "closed" : "active"} open={!closed || expanded} data-output-channel="execution">
+      <summary>{done && <Check size={15} aria-hidden />}{closed ? "研究过程" : "研究记录"}{closed && scope && <span>{scope}</span>}<ChevronDown size={14} aria-hidden /></summary>
+      <div className="turn-timeline">
+        {scope && <div className="turn-action succeeded"><span className="turn-action-mark" aria-hidden="true">✓</span>
+          <div className="turn-action-copy">已采用{scope}{adopted?.dataset_name && <p className="turn-action-detail">{adopted.dataset_name}</p>}</div>
+        </div>}
+        {rows.map(item => {
+          const search = item.kind.startsWith("search_") && searchDetail(item);
+          const count = item.count_kind === "ranked_candidates" ? `排序候选 ${item.matched_count} 条 · 返回 ${item.returned_count} 条`
+            : item.matched_count != null ? `命中 ${item.matched_count} 条` : "";
+          const success = item.status === "succeeded";
+          return <div className={`turn-action ${item.status}`} key={item.id}>
+            <span className="turn-action-mark" aria-hidden="true">{success ? "✓" : item.status === "failed" ? "!" : "·"}</span>
+            <div className="turn-action-copy">{activityLabels[item.kind] || "研究任务"}
+              {success ? count && <small>{count}</small> : item.status === "failed" ? "失败" : item.status === "cancelled" ? "已停止" : waiting ? " · 等待确认" : " · 执行中"}
+              {search && <p className="turn-action-detail">{search}</p>}
+            </div>
+            {!done && success && analysisLink(item)}
+          </div>;
+        })}
+        {recent && <div className="turn-action succeeded"><span className="turn-action-mark" aria-hidden="true">✓</span>{toolLabels[recent.name] || "执行研究工具"}</div>}
+      </div>
+      {!!entries.length && <details className="execution-trace"><summary>执行明细 · {entries.length} 条记录<ChevronDown size={14} aria-hidden /></summary>
+        <ol>{entries.map(entry => <li key={entry.key}>
+          {entry.segment ? <div className="execution-phase"><span className="small muted">{entry.segment.status === "revised" ? "阶段说明 · 结果待继续校验" : entry.segment.status === "interrupted" ? "阶段说明 · 中断前已接收" : "阶段说明"}</span><MessageMarkdown content={entry.segment.content} /></div>
+            : entry.tool && <div className={`execution-tool ${entry.tool.status}`}>
+              <span aria-hidden="true">{entry.tool.status === "succeeded" ? "✓" : entry.tool.status === "failed" ? "!" : "·"}</span>
+              <span>{toolLabels[entry.tool.name] || "执行研究工具"}</span>
+              <span className="small muted">{entry.tool.status === "succeeded" ? "已完成" : entry.tool.status === "failed" ? "未完成" : waiting ? "等待确认" : status === "cancelled" ? "已停止" : status === "failed" || done ? "未收到结果" : "执行中"}</span>
+            </div>}
+        </li>)}</ol>
+      </details>}
+    </details>}
+  </>;
 }

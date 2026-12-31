@@ -2,7 +2,7 @@
 import { patentCitation } from "@/lib/patent-citation";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { ArrowUp, Bot, ChevronDown, ChevronRight, Database, Drone, Folder, Plus, RefreshCw, SlidersHorizontal, Sprout, Sun, Utensils } from "lucide-react";
+import { ArrowUp, Bot, ChevronDown, ChevronRight, Database, Drone, Folder, Plus, SlidersHorizontal, Sprout, Sun, Utensils } from "lucide-react";
 import { CompassMark, ProjectArt, Wave } from "./project-art";
 import { api, ApiError, Json, Page, post, refresh, statusLabel, useApi } from "@/lib/api";
 import { researchLabel } from "@/lib/research";
@@ -54,6 +54,7 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
   const setAttachments = (update: Attachment[] | ((current: Attachment[]) => Attachment[])) => { const current = useStore.getState().drafts[key]?.attachments || EMPTY_ATTACHMENTS; const next = typeof update === "function" ? update(current) : update; const changed = current.map(item => item.materialId || item.localId).join() !== next.map(item => item.materialId || item.localId).join(); setDraft(key, { attachments: next, ...(changed ? { submissionKey: undefined } : {}) }); };
   const fileCache = useRef<Map<string, File>>(new Map());
   const [busy, setBusy] = useState(false); const [error, setError] = useState<unknown>();
+  const [turnLabel, setTurnLabel] = useState("");
   const operation = useRef(false);
   const mounted = useRef(true);
   const versionRequest = useRef<{ signature: string; idempotencyKey: string } | undefined>(undefined);
@@ -276,7 +277,11 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
   const replyActions = (reply?: Json) => reply?.content && <AnswerActions content={reply.content}
     versions={versions?.versions.some(option => option.reply_id === reply.id && option.message_id === versions.message_id) ? versions : undefined}
     busy={blocked} reanswer={() => answerOperation()} select={messageId => answerOperation(undefined, messageId)} />;
-  const composer = <form className="agent-composer" onSubmit={send} aria-busy={busy}>
+  const focusedRun = versions?.active_run_id || latest?.run_id;
+  const sendDisabled = blocked || (!!conversationId && !versions) || attachments.some(item => item.status !== "ready") || (!draft?.content?.trim() && !attachments.length && !patents.length);
+  const status = busy ? "正在发送消息" : turnLabel;
+  const spinning = !!status && status !== "等你确认";
+  const composer = <form className="agent-composer" onSubmit={send} aria-busy={spinning}>
       <div className="composer-context">
       {!!project?.scope?.application_count && !conversation?.research?.current_revision_id && !conversation?.research?.current_version_id && !project?.current_report_version_id && !project.active_runs?.some((run:Json)=>run.id===latest?.run_id) && !draft?.content && !draft?.selection && !draft?.reference && !patents.length && !attachments.length && !blocked &&
         <div className="composer-attachments">{["完成语义分类","生成态势分析","生成布局计划","生成完整导航报告"].map(command=>
@@ -324,14 +329,14 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
             view: "workbench", tab: "scope", research: conversation?.research_id || project?.research_id || null, message: null, version: null, diff: null, anchor: null,
           })}><SlidersHorizontal aria-hidden size={16} />研究范围</button>}
         </div>
-        <button type="submit" className="composer-send" aria-label={busy ? "正在发送消息" : "发送消息"}
-          title={busy ? "正在发送消息" : "发送消息 · Enter"}
-          disabled={blocked || (!!conversationId && !versions) || attachments.some(item => item.status !== "ready") || (!draft?.content?.trim() && !attachments.length && !patents.length)}>
-          {busy ? <RefreshCw className="composer-spinner" aria-hidden size={18} /> : <ArrowUp aria-hidden size={22} />}
+        {status && <span role="status" className={home ? "visually-hidden" : "composer-status"}>{status}</span>}
+        <button type="submit" className="composer-send" disabled={sendDisabled}
+          aria-label={spinning && sendDisabled ? status : "发送消息"} title={spinning && sendDisabled ? status : "发送消息 · Enter"}>
+          {spinning && <span className="composer-spinner" aria-hidden="true" />}
+          {(!spinning || !sendDisabled) && <ArrowUp aria-hidden size={22} />}
         </button>
       </div>
       <input ref={fileInput} type="file" accept=".doc,.docx" multiple hidden onChange={e => selectFiles(e.target.files)} />
-      {busy && <span className="visually-hidden" role="status">正在发送消息</span>}
     </form>;
   if (home) return <section ref={chat} className="home-workbench chat-home" aria-label="新建研究">
     <div className="chat-landing">
@@ -413,10 +418,10 @@ export default function Chat({ project, projects, companion = false, onLibrary, 
             }}>改写并重发</button>}
         </div> : replyActions(message)}
         {!message.run_id && (message.cards || []).filter((card: Json) => card.type !== "task").map((card: Json, i: number) => <div className="artifact-card" key={card.id || i}><strong>{card.report_version_id ? `导航报告${card.research_number ? ` · ${researchLabel(card)}` : ""}` : card.title || card.summary || (card.analysis_id ? "研究分析已完成" : card.chart_version_id ? "图表新版本" : "研究成果")}</strong><p className="small muted">{card.description}</p><div className="actions">{card.type === "forward" && card.conversation_id && <button className="text-button" onClick={() => navigate({ view: "chat", conversation: card.conversation_id, research: card.research_id || null, message: card.message_id || null, version: null, diff: null, anchor: null })}>前往报告主对话 →</button>}{(card.report_version_id || card.version_id) && <button className="text-button" onClick={() => navigate({ view: "report", research: card.research_id || null, version: card.report_version_id || card.version_id, diff: card.parent_id || "parent", anchor: card.block_id || null, message: null })}>查看改动 →</button>}{card.analysis_id && <AnalysisLink item={card} researchId={project?.research_id} navigate={navigate} />}</div></div>)}
-        {message.role !== "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" hasReply navigate={navigate} artifacts={message.cards || []} isAnswerVersion={versions?.active_run_id === message.run_id} />}
-      </div></article>{message.role === "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" navigate={navigate} historical={message.id !== latest?.id} reply={replies.get(message.run_id)} artifacts={replies.get(message.run_id)?.cards || []} replyExtras={<>{citations(replies.get(message.run_id))}{replyActions(replies.get(message.run_id))}</>} targetMessageId={target} isAnswerVersion={versions?.active_run_id === message.run_id} />}</Fragment>)}
+        {message.role !== "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" onProgress={focusedRun === message.run_id ? setTurnLabel : undefined} hasReply navigate={navigate} artifacts={message.cards || []} isAnswerVersion={versions?.active_run_id === message.run_id} />}
+      </div></article>{message.role === "user" && taskOwners.get(message.run_id) === message.id && <TaskCard id={message.run_id} project={project} presentation="chat" onProgress={focusedRun === message.run_id ? setTurnLabel : undefined} navigate={navigate} historical={message.id !== latest?.id} reply={replies.get(message.run_id)} artifacts={replies.get(message.run_id)?.cards || []} replyExtras={<>{citations(replies.get(message.run_id))}{replyActions(replies.get(message.run_id))}</>} targetMessageId={target} isAnswerVersion={versions?.active_run_id === message.run_id} />}</Fragment>)}
       {versions?.active_run_id && !taskOwners.has(versions.active_run_id) && <TaskCard key={versions.active_run_id} id={versions.active_run_id}
-        project={project} presentation="chat" isAnswerVersion />}
+        project={project} presentation="chat" onProgress={setTurnLabel} isAnswerVersion />}
       {versions?.failed_run && !versions.active_run_id && <p role="status" className="notice"
         data-run-id={versions.failed_run.run_id} data-run-status="failed">重新回答未完成：{versions.failed_run.message}</p>}
     </div>}

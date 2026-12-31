@@ -154,19 +154,15 @@ button:disabled { cursor: default; opacity: .6; }
 .streaming-reply { color: var(--ink); margin-bottom: 16px; }
 .streaming-indicator { display: inline-block; margin-top: 10px; font-size: 11px; color: var(--muted); }
 .streaming-indicator::before { content: ""; display: inline-block; width: 5px; height: 5px; margin-right: 7px; border-radius: 50%; background: var(--accent); }
-.turn-process { padding: 11px 15px; border-left: 2px solid #d7e9e3; background: #f9fbfa; border-radius: 0 8px 8px 0; margin: 12px 0; }
-.turn-process-label { color: #71877d; font-size: 11px; margin-bottom: 8px; }
 .turn-action-copy { flex: 1; min-width: 0; }
 .turn-action-detail { margin-top: 3px; color: #7b8f95; font-size: 11px; overflow-wrap: anywhere; }
-.turn-action-detail progress { display: block; width: min(320px, 100%); height: 5px; margin-top: 7px; accent-color: var(--accent); }
 .report-result-card { display: flex; align-items: flex-start; gap: 15px; width: 100%; margin: 16px 0 8px; padding: 19px 21px; border: 1px solid #bbd9cf; border-radius: 12px; background: #f0f8f4; color: var(--ink); text-align: left; transition: border-color .15s ease, background .15s ease; }
 .report-result-card:hover { border-color: #76b2a3; background: #eaf5ef; }
-.report-result-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.report-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .report-result-icon { display: grid; place-items: center; flex: 0 0 auto; width: 43px; height: 47px; border: 1px solid #d1e6dc; border-radius: 8px; background: #fff; color: #4c8472; }
 .report-result-copy { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .report-result-copy strong { font-size: 15px; font-weight: 650; }
 .report-result-copy > span { font-size: 12px; color: #6a8579; overflow-wrap: anywhere; }
-.report-result-copy > .report-result-link { color: var(--accent); font-weight: 600; margin-top: 3px; }
 .scope-editor { margin: 16px 0 5px; color: var(--ink); }
 .scope-editor-caption { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 7px; font-size: 12px; }
 .scope-editor-caption > span { color: var(--muted); font-size: 11px; }

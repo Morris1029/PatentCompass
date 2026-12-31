@@ -1,9 +1,52 @@
-.execution-trace { margin: 0 0 18px; padding: 10px 14px; border-left: 2px solid #c9dfda; color: #496d72; }
-.execution-trace > summary { cursor: pointer; font-size: 13px; color: #637f80; }
-.execution-trace > ol { list-style: none; padding: 8px 0 0; margin: 0; max-height: 480px; overflow-y: auto; }
+.turn-progress { margin-bottom: 15px; padding: 16px 20px; background: #f3f9f7; border-left: 3px solid #219688; border-radius: 4px 14px 14px 4px; }
+.turn-progress.failed { background: #fff6f3; border-color: #c26348; }
+.turn-progress.failed strong { color: #973b2b; }
+.turn-progress > div { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 15px; }
+.turn-progress strong { font-size: 17px; font-weight: 600; color: var(--ink); }
+.turn-progress small { font-size: 13px; color: #586c6f; font-variant-numeric: tabular-nums; }
+.turn-progress b { color: #006f61; font-size: 15px; }
+.turn-progress p { margin-top: 4px; font-size: 14px; color: #4d6767; }
+.turn-progress progress { display: block; width: 100%; border: 0; height: 5px; margin-top: 13px; border-radius: 6px; background: #dcebe6; overflow: hidden; }
+.turn-progress progress::-webkit-progress-bar { background: #dcebe6; }
+.turn-progress progress::-webkit-progress-value { background: #138e7e; border-radius: 6px; }
+.turn-progress progress::-moz-progress-bar { background: #138e7e; }
+.turn-hint { font-size: 14px; color: #506b6c; margin: 3px 0 10px; }
+.turn-dots { display: inline-flex; gap: 4px; margin-left: 9px; vertical-align: middle; }
+.turn-dots i { height: 4px; width: 4px; background: var(--accent); border-radius: 50%; animation: turn-pulse 1s ease-in-out infinite alternate; }
+.turn-dots i:nth-child(2) { animation-delay: .25s; }
+.turn-dots i:nth-child(3) { animation-delay: .5s; }
+@keyframes turn-pulse { from { opacity: .18; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .turn-dots i { animation: none; } }
+.turn-history { margin: 5px 0 13px; border-top: 0; }
+.turn-history summary { display: flex; width: fit-content; max-width: 100%; align-items: center; gap: 7px; color: #536d70; font-size: 13px; cursor: pointer; list-style: none; padding: 3px 0; }
+.turn-history summary::-webkit-details-marker { display: none; }
+.turn-history summary svg { flex: none; color: var(--accent); }
+.turn-history summary span { padding-left: 10px; margin-left: 3px; border-left: 1px solid #ccd9d7; }
+.turn-history summary:hover { color: var(--accent); }
+.turn-history details:not([open]) > summary svg, .turn-history:not([open]) > summary svg:last-child { transform: rotate(-90deg); }
+.turn-timeline .turn-action { position: relative; align-items: baseline; gap: 4px 11px; margin: 0; padding: 7px 0; font-size: 14px; color: #3e5659; }
+.turn-timeline .turn-action:not(:last-child)::before { content: ""; position: absolute; top: 24px; bottom: -8px; left: 9px; border-left: 1px solid #d5e6e2; }
+.turn-timeline .turn-action-mark { position: relative; flex-basis: 19px; text-align: center; font-size: 12px; line-height: 19px; border-radius: 50%; background: #e3f3ee; box-shadow: 0 0 0 3px white; }
+.turn-timeline .turn-action.failed .turn-action-mark { background: #ffebe5; }
+.turn-action-copy small { color: #586c6f; font-size: 13px; margin-left: 13px; }
+.turn-timeline .turn-action-detail { color: #5d7375; font-size: 12px; }
+.turn-timeline .text-button { font-size: 13px; }
+.execution-trace { margin: 4px 0 0 30px; border-top: 0; }
+.execution-trace > summary { font-size: 12.5px; }
+.execution-trace > ol { list-style: none; padding: 12px 15px; margin: 6px 0; border-radius: 10px; background: #f7faf9; max-height: 380px; overflow-y: auto; }
 .execution-trace li + li { margin-top: 10px; }
 .execution-tool { display: flex; gap: 9px; align-items: baseline; font-size: 13px; }
 .execution-tool > :last-child { margin-left: auto; white-space: nowrap; }
 .execution-tool.succeeded > :first-child { color: var(--accent); }
 .execution-phase .message-markdown { font-size: 13px; line-height: 1.8; }
 .execution-phase .message-markdown p { margin: 5px 0; }
+@container chat (max-width: 570px) {
+  .turn-progress { padding: 13px 14px; }
+  .turn-progress > div { flex-direction: column; }
+  .turn-progress strong { font-size: 16px; }
+  .turn-progress p, .turn-timeline .turn-action { font-size: 13px; }
+  .turn-history summary { font-size: 12px; gap: 5px; }
+  .turn-action-copy small { display: block; margin-left: 0; }
+  .turn-timeline .text-button { font-size: 12px; }
+  .execution-trace { margin-left: 18px; }
+}

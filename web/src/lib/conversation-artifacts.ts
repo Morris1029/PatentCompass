@@ -39,5 +39,12 @@ export function conversationArtifacts(activities: Artifact[], cards: Artifact[])
     }
   }
   const downloads = [...new Set<string>(fallback.filter(card => card.file_id && !files.has(card.file_id)).map(card => card.file_id))];
-  return { actions, fallback, reports: [...reports.values()], downloads };
+  // A single turn can publish multiple revisions or export an older one.
+  const reportFiles = new Map<string, string[]>();
+  const separateFiles = new Set([...files, ...downloads]);
+  for (const { file_id, report_version_id } of [...actions, ...cards]) {
+    if (!reports.has(report_version_id) || !separateFiles.delete(file_id)) continue;
+    reportFiles.set(report_version_id, [...(reportFiles.get(report_version_id) || []), file_id]);
+  }
+  return { actions, fallback, reports: [...reports.values()], downloads, reportFiles, separateFiles: [...separateFiles] };
 }

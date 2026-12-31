@@ -1,4 +1,5 @@
 "use client";
+import { FileText } from "lucide-react";
 import { patentCitation } from "@/lib/patent-citation";
 import { useEffect, useId, useRef, useState } from "react";
 import { api, describe, Json, post, refresh, statusLabel, terminal, useApi } from "@/lib/api";
@@ -7,6 +8,7 @@ import { answerSegment, EMPTY_MESSAGE_STREAM, MessageStream, updateMessageStream
 import { researchAssignmentChoice, researchLabel, requiresReportBlocks, withResearchContext, type ResearchAssignment } from "@/lib/research";
 import MessageMarkdown from "./message-markdown";
 import { CompassMark } from "./project-art";
+import { turnProgress } from "@/lib/turn-progress";
 import ExecutionTrace from "./execution-trace";
 import ScopeEditor from "./scope-editor";
 import ScopeProposal from "./scope-proposal";
@@ -43,11 +45,23 @@ export function DataTable({ rows, headings }: { rows: React.ReactNode[][]; headi
 export function AssistantMark() {
   return <span className="assistant-avatar" aria-hidden="true"><CompassMark size={23} /></span>;
 }
-function ReportResultCard({ report, navigate }: { report: Json; navigate?: Navigate }) {
+function ReportResultCard({ report, navigate, downloads }: { report: Json; navigate?: Navigate; downloads: React.ReactNode }) {
   const initial = report.is_initial === true || (report.is_initial === undefined && !report.parent_id);
   const summaryLabels: Record<string, string> = { title: "标题", added: "新增内容", removed: "移除内容", modified: "正文修改", order: "顺序调整", layout: "页面排版" };
   const summary = Object.entries(report.change_summary || {}).filter(([, count]) => Number(count) > 0).map(([kind, count]) => `${summaryLabels[kind] || "内容"} ${count} 处`).join(" · ");
-  return <button type="button" className="report-result-card" onClick={() => navigate?.({ view: "report", research: report.research_id || null, version: report.report_version_id, diff: report.parent_id || null, anchor: null, message: null })}><span className="report-result-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M7 3h7l4 4v14H6V3h1Zm7 0v5h4M9 12h6m-6 4h6" strokeLinecap="round" strokeLinejoin="round" /></svg></span><span className="report-result-copy"><strong>报告{report.research_number ? ` ${researchLabel(report)}` : ""} · {initial ? "新增报告" : report.change_count !== undefined ? `改动 ${report.change_count} 处` : "修改已保存"}</strong><span>{initial ? "报告已保存，可打开阅读全文。" : summary || "打开报告，查看本次改动与原文对照。"}</span><span className="report-result-link">{initial ? "打开报告" : "查看改动"} →</span></span></button>;
+  const version = report.number ? `第 ${report.number} 版` : "新增报告";
+  return <div className="report-result-card">
+    <span className="report-result-icon" aria-hidden="true"><FileText size={23} strokeWidth={1.5} /></span>
+    <span className="report-result-copy">
+      <strong>导航报告 · {initial ? version : report.change_count !== undefined ? `改动 ${report.change_count} 处` : "修改已保存"}</strong>
+      <span>{report.research_number ? `研究 ${researchLabel(report)} · ` : ""}{initial ? "报告已保存，可打开阅读全文。" : summary || "打开报告，查看本次改动与原文对照。"}</span>
+    </span>
+    <button type="button" className="report-open" onClick={() => navigate?.({ view: "report", research: report.research_id || null,
+      version: report.report_version_id, diff: report.parent_id || null, anchor: null, message: null })}>
+      {initial ? "打开报告" : "查看改动"} →
+    </button>
+    {downloads}
+  </div>;
 }
 function resultPaths(run?: Json, project?: Json) {
   const paths = ["/api/projects?limit=200", "/api/conversation-notifications", "/api/management/runs"];
@@ -63,7 +77,7 @@ function resultPaths(run?: Json, project?: Json) {
   return paths;
 }
 
-export function TaskCard({ id: initialId, project, onResult, kinds, presentation, hasReply, navigate, artifacts = [], reply, replyExtras, targetMessageId, isAnswerVersion = false, historical = false }: { id: string; project?: Json; onResult?: (result: Json) => void; kinds?: string[]; presentation?: "chat"; hasReply?: boolean; navigate?: Navigate; artifacts?: Json[]; reply?: Json; replyExtras?: React.ReactNode; targetMessageId?: string | null; isAnswerVersion?: boolean; historical?: boolean }) {
+export function TaskCard({ id: initialId, project, onResult, onProgress, kinds, presentation, hasReply, navigate, artifacts = [], reply, replyExtras, targetMessageId, isAnswerVersion = false, historical = false }: { id: string; project?: Json; onResult?: (result: Json) => void; onProgress?: (status: string) => void; kinds?: string[]; presentation?: "chat"; hasReply?: boolean; navigate?: Navigate; artifacts?: Json[]; reply?: Json; replyExtras?: React.ReactNode; targetMessageId?: string | null; isAnswerVersion?: boolean; historical?: boolean }) {
   const [id, setId] = useState(initialId);
   useEffect(() => { setId(initialId); }, [initialId]);
   const [expanded, setExpanded] = useState(false);
@@ -152,18 +166,32 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
     finally { setActionBusy(false); }
   };
   const chat = presentation === "chat";
-  const wrap = (content: React.ReactNode) => chat && !hasReply ? <article id={reply ? `message-${reply.id}` : undefined} tabIndex={targetMessageId === reply?.id ? -1 : undefined} data-message-id={reply?.id} className={`conversation-message assistant turn-pending${targetMessageId === reply?.id ? " is-targeted" : ""}`}><AssistantMark /><div className="assistant-content"><section className="turn-activity" aria-live="polite" data-run-id={id} data-run-status={run?.status}>{content}</section></div></article> : <section className={chat ? "turn-activity" : "task-card"} aria-live="polite" data-run-id={id} data-run-status={run?.status}>{content}</section>;
-  const downloads = (ids: string[]) => ids.map(fileId => <a key={fileId} className="text-button" href={`/api/files/${encodeURIComponent(fileId)}`}>下载 Word ↓</a>);
-  if (!run && reply) return wrap(<>{archived ? <button className="text-button history-trace" onClick={() => setExpanded(true)}>查看执行明细</button> : <ExecutionTrace stream={stream} waiting={false} status="succeeded" />}<div className="streaming-reply" data-output-channel="answer"><MessageMarkdown content={reply.content || ""} /></div>{downloads(conversationArtifacts([], artifacts).downloads)}{replyExtras}<ErrorNotice error={runError} /></>);
+  const formal = answerSegment(stream);
+  const answer = reply?.content || formal?.content || "";
+  const current = chat && run ? turnProgress(run, stream.tools || [], events, !!answer) : { label: "" };
+  const progressLabel = !run && !runError && !reply && !hasReply ? "回复中" : current.label;
+  useEffect(() => {
+    if (!onProgress) return;
+    onProgress(progressLabel);
+    return () => onProgress("");
+  }, [onProgress, progressLabel]);
+  const stop = chat && run && !terminal(run.status) && run.status !== "waiting_input" &&
+    <button type="button" className="text-button turn-stop" disabled={actionBusy || run.status === "cancelling"} onClick={() => action("cancel")}>停止</button>;
+  const wrap = (content: React.ReactNode) => chat && !hasReply ? <article id={reply ? `message-${reply.id}` : undefined} tabIndex={targetMessageId === reply?.id ? -1 : undefined} data-message-id={reply?.id} className={`conversation-message assistant turn-pending${targetMessageId === reply?.id ? " is-targeted" : ""}`}>{stop}<AssistantMark /><div className="assistant-content"><section className="turn-activity" aria-live="polite" data-run-id={id} data-run-status={run?.status}>{content}</section></div></article> : <section className={chat ? "turn-activity" : "task-card"} aria-live="polite" data-run-id={id} data-run-status={run?.status}>{stop}{content}</section>;
+  const downloads = (ids: string[] = []) => ids.map(fileId => <a key={fileId} className="text-button turn-download" href={`/api/files/${encodeURIComponent(fileId)}`}>下载 Word ↓</a>);
+  if (!run && reply) return wrap(<>{archived ? <button className="text-button history-trace" onClick={() => setExpanded(true)}>查看执行明细</button> : null}<div className="streaming-reply" data-output-channel="answer"><MessageMarkdown content={reply.content || ""} /></div>{downloads(conversationArtifacts([], artifacts).downloads)}{replyExtras}<ErrorNotice error={runError} /></>);
   if (!run) return chat ? runError ? wrap(<ErrorNotice error={runError} />) : hasReply ? null : wrap(<p className="turn-waiting" role="status">正在回复…</p>) : runError ? <ErrorNotice error={runError} /> : <div className="task-card muted">正在读取任务…</div>;
   if (kinds && !kinds.includes(run.kind)) return null;
   if (!chat && project?.research_id && run.research_id && project.research_id !== run.research_id) return null;
   const runTitle = ({ import: "导入专利数据", parse_material: "解析项目资料", material_parse: "解析项目资料", material: "解析项目资料", analyze: "研究分析", auto: "研究任务", generate_report: "生成导航报告", revise_report: "修改报告", revise_chart: "修改图表", revise_analysis: "纠正技术分类", export: "导出 Word", chat: "研究问答", index: "建立语义索引" } as Json)[run.kind] || "后台任务";
-  const { actions: activities, fallback: fallbackArtifacts, reports: reportArtifacts, downloads: downloadIds } = conversationArtifacts(run.activities || [], artifacts);
-  const latestProgress = events.filter(event => ["analysis.progress", "semantic.progress"].includes(event.event_type)).at(-1)?.payload;
-  const formal = answerSegment(stream);
-  const answer = reply?.content || formal?.content || "";
-  const draftReply = chat && !hasReply && (answer || stream.tools?.length || stream.segments?.some(segment => segment.content) || run.phase === "executing") ? <><ExecutionTrace stream={stream} waiting={run.status === "waiting_input"} phase={run.phase} status={run.status} />{answer && <div className="streaming-reply" data-output-channel="answer" data-stream-id={formal?.stream_id}><MessageMarkdown content={answer} />{!reply && formal?.status === "streaming" && !terminal(run.status) && <span className="streaming-indicator" role="status">正在生成回答…</span>}{!reply && ["failed", "cancelled", "interrupted"].includes(formal?.status || "") && <p className="small muted" role="status">正式回答未完成，已接收内容保留。</p>}</div>}{replyExtras}</> : null;
+  const { actions: activities, fallback: fallbackArtifacts, reports: reportArtifacts, reportFiles, separateFiles } = conversationArtifacts(run.activities || [], artifacts);
+  const analysisLink = (item: Json) => !item.report_version_id && item.analysis_id && navigate &&
+    <AnalysisLink key={item.id || item.analysis_id} item={item} researchId={researchId || project?.research_id} navigate={navigate} />;
+  const draftReply = chat && !hasReply && answer ? <div className="streaming-reply" data-output-channel="answer" data-stream-id={formal?.stream_id}>
+      <MessageMarkdown content={answer} />
+      {!reply && formal?.status === "streaming" && !terminal(run.status) && <span className="streaming-indicator" role="status">正在生成回答…</span>}
+      {!reply && ["failed", "cancelled", "interrupted"].includes(formal?.status || "") && <p className="small muted" role="status">正式回答未完成，已接收内容保留。</p>}
+    </div> : null;
   const isComplete = run.status === "succeeded";
   const preview = isComplete ? completedStudyPreview(run, reply) : !terminal(run.status) && run.study_preview;
   const samples = chat && preview && <div className="study-preview">
@@ -176,26 +204,22 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
     </details>)}
   </div>;
   const adopted = run.scope_adopted;
-  const results = chat && <>{adopted && <p className="scope-preview">
-    本轮已采用{adopted.research_id ? "独立研究" : "项目"}范围 V{adopted.number} · {adopted.full_dataset ? "全库 " : ""}{adopted.new_count.toLocaleString("zh-CN")} 件 · {adopted.dataset_name}
-  </p>}{activities.length > 0 && <div className="turn-process"><p className="turn-process-label">本轮执行过程</p>{activities.map(activity => {
-    const labels: Record<string, string> = { strategy: "布局计划保存", search_patents: "专利检索", search_materials: "项目资料检索", analyze: "样本分析", generate_report: "导航报告生成", revise_report: "报告修改", revise_chart: "图表修改", export: "Word 导出" };
-    const running: Record<string, string> = { strategy: "正在保存候选方向与阶段方案", search_patents: "正在检索本地专利样本", search_materials: "正在检索项目资料", analyze: "正在分析样本", generate_report: "正在生成导航报告", revise_report: "正在修改报告", revise_chart: "正在修改图表" };
-    const label = labels[activity.kind] || "操作";
-    const count = activity.count_kind === "ranked_candidates" ? ` · 排序候选 ${activity.matched_count} 条 · 返回 ${activity.returned_count} 条` : activity.matched_count !== undefined ? ` · 命中 ${activity.matched_count} 条` : "";
-    const text = activity.status === "succeeded" ? (activity.kind.startsWith("search_") ? `${label}已完成${count}` : `${label}已完成`) : activity.status === "failed" ? `${label}失败` : activity.status === "cancelled" ? `${label}已停止` : `${running[activity.kind] || "正在执行操作"}…`;
-    const queries: string[] = Array.isArray(activity.queries) ? activity.queries : activity.query ? [activity.query] : [];
-    const searchDetails: string[] = Array.isArray(activity.details) && activity.details.length ? activity.details : queries.length ? [`检索词：${queries.join(" / ")}`] : [];
-    const progress = activity.kind === "analyze" ? { ...activity, ...latestProgress } : activity;
-    const stage = progress.phase || ({ extract: "提取技术要素", taxonomy: "归并技术主题", statistics: "计算样本统计", persist: "保存分析结果" } as Record<string, string>)[progress.stage];
-    return <div className={`turn-action ${activity.status}`} key={activity.id}><span className="turn-action-mark" aria-hidden="true">{activity.status === "succeeded" ? "✓" : activity.status === "failed" ? "!" : "·"}</span><div className="turn-action-copy"><span>{text}</span>{activity.kind.startsWith("search_") && <p className="turn-action-detail">{activity.kind === "search_patents" ? "本地专利样本" : "项目资料"}{searchDetails.length > 0 && ` · ${searchDetails.join(" · ")}`}</p>}{activity.kind === "analyze" && activity.status === "running" && (stage || progress.processed_count !== undefined || progress.completed_dimensions !== undefined) && <div className="turn-action-detail">{stage && <span>{stage} · </span>}{progress.stage === "taxonomy" && progress.completed_dimensions !== undefined ? `技术维度 ${progress.completed_dimensions} / ${progress.total_dimensions || "—"}` : progress.processed_count !== undefined ? `已处理 ${progress.processed_count} / ${progress.total_count || "—"} 条` : null}{progress.total_count > 0 && progress.processed_count !== undefined && <progress aria-label="样本分析进度" value={progress.processed_count} max={progress.total_count} />}</div>}</div>{activity.status === "succeeded" && <>
-      {!activity.report_version_id && activity.analysis_id && navigate && <AnalysisLink item={activity} researchId={researchId || project?.research_id} navigate={navigate} />}
-      {activity.file_id && <a className="text-button" href={`/api/files/${activity.file_id}`}>下载 Word ↓</a>}
-    </>}</div>;
-  })}</div>}{reportArtifacts.map(report => <ReportResultCard key={report.report_version_id} report={report} navigate={navigate} />)}{fallbackArtifacts.filter(card => !card.report_version_id).map((card, index) => <div className="turn-action succeeded" key={card.id || index}><span className="turn-action-mark" aria-hidden="true">✓</span><span>{card.title || (card.analysis_id ? "分析已完成" : card.chart_version_id ? "图表新版本已保存" : "文档已生成")}</span>{card.analysis_id && navigate && <AnalysisLink item={card} researchId={researchId || project?.research_id} navigate={navigate} />}</div>)}{downloads(downloadIds)}</>;
+  const trace = chat && <ExecutionTrace stream={stream} status={run.status} activities={activities} adopted={adopted}
+    current={current}
+    analysisLink={analysisLink} expanded={expanded} />;
+  const results = chat && <>
+    {reportArtifacts.map(report => <ReportResultCard key={report.report_version_id} report={report} navigate={navigate}
+      downloads={downloads(reportFiles.get(report.report_version_id))} />)}
+    {fallbackArtifacts.filter(card => !card.report_version_id).map((card, index) => <div className="turn-action succeeded" key={card.id || index}><span className="turn-action-mark" aria-hidden="true">✓</span><span>{card.title || (card.analysis_id ? "分析已完成" : card.chart_version_id ? "图表新版本已保存" : "文档已生成")}</span>{analysisLink(card)}</div>)}
+    {downloads(separateFiles)}
+    <div className="turn-footer">
+      {!hasReply && replyExtras}
+      {isComplete && <div className="turn-result-links">{activities.filter(item => item.status === "succeeded").map(analysisLink)}</div>}
+    </div>
+  </>;
   const forwarding = run.result?.forwarding && (typeof run.result.forwarding === "object" ? run.result.forwarding : run.result);
   const forwarded = forwarding?.conversation_id && <div className="notice"><p>本次请求已转入所属研究的主对话。</p><button className="text-button" onClick={() => navigate?.({ view: "chat", conversation: forwarding.conversation_id, research: forwarding.research_id || researchId || null, message: forwarding.message_id || null, version: null, diff: null, anchor: null })}>继续查看 →</button></div>;
-  if (run.status === "succeeded") return chat ? adopted || forwarded || activities.length || fallbackArtifacts.length || draftReply ? wrap(<>{draftReply}{samples}{forwarded}{results}</>) : null : <details className="task-card completed-task"><summary><span>{runTitle}</span><span className="status-chip succeeded">已完成</span>{run.result?.file_id && <a className="text-button" href={`/api/files/${run.result.file_id}`} onClick={event => event.stopPropagation()}>下载 Word ↓</a>}</summary><p className="small muted">结果已保存，可从报告或对应对话中打开。</p></details>;
+  if (run.status === "succeeded") return chat ? adopted || forwarded || activities.length || fallbackArtifacts.length || draftReply || stream.tools?.length || stream.segments?.some(segment => segment.content) ? wrap(<>{trace}{draftReply}{samples}{forwarded}{results}</>) : null : <details className="task-card completed-task"><summary><span>{runTitle}</span><span className="status-chip succeeded">已完成</span>{run.result?.file_id && <a className="text-button" href={`/api/files/${run.result.file_id}`} onClick={event => event.stopPropagation()}>下载 Word ↓</a>}</summary><p className="small muted">结果已保存，可从报告或对应对话中打开。</p></details>;
   const request = run.input_request;
   const assignment: ResearchAssignment | undefined = request?.research_assignment;
   const researchChoice = researchAssignmentChoice(assignment, input.research_choice);
@@ -217,28 +241,16 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
     const labels: Record<string, string> = { load_data: "读取数据", calculate_statistics: "计算样本统计", persist_analysis: "保存分析成果", scope_confirmation: "确认研究范围", plan: "识别研究要求", plan_execution: "执行研究计划", taxonomy: "归并分类体系", semantic: "提取技术要素", generate_report: "编写导航报告", persist_report: "保存报告版本", parse_material: "解析资料正文", render_charts: "渲染统计图表", build_docx: "生成 Word 文档", import: "清洗并导入数据", merge: "合并补充数据", export: "导出指定版本", full_semantic: "全量语义分析", deterministic_analysis: "计算统计分布" };
     return labels[key] || (key.includes("extract") ? "提取原文技术要素" : key.includes("classif") ? "归类并保存检查点" : key.includes("batch") ? "批次处理原文" : key.includes("embed") ? "生成语义索引" : key.includes("persist") ? "保存研究成果" : key.includes("model") || key.includes("chat") ? "调用对话模型" : key.includes("search") ? "检索原文证据" : key.includes("report") ? "处理报告内容" : key.includes("rewrite") ? "修订目标正文" : "执行研究步骤");
   };
-  const progressEvent = events.filter(event => event.event_type === "report.progress").at(-1);
-  const latest = progressEvent && progressEvent.seq > (run.event_seq || 0) ? progressEvent.payload : undefined;
-  const writing = run.report_progress?.run_id && !latest?.run_id ? run.report_progress : latest || run.report_progress;
-  const saving = writing?.phase === "saving" || writing?.phase === "publishing";
-  const progressTitle = saving
-    ? writing.next_section_title ? `正在保存「${writing.next_section_title}」` : "正在发布完整报告"
-    : writing?.title || "整理报告";
   return wrap(<>
+    {run.status !== "waiting_input" && trace}
     {draftReply}
     {samples}
-    {chat && writing && ["running", "queued", "failed"].includes(run.status) && <div className="draft-progress" role="status">
-      <span>{run.status === "failed" ? "已保留报告进度" : progressTitle}</span>
-      <progress aria-label="导航报告进度" max={writing.total_count || 1} value={writing.completed_count || 0} />
-      <small>{writing.completed_count} / {writing.total_count}{saving ? " 章已保存" : ""}</small>
-    </div>}
     {run.recovery_count > 0 && ["running", "queued"].includes(run.status) && <p className="notice" role="status">
       工作进程连续中断 {run.recovery_count} 次，{run.status === "queued" ? "等待从检查点恢复" : "正在从检查点恢复"}。连续中断 {run.recovery_limit} 次后停止自动恢复。
     </p>}
     {!chat && <div className="section-head"><strong>{runTitle}</strong><span className={`status-chip ${run.status}`}>{statusLabel[run.status] || run.status}</span></div>}
     {!chat && (run.steps || []).length > 0 && <details className="task-step-details"><summary className="small muted">{run.steps.filter((step: Json) => step.status === "succeeded").length} / {run.steps.length} 个步骤已完成 · 查看检查点</summary><ol className="task-steps">{run.steps.map((step: Json) => <li key={step.id || step.step_key}><span>{statusLabel[step.status] || step.status}</span>{stepLabel(step.step_key || step.key || "")}</li>)}</ol></details>}
     {chat && results}
-    {chat && !draftReply && !terminal(run.status) && run.status !== "waiting_input" && !activities.some(activity => activity.status === "running") && <p className="turn-waiting" role="status">{run.status === "cancelling" ? "正在停止…" : "正在回复…"}</p>}
     {chat && run.status === "cancelled" && <p className="small muted">本次操作已取消</p>}
     {!chat && !terminal(run.status) && events.filter(event => event.payload?.message || event.payload?.processed_count !== undefined).slice(-2).map(event => <p key={event.seq} className="small muted">{event.payload?.message || "全量分类进度"}{event.payload?.processed_count !== undefined ? ` · 已处理 ${event.payload.processed_count} / ${event.payload.total_count || "—"}` : ""}</p>)}
     {run.error && <p className="notice">{run.error.message || describe(run.error)}</p>}
@@ -275,7 +287,12 @@ export function TaskCard({ id: initialId, project, onResult, kinds, presentation
       <button className="btn primary" onClick={() => action("inputs", { input_request_id: request.id, expected_scope_version_id: assignment ? assignmentExpectedScope : context.scope_version_id || run.scope_version_id, values: conflicts.length ? { choices: conflicts.map(c => ({ conflict_id: c.id || c.conflict_id, choice: input[c.id || c.conflict_id] })) } : { confirmed: true, ...input, ...(assignment ? { research_choice: researchChoice, ...(researchChoice === "new" ? { block_ids: undefined } : {}) } : {}), ...((request.kind === "dataset_selection" || request.require_dataset) ? { expected_revision: context.revision, confirm_project_change: input.project_ack_revision === context.revision } : {}), ...(request.kind === "report_target" ? { base_version_id: request.base_version_id, expected_current_version_id: targetHead } : {}) } })} disabled={actionBusy || !!(assignment && !researchChoice) || conflicts.some(c => !input[c.id || c.conflict_id]) || (selectBlocks && !(input.block_ids || []).length) || ((request.kind === "dataset_selection" || request.require_dataset) && !input.dataset_version_id) || !!(datasetChanged && input.project_ack_revision !== context.revision) || !!(reportChanged && input.report_ack_id !== targetHead)}>{assignment ? researchChoice === "new" ? "确认并开始" : researchChoice === "existing" ? existingDraft ? "确认并开始" : `确认并更新 ${existingLabel}` : "请先选择研究归属" : request.kind === "execution_confirmation" ? "确认并执行" : "确认并继续"}</button>
       {(chat || assignment) && <button className="text-button turn-cancel" disabled={actionBusy} onClick={() => action("cancel")}>取消</button>}
     </div>}
-    {((!chat && !assignment && !expiredScope && request?.kind !== "scope_proposal") || run.status !== "waiting_input") && <div className="actions">{!terminal(run.status) && <button className="text-button" disabled={actionBusy || run.status === "cancelling"} onClick={() => action("cancel")}>{chat ? "停止" : "停止后续步骤"}</button>}{run.status === "failed" && !isAnswerVersion && <button className="btn secondary" disabled={actionBusy} onClick={() => action("retry")}>{chat ? "重试失败任务" : "重试"}</button>}{!chat && run.result?.file_id && <a className="btn primary" href={`/api/files/${run.result.file_id}`}>下载 Word</a>}</div>}
+    {run.status === "waiting_input" && trace}
+    {(!chat && (run.status !== "waiting_input" || (!assignment && !expiredScope && request?.kind !== "scope_proposal")) || run.status === "failed" && !isAnswerVersion) && <div className="actions">
+      {!chat && !terminal(run.status) && <button className="text-button" disabled={actionBusy || run.status === "cancelling"} onClick={() => action("cancel")}>停止后续步骤</button>}
+      {run.status === "failed" && !isAnswerVersion && <button className="btn secondary" disabled={actionBusy} onClick={() => action("retry")}>{chat ? "重试失败任务" : "重试"}</button>}
+      {!chat && run.result?.file_id && <a className="btn primary" href={`/api/files/${run.result.file_id}`}>下载 Word</a>}
+    </div>}
     <ErrorNotice error={error} />
   </>);
 }

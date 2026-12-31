@@ -76,3 +76,16 @@ test("saved analysis and strategy links target the actual workbench version", ()
   assert.equal(statistics.analysis, "technology");
   assert.equal(statistics.research, "main");
 });
+
+test("Word links stay with their own published version and unmatched exports remain accessible", () => {
+  const result = conversationArtifacts([
+    { status: "succeeded", report_version_id: "v1" },
+    { status: "succeeded", report_version_id: "v2" },
+    { status: "succeeded", report_version_id: "v2", file_id: "second" },
+    { status: "succeeded", report_version_id: "older", file_id: "other" },
+    { status: "failed", report_version_id: "v2", file_id: "failed" },
+  ], [{ report_version_id: "v1", file_id: "first" }, { report_version_id: "v2", file_id: "second" }]);
+  assert.deepEqual(result.reportFiles.get("v1"), ["first"]);
+  assert.deepEqual(result.reportFiles.get("v2"), ["second"]);
+  assert.deepEqual(result.separateFiles, ["other"]);
+});
