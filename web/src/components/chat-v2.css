@@ -6,14 +6,18 @@
 .pc-v2 .chat-intro .wave { position: absolute; width: 61%; bottom: -12px; right: -2.4%; pointer-events: none; z-index: -1; }
 .pc-v2 .chat-intro h1 { margin: 0; color: #192628; font-size: clamp(31px, 3.55cqw, 40px); line-height: 1.4; font-weight: 635; letter-spacing: -.038em; }
 .pc-v2 .chat-intro p { margin-top: 7px; font-size: 15px; line-height: 1.85; color: #68777b; }
-.pc-v2 .chat-ideas { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 19px; }
+.pc-v2 .chat-ideas { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 19px; }
 .pc-v2 .chat-ideas button, .pc-v2 .chat-recent-head button, .pc-v2 .composer-context-link {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px; font-size: 13px; line-height: 1.6; color: #455354;
   border: 1px solid #e2e7e7; padding: 7px 14px; border-radius: 24px; font-weight: 450; white-space: nowrap;
 }
 .pc-v2 :is(.chat-ideas, .agent-composer-actions, .chat-project-caption, .chat-recent-head) .lucide { stroke-width: 1.75; flex: none; }
+.pc-v2 .chat-ideas button { gap: 6px; padding-inline: 9px; }
 .pc-v2 .chat-ideas button:nth-child(1) svg { color: #358e83; }
 .pc-v2 .chat-ideas button:nth-child(2) svg { color: #647ec1; }
+.pc-v2 .chat-ideas button:nth-child(3) svg { color: #b77b2c; }
+.pc-v2 .chat-ideas button:nth-child(4) svg { color: #578452; }
+.pc-v2 .chat-ideas button:nth-child(5) svg { color: #8070af; }
 .pc-v2 .chat-ideas button:hover, .pc-v2 .composer-context-link:hover { border-color: #96c8c0; background: #eef8f5; color: var(--pc-green); }
 .pc-v2 .chat-recent-head { display: flex; align-items: center; justify-content: space-between; margin: clamp(34px, 6.3vh, 68px) 0 15px; }
 .pc-v2 .chat-recent-head h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.45; }
@@ -110,6 +114,7 @@
   .pc-v2 .chat-intro { padding-top: 24px; }
 }
 @container chat (max-width: 970px) {
+  .pc-v2 .chat-ideas { max-width: 620px; }
   .pc-v2 .chat-intro .wave { width: min(57%, calc(100% - 310px)); }
   .pc-v2 .chat-projects { gap: 13px; }
   .pc-v2 .chat-project-caption { padding: 13px; }
@@ -136,7 +141,8 @@
   .pc-v2 .starter-name input { flex: 1; }
   .pc-v2 .chat-home .composer-send { align-self: flex-start; }
   .pc-v2 .chat-ideas { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; }
-  .pc-v2 .chat-ideas button { flex-direction: column; padding: 5px 0; border-color: transparent; border-radius: 10px; gap: 4px; font-size: 12px; }
+  .pc-v2 .chat-ideas button { flex-direction: column; padding: 5px 0; border-color: transparent; border-radius: 10px; gap: 4px; font-size: 12px; white-space: normal; }
+  .pc-v2 .chat-ideas button:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .pc-v2 .chat-ideas button svg { width: 20px; height: 20px; }
   .pc-v2 .chat-recent-head { margin-top: 33px; }
   .pc-v2 .chat-project .project-art { width: 30%; }

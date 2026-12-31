@@ -134,9 +134,14 @@ def _request_extraction(chunk, generate_callable):
                 "每条记录的 elements、methods、scenarios 必须各自为对象数组，每项均须含 label、field、quote、confidence。禁止字符串数组，缺少证据请用空数组。"
                 "技术方法写明动作对象和具体机制，优先解决主要问题的动作，不能仅写固定连接、控制或安装。优先一个有明确结构或动作的核心标签。非必要不添加第二个，禁止以效果替代方法。")},
             {"role": "user", "content": json.dumps({"records": sources}, ensure_ascii=False)}])
-        records = decode_response(message).get("records")
-        if not isinstance(records, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in records):
-            raise CapabilityError(502, "SEMANTIC_RESPONSE_INVALID", "分类响应缺少逐条记录")
+        try:
+            records = decode_response(message).get("records")
+            if not isinstance(records, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in records):
+                raise CapabilityError(502, "SEMANTIC_RESPONSE_INVALID", "分类响应缺少逐条记录")
+        except CapabilityError as error:
+            if error.code != "SEMANTIC_RESPONSE_INVALID" or attempt == 2:
+                raise
+            continue
         occurrences = Counter(row["id"] for row in records)
         for row in records:
             key = row["id"]

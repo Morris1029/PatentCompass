@@ -2,7 +2,7 @@
 import { patentCitation } from "@/lib/patent-citation";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { ArrowUp, ChevronDown, ChevronRight, Database, Drone, Folder, Plus, RefreshCw, SlidersHorizontal, Utensils } from "lucide-react";
+import { ArrowUp, Bot, ChevronDown, ChevronRight, Database, Drone, Folder, Plus, RefreshCw, SlidersHorizontal, Sprout, Sun, Utensils } from "lucide-react";
 import { CompassMark, ProjectArt, Wave } from "./project-art";
 import { api, ApiError, Json, Page, post, refresh, statusLabel, useApi } from "@/lib/api";
 import { researchLabel } from "@/lib/research";
@@ -21,8 +21,11 @@ const EMPTY_ATTACHMENTS: Attachment[] = [];
 // Keep reading positions in this tab only. A link to a specific message takes priority.
 const readingPositions = new Map<string, number>();
 const examples = [
-  [Drone, "无人机", "请开展无人机技术的全流程研究，分析技术发展趋势和主要竞争企业，完成语义分类，生成完整专利导航报告并导出 Word。"],
-  [Utensils, "洗碗机", "请开展洗碗机整机与专用部件技术的全流程研究，分析技术发展趋势和主要竞争企业，完成语义分类，生成完整专利导航报告并导出 Word。"],
+  [Drone, "谁在研发无人机飞控？", "无人机领域有哪些主要申请人？他们在飞行控制和起降保障上分别解决了什么问题？请结合申请趋势和代表专利，生成完整专利导航报告并导出 Word。"],
+  [Utensils, "洗碗机怎么洗得更净？", "帮我研究洗碗机整机与专用部件，比较不同的喷淋和烘干设计。怎样减少餐具的清洗死角和烘干后的残留水分？请结合代表专利生成完整专利导航报告并导出 Word。"],
+  [Sun, "光伏板如何快速拆装？", "帮我研究光伏组件，比较几种支架和连接件的设计。屋顶光伏板要装得牢，检修时又方便拆换，有哪些专利方案值得参考？请结合代表专利生成完整专利导航报告并导出 Word。"],
+  [Sprout, "农田该浇多少水？", "帮我研究灌溉技术，比较不同的节水方案。农田里怎样判断什么时候该浇水、一次浇多少？请结合代表专利和实际适用条件，生成完整专利导航报告并导出 Word。"],
+  [Bot, "机械臂怎样定位更准？", "帮我研究机械臂，比较关节结构和运动控制方面的专利。机械臂反复取放零件时，哪些设计有助于减少定位误差？请给出值得验证的方案，生成完整专利导航报告并导出 Word。"],
 ] as const;
 
 function projectStatus(project: Json) {

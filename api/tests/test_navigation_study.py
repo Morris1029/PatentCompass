@@ -446,6 +446,18 @@ def test_ordered_research_cases_are_grounded_in_exact_names_and_independent_reco
     assert writer.outline(None, source)["cases"] == []
 
 
+def test_challenge_question_uses_only_section_local_case_keys(monkeypatch):
+    source = {"user_brief": "研究无人机飞控", "prior_questions": [], "facts": {"query": {}},
+              "records": {n: {"title": n, "abstract": n} for n in ("flight", "landing", "radio")}}
+    outline = {"title": "无人机飞控", "cases": ["flight", "landing", "radio"]}
+    section = {"id": "challenge", "title": "通信边界", "purpose": "S3的通信是否属于S1的飞行控制？"}
+    monkeypatch.setattr(writer, "checked_json", lambda ctx, task, instruction, data, validate: data)
+    packet = writer.write_section(None, source, outline, section, {})
+    assert list(packet["records"]) == ["S1"]
+    assert packet["records"]["S1"]["title"] == "radio"
+    assert packet["section"]["question"] == "S1的通信是否属于相关申请的飞行控制？"
+
+
 def test_case_counts_in_words_cannot_replace_the_actual_denominator():
     with pytest.raises(ValueError):
         writer.narrative("本样本中甲涉及两件申请，乙涉及四件申请。", {"total": 25}, {})

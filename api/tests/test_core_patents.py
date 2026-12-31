@@ -164,19 +164,35 @@ def test_classification_reuses_evidence_rules_and_reports_local_direction_bounda
     json.dumps(result)
 
 
-def test_extraction_retries_only_malformed_rows_and_checks_their_quotes():
+@pytest.mark.parametrize("bad_reply", [None, '{"records":', '{"records":{}}'])
+def test_extraction_retries_only_malformed_rows_and_checks_their_quotes(bad_reply):
     batches = []
     def generate(messages):
         rows = json.loads(messages[-1]["content"])["records"]
         batches.append([r["id"] for r in rows])
+        if bad_reply and len(batches) == 2:
+            return {"content": bad_reply}
         tag = {"label": "相机", "field": "abstract", "quote": "camera", "confidence": .95}
         return {"content": json.dumps({"records": [
             {"id": r["id"], "elements": [tag], "methods": [tag],
              "scenarios": ["相机"] if r["id"] == "p1" and len(batches) == 1 else [tag]} for r in rows]})}
 
     result = extract_records([patent(), patent("b")], generate)
-    assert batches == [["p0", "p1"], ["p1"]]
+    assert batches == [["p0", "p1"]] + [["p1"]] * (2 if bad_reply else 1)
     assert not validate_extraction(patent("b"), result["b"])["review_reasons"]
+
+
+def test_extraction_stops_after_three_invalid_responses():
+    calls = []
+
+    def generate(messages):
+        calls.append(messages)
+        return {"content": "{"}
+
+    with pytest.raises(CapabilityError) as error:
+        extract_records([patent()], generate)
+    assert error.value.code == "SEMANTIC_RESPONSE_INVALID"
+    assert len(calls) == 3
 
 
 def test_unverified_or_low_confidence_quotes_do_not_enter_theme_counts():

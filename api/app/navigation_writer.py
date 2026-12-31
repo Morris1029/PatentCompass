@@ -537,10 +537,15 @@ def write_section(ctx, source, outline, section, previous):
     topic = decision_topic(source)
     selected = section_cases(kind, source, outline)
     keys = {f"S{i}": number for i, number in enumerate(selected, 1)}
+    # The outline numbered all records, but a section may reorder them or select just one.
+    local_names = {number: key for key, number in keys.items()}
+    outline_names = {f"S{i}": local_names.get(number, "相关申请") for i, number in enumerate(records, 1)}
+    question = re.sub(r"(?<![A-Za-z0-9])S\d+(?![A-Za-z0-9])", lambda m: outline_names.get(m[0], "相关申请"),
+                      section.get("purpose", ""))
     # Do not let a small reading sample become the denominator, or an earlier assertion become evidence.
     data = {"user_brief": source["user_brief"], "title": outline["title"],
             "prior_questions": [relabel(q, keys) for q in source["prior_questions"]],
-            "section": {"id": kind, "title": section["title"], "question": section.get("purpose", "")},
+            "section": {"id": kind, "title": section["title"], "question": question},
             "research_goal": source.get("research_goal", ""),
             "terms": facts["query"].get("literal", []),
             "records": {k: {"title": records[n]["title"], "abstract": excerpts(records[n])} for k, n in keys.items()}}
@@ -586,7 +591,7 @@ def write_section(ctx, source, outline, section, previous):
         for i, para in enumerate(paragraphs, 1):
             for key in re.findall(r"(?<![A-Za-z0-9])S\d+(?![A-Za-z0-9])", para["text"]):
                 if key not in keys or (i <= len(keys) and key != f"S{i}"):
-                    raise ValueError(f"第{i}段只能讨论绑定的原文，不能借用其他记录的编号")
+                    raise ValueError(f"第{i}段引用了不属于本段的 {key}。删除该编号和跨申请的判断，仅用本段绑定的原文。")
                 para["text"] = para["text"].replace(key, keys[key])
                 if quotes[key] not in para["evidence"]:
                     para["evidence"].append(quotes[key])
